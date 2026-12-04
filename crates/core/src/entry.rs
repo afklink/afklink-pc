@@ -28,6 +28,20 @@
 //! as; [`Entry`] holds the switching rules; [`Entry::http_order`] gives HTTP callers their order.
 //! The choice of the RU entry survives restarts in `entry.json` ([`FILE_NAME`]).
 //!
+//! # When the primary's name does not resolve
+//!
+//! A name that does not resolve, or no route, on the primary says nothing about the path (this PC
+//! may be offline), so it is no strike. But a provider's DNS may fail or poison only the
+//! Cloudflare name while the RU entry's resolves. So once the primary has failed that way
+//! [`PROBE_AFTER_FAILURES`] times in a row over at least [`PROBE_AFTER`], each further such failure
+//! is followed at once, in the same round and without the backoff's wait, by one probe of the RU
+//! entry ([`Entry::record`] returns it); the next round starts on the primary again. A probe that
+//! is authenticated was made a moment after the primary's name or route failed, so this PC's
+//! network was up: the agent switches to the RU entry as on any path failure
+//! ([`Entry::connected`]), and it is remembered like any other switch. Anything else a probe ends
+//! with is noted only. The run of failures is the one piece of state this adds; any other outcome
+//! on the primary ends it.
+//!
 //! # Threads
 //!
 //! The reconnect loop calls in from an async task on the shared runtime (Tauri's, or the CLI's), so
@@ -85,6 +99,14 @@ pub const STRIKES_TO_SWITCH: usize = 2;
 /// records, which carry more than their payload). A silence after fewer bytes is only a strike,
 /// since a laptop's Wi-Fi drop looks the same.
 pub const PROVEN_BYTES: u64 = 64 * 1024;
+
+/// Name or route failures on the primary, in a row, before the next attempt probes the RU entry
+/// (with [`PROBE_AFTER`]): fewer is a blip of this PC's own network.
+pub const PROBE_AFTER_FAILURES: u32 = 3;
+
+/// How long such a run must have lasted, from its first failure to the latest, before that latest
+/// one is followed by a probe of the RU entry (on the monotonic clock).
+pub const PROBE_AFTER: Duration = Duration::from_secs(60);
 
 /// The record's file in the data directory (`crate::paths::afklink_dir`); its format and lifetime
 /// are on `Record`.
@@ -163,8 +185,10 @@ impl Endpoint {
 /// | authenticated, then not one frame until the silence limit      | decisive                    |
 /// | authenticated, went silent after < [`PROVEN_BYTES`] from it    | a strike                    |
 /// | TCP or TLS timed out, refused or reset; the upgrade got a 5xx  | a strike                    |
-/// | the name did not resolve, no route (this PC offline) — primary | not counted                 |
-/// | the same on the RU entry (its own name or box)                 | a strike                    |
+/// | the name did not resolve, no route — primary                   | not counted; a run probes   |
+/// |                                                                | the RU entry ([`Entry`])    |
+/// | the same on the RU entry in use (its own name or box)          | a strike                    |
+/// | any end of a probe of the RU entry short of authentication     | noted only                  |
 /// | the upgrade got a 4xx (the server answered)                    | not counted                 |
 /// | an `error` frame (refused: unbound, blocked, outdated)         | healthy: strikes cleared    |
 /// | the server closed it with a close frame (a deploy)             | healthy: strikes cleared    |
@@ -184,6 +208,10 @@ pub enum Weight {
     /// Says nothing about the path (this PC offline, the server's own answer, this agent's
     /// goodbye).
     Neutral,
+    /// The name did not resolve, or no route. On the primary: not counted, but a run of them
+    /// probes the RU entry ([`PROBE_AFTER_FAILURES`]). On the RU entry in use: a strike. On a
+    /// probe of it: noted only, as anything a probe ends with.
+    Unreachable,
     /// The path carried the server's word: strikes cleared. `proven`: it carried more than a
     /// freezing path lets through ([`PROVEN_BYTES`]) — the primary's probation ends.
     Healthy { proven: bool },
@@ -196,6 +224,7 @@ impl Weight {
             Self::Decisive => "decisive",
             Self::Strike => "strike",
             Self::Neutral => "neutral",
+            Self::Unreachable => "unreachable",
             Self::Healthy { proven: false } => "healthy",
             Self::Healthy { proven: true } => "proven",
         }
@@ -270,14 +299,14 @@ pub fn classify_connect(endpoint: Endpoint, failed: &ConnectFailed) -> Verdict {
         ),
         (ConnectStage::Dns, _) | (_, ConnectFailure::Unreachable) => match endpoint {
             Endpoint::Primary => Verdict::new(
-                Weight::Neutral,
+                Weight::Unreachable,
                 format!(
                     "{stage} {what} after {ms} ms: this PC's own network looks down (the name or \
-                     the route), not the path to the server"
+                     the route), or the name's lookup on its way, not the path to the server"
                 ),
             ),
             Endpoint::Ru => Verdict::new(
-                Weight::Strike,
+                Weight::Unreachable,
                 format!("{stage} {what} after {ms} ms: the RU entry's name or route failed"),
             ),
         },
@@ -402,6 +431,34 @@ struct State {
     /// handed to the record's thread, whether or not it is on the disk yet (or ever got there: a
     /// failed write is not tried again until the record changes).
     saved: Option<Record>,
+    /// The primary's name has not resolved (or had no route) at every attempt since then: only
+    /// while the primary is in use; any other outcome on it ends the run.
+    primary_down: Option<DownRun>,
+}
+
+/// A run of name or route failures on the primary (`State::primary_down`).
+#[derive(Debug, Clone, Copy)]
+struct DownRun {
+    /// The first failure of the run, on the monotonic clock: a wall clock that moves neither
+    /// hastens nor holds back a probe.
+    since: Instant,
+    /// Failures in the run.
+    failures: u32,
+}
+
+impl DownRun {
+    fn lasted(&self, mono: Instant) -> Duration {
+        mono.saturating_duration_since(self.since)
+    }
+
+    /// What was seen, for the probe's and the switch's reason.
+    fn seen(&self, mono: Instant) -> String {
+        format!(
+            "the configured address did not resolve or had no route {} time(s) in a row over {} s",
+            self.failures,
+            self.lasted(mono).as_secs()
+        )
+    }
 }
 
 /// What `entry.json` is to become; the record's thread makes it so.
@@ -902,6 +959,10 @@ impl Gate {
 /// - [`RU_HOLD`] (24 h) after the switch to the RU entry, the next attempt (a reconnect, never a
 ///   cut of a working connection) tries the primary again, on probation, so a lifted block does not
 ///   pin the PC to Moscow for good.
+/// - [`PROBE_AFTER_FAILURES`] name or route failures in a row on the primary in use, over at least
+///   [`PROBE_AFTER`]: each further one is followed at once by a probe of the RU entry
+///   ([`Self::record`]). An authenticated probe switches the agent to the RU entry
+///   ([`Self::connected`]); anything else it ends with is noted only.
 #[derive(Debug)]
 pub struct Entry {
     primary: String,
@@ -992,6 +1053,7 @@ impl Entry {
                 strikes: Vec::new(),
                 switch_why: String::new(),
                 saved: None,
+                primary_down: None,
             }),
         }
     }
@@ -1209,16 +1271,33 @@ impl Entry {
     }
 
     /// A connection through `endpoint` was authenticated: through the RU entry, remembered for the
-    /// next start (`entry.json`).
+    /// next start (`entry.json`). A probe of the RU entry that got here switches the agent to it
+    /// ([`Self::switch`]).
     pub fn connected(&self, endpoint: Endpoint) {
-        self.connected_at(endpoint, now_ms());
+        self.connected_when(endpoint, now_ms(), Instant::now());
     }
 
-    fn connected_at(&self, endpoint: Endpoint, now: u64) {
+    fn connected_when(&self, endpoint: Endpoint, now: u64, mono: Instant) {
         if self.ru.is_none() || endpoint != Endpoint::Ru {
             return;
         }
         let mut s = crate::lock(&self.state);
+        if s.current == Endpoint::Primary {
+            // Only a probe connects through the RU entry while the primary is in use.
+            let Some(run) = s.primary_down else {
+                tracing::warn!(
+                    "entry: a connection through the RU entry was authenticated while the \
+                     configured address is in use and no probe was due; the way is not changed \
+                     and nothing is remembered"
+                );
+                return;
+            };
+            let reason = format!(
+                "{}; a probe of the RU entry right after the last was authenticated",
+                run.seen(mono)
+            );
+            self.switch(&mut s, Endpoint::Primary, &reason, now);
+        }
         let since = *s.ru_since_ms.get_or_insert(now);
         let record = Record {
             v: VERSION,
@@ -1240,12 +1319,20 @@ impl Entry {
     }
 
     /// How an attempt through `endpoint` ended: strikes, probation, a switch, the record — each
-    /// logged with its reason.
-    pub fn record(&self, endpoint: Endpoint, verdict: &Verdict) {
-        self.record_at(endpoint, verdict, now_ms());
+    /// logged with its reason. Returns the probe of the RU entry to make now, in the same round and
+    /// without the backoff's wait, when this was the configured address's name or route failing
+    /// once more in a run past [`PROBE_AFTER_FAILURES`] and [`PROBE_AFTER`]; else `None`.
+    pub fn record(&self, endpoint: Endpoint, verdict: &Verdict) -> Option<Attempt> {
+        self.record_when(endpoint, verdict, now_ms(), Instant::now())
     }
 
-    fn record_at(&self, endpoint: Endpoint, verdict: &Verdict, now: u64) {
+    fn record_when(
+        &self,
+        endpoint: Endpoint,
+        verdict: &Verdict,
+        now: u64,
+        mono: Instant,
+    ) -> Option<Attempt> {
         let weight = verdict.weight.as_str();
         let why = verdict.why.as_str();
         if self.ru.is_none() {
@@ -1257,9 +1344,33 @@ impl Entry {
                 ),
                 _ => tracing::debug!(weight, "entry: attempt on the configured address: {why}"),
             }
-            return;
+            return None;
         }
         let mut s = crate::lock(&self.state);
+        if endpoint == Endpoint::Ru && s.current == Endpoint::Primary {
+            if let Some(run) = s.primary_down {
+                // A probe that was not authenticated (that one switched the agent): noted only.
+                let (failures, lasted_s) = (run.failures, run.lasted(mono).as_secs());
+                if verdict.weight == Weight::Unreachable {
+                    tracing::debug!(
+                        failures,
+                        lasted_s,
+                        "entry: the probe of the RU entry failed by its name or route too, right \
+                         after the configured address did: this PC's own network looks down; \
+                         noted only, the configured address stays in use: {why}"
+                    );
+                } else {
+                    tracing::debug!(
+                        failures,
+                        lasted_s,
+                        weight,
+                        "entry: the probe of the RU entry ended short of authentication; noted \
+                         only, the configured address stays in use: {why}"
+                    );
+                }
+                return None;
+            }
+        }
         if endpoint != s.current {
             tracing::debug!(
                 endpoint = endpoint.as_str(),
@@ -1267,7 +1378,46 @@ impl Entry {
                 weight,
                 "entry: an attempt on a way no longer in use; noted only: {why}"
             );
-            return;
+            return None;
+        }
+        if endpoint == Endpoint::Primary {
+            if verdict.weight == Weight::Unreachable {
+                let run = s.primary_down.get_or_insert(DownRun {
+                    since: mono,
+                    failures: 0,
+                });
+                run.failures = run.failures.saturating_add(1);
+                let run = *run;
+                let lasted = run.lasted(mono);
+                let probe = run.failures >= PROBE_AFTER_FAILURES && lasted >= PROBE_AFTER;
+                tracing::debug!(
+                    failures = run.failures,
+                    lasted_s = lasted.as_secs(),
+                    strikes = s.strikes.len(),
+                    probe_after_failures = PROBE_AFTER_FAILURES,
+                    probe_after_s = PROBE_AFTER.as_secs(),
+                    probe,
+                    "entry: the configured address's name or route failed; not a path failure: \
+                     {why}"
+                );
+                if !probe {
+                    return None;
+                }
+                return Some(Attempt {
+                    endpoint: Endpoint::Ru,
+                    url: self.url_of(Endpoint::Ru).to_string(),
+                    why: format!("a probe of the RU entry at once: {}", run.seen(mono)),
+                });
+            }
+            if let Some(run) = s.primary_down.take() {
+                tracing::debug!(
+                    failures = run.failures,
+                    lasted_s = run.lasted(mono).as_secs(),
+                    weight,
+                    "entry: the configured address ended otherwise than by its name or route: the \
+                     run of those ends"
+                );
+            }
         }
         s.strikes
             .retain(|t| now.saturating_sub(*t) < ms(STRIKE_WINDOW));
@@ -1278,7 +1428,7 @@ impl Entry {
                     strikes = s.strikes.len(),
                     "entry: not a path failure: {why}"
                 );
-                return;
+                return None;
             }
             Weight::Healthy { proven } => {
                 let cleared = s.strikes.len();
@@ -1301,9 +1451,10 @@ impl Entry {
                         self.forget(&mut s, "the configured address proved itself again");
                     }
                 }
-                return;
+                return None;
             }
-            Weight::Strike => false,
+            // On the RU entry in use (the primary's returned above): its own name or box.
+            Weight::Strike | Weight::Unreachable => false,
             Weight::Decisive => true,
         };
         s.strikes.push(now);
@@ -1324,9 +1475,8 @@ impl Entry {
             "entry: path failure: {why}"
         );
         if !decisive && strikes < needed {
-            return;
+            return None;
         }
-        let to = endpoint.other();
         let reason = if decisive {
             format!("a decisive failure on {}: {why}", endpoint.as_str())
         } else {
@@ -1336,26 +1486,37 @@ impl Entry {
                 STRIKE_WINDOW.as_secs() / 60
             )
         };
+        self.switch(&mut s, endpoint, &reason, now);
+        None
+    }
+
+    /// The one switch between the ways: from `from` to the other, for `reason`, with strikes
+    /// starting again. To the RU entry: the hold counts from `now` and the configured address is
+    /// on probation. To the configured address: the remembered RU entry is forgotten. Under the
+    /// state's lock.
+    fn switch(&self, s: &mut State, from: Endpoint, reason: &str, now: u64) {
+        let to = from.other();
         s.current = to;
         s.strikes.clear();
+        s.primary_down = None;
         match to {
             Endpoint::Ru => {
                 s.ru_since_ms = Some(now);
                 s.primary_suspect = true;
-                s.switch_why = reason.clone();
+                s.switch_why = reason.to_string();
             }
             Endpoint::Primary => {
                 if s.saved.is_some() {
-                    self.forget(&mut s, "the RU entry failed");
+                    self.forget(s, "the RU entry failed");
                 }
             }
         }
         tracing::info!(
-            from = endpoint.as_str(),
+            from = from.as_str(),
             to = to.as_str(),
             url = self.url_of(to),
-            "entry: switching: {reason}; the next attempt uses {} (at the reconnect loop's usual \
-             backoff)",
+            "entry: switching: {reason}; the way in use is now {} (every attempt at the reconnect \
+             loop's usual backoff)",
             to.as_str()
         );
     }
@@ -1379,6 +1540,19 @@ impl Entry {
             return;
         };
         writer.queue(Op::Forget(why.to_string()));
+    }
+
+    /// Tests: [`Self::record`] at `now`, Unix ms, with the monotonic clock at the same point
+    /// ([`tests::mono`]).
+    #[cfg(test)]
+    fn record_at(&self, endpoint: Endpoint, verdict: &Verdict, now: u64) -> Option<Attempt> {
+        self.record_when(endpoint, verdict, now, tests::mono(now))
+    }
+
+    /// Tests: [`Self::connected`] at `now`, as [`Self::record_at`].
+    #[cfg(test)]
+    fn connected_at(&self, endpoint: Endpoint, now: u64) {
+        self.connected_when(endpoint, now, tests::mono(now));
     }
 
     /// Tests: wait (bounded) until every change handed to the record's thread is carried out.
@@ -1437,6 +1611,13 @@ mod tests {
     const MIN: u64 = 60_000;
     /// Some Unix time to start from.
     const T0: u64 = 1_790_000_000_000;
+
+    /// The monotonic clock when the wall clock reads `now` (`T0` and after): one fixed origin for
+    /// every test, so that times in ms map to instants as they are.
+    pub(super) fn mono(now: u64) -> Instant {
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *ORIGIN.get_or_init(Instant::now) + Duration::from_millis(now.saturating_sub(T0))
+    }
 
     fn strike() -> Verdict {
         Verdict::new(Weight::Strike, "test strike".into())
@@ -1582,10 +1763,12 @@ mod tests {
                 );
             }
         }
-        // The name or the route: this PC offline on the primary; the RU entry's own failure there.
+        // The name or the route, on either way: what it counts as is the entry's to say (a run
+        // on the primary, a strike on the RU entry in use, nothing on a probe).
         for (stage, failure) in [(Dns, NotResolved), (Dns, Timeout), (Tcp, Unreachable)] {
-            assert_eq!(weight(Endpoint::Primary, stage, failure), Weight::Neutral);
-            assert_eq!(weight(Endpoint::Ru, stage, failure), Weight::Strike);
+            for endpoint in [Endpoint::Primary, Endpoint::Ru] {
+                assert_eq!(weight(endpoint, stage, failure), Weight::Unreachable);
+            }
         }
     }
 
@@ -1813,6 +1996,329 @@ mod tests {
             assert_eq!(entry.preferred(), Endpoint::Primary);
             // Nothing remembered for it either.
             entry.connected_at(Endpoint::Ru, T0 + 11);
+        }
+    }
+
+    fn unreachable() -> Verdict {
+        Verdict::new(Weight::Unreachable, "test dns not_resolved".into())
+    }
+
+    /// The spacing of the rounds below: about the backoff's top.
+    const ROUND: u64 = 25_000;
+
+    /// `n` rounds from `T0`, `ROUND` apart, in which the primary's name fails: each asks for the
+    /// primary, and its failure asks for no probe while the run is short. The time of the last.
+    fn primary_down(entry: &Entry, n: u64) -> u64 {
+        let mut t = T0;
+        for i in 0..n {
+            t = T0 + i * ROUND;
+            assert_eq!(entry.next_attempt_at(t).endpoint, Endpoint::Primary, "{i}");
+            assert_eq!(
+                entry.record_at(Endpoint::Primary, &unreachable(), t),
+                None,
+                "{i}"
+            );
+        }
+        t
+    }
+
+    /// The rounds of [`primary_down`] until the run is past both thresholds: the next failure
+    /// asks for a probe. The time of the last.
+    fn primary_down_long(entry: &Entry) -> u64 {
+        primary_down(entry, 3)
+    }
+
+    /// The primary's name fails at `t`, past both thresholds: the probe it asks for.
+    fn fails_and_probes(entry: &Entry, t: u64) -> Attempt {
+        assert_eq!(entry.next_attempt_at(t).endpoint, Endpoint::Primary);
+        entry
+            .record_at(Endpoint::Primary, &unreachable(), t)
+            .expect("a probe at once")
+    }
+
+    #[test]
+    fn a_run_of_name_failures_on_the_primary_asks_for_a_probe_only_past_both_thresholds() {
+        assert_eq!(
+            (PROBE_AFTER_FAILURES, PROBE_AFTER),
+            (3, Duration::from_secs(60))
+        );
+        // Two failures, however far apart: no probe.
+        let entry = Entry::open(None, PROD, T0);
+        assert_eq!(entry.record_at(Endpoint::Primary, &unreachable(), T0), None);
+        assert_eq!(
+            entry.record_at(Endpoint::Primary, &unreachable(), T0 + 10 * MIN),
+            None
+        );
+        // Three within a minute (0, 25 and 50 s): none; the fourth, a minute after the first: one.
+        let entry = Entry::open(None, PROD, T0);
+        assert_eq!(primary_down_long(&entry), T0 + 2 * ROUND);
+        let probe = fails_and_probes(&entry, T0 + 3 * ROUND);
+        assert_eq!((probe.endpoint, probe.url.as_str()), (Endpoint::Ru, RU));
+        assert!(
+            probe.why.contains("4 time(s) in a row over 75 s"),
+            "{}",
+            probe.why
+        );
+        // A probe moves nothing by itself.
+        assert_eq!(entry.preferred(), Endpoint::Primary);
+    }
+
+    /// The network of the PC itself comes back during the backoff's wait after a failed probe:
+    /// the next round is the primary's, never the RU entry's, so an ordinary outage never moves
+    /// the agent.
+    #[test]
+    fn a_round_never_starts_with_a_probe_so_a_network_that_returns_stays_on_the_primary() {
+        let entry = Entry::open(None, PROD, T0);
+        let mut t = primary_down_long(&entry);
+        for round in 0..3 {
+            t += ROUND;
+            let probe = fails_and_probes(&entry, t);
+            // The PC is offline: the probe right after fails by its name too.
+            assert_eq!(
+                entry.record_at(probe.endpoint, &unreachable(), t + 50),
+                None,
+                "no second probe in a round ({round})"
+            );
+        }
+        // The network is back by the next round: it is the primary's, and it works.
+        let next = entry.next_attempt_at(t + ROUND);
+        assert_eq!(
+            (next.endpoint, next.url.as_str()),
+            (Endpoint::Primary, PROD)
+        );
+        assert_eq!(
+            entry.record_at(Endpoint::Primary, &healthy(false), t + ROUND + 100),
+            None
+        );
+        assert_eq!(entry.preferred(), Endpoint::Primary);
+        assert!(crate::lock(&entry.state).primary_down.is_none());
+        assert_eq!(
+            entry.next_attempt_at(t + 2 * ROUND).endpoint,
+            Endpoint::Primary
+        );
+    }
+
+    #[test]
+    fn whatever_a_probe_ends_with_short_of_authentication_is_noted_only() {
+        // A strike already on the primary stays as it was.
+        let entry = Entry::open(None, PROD, T0);
+        assert_eq!(entry.record_at(Endpoint::Primary, &strike(), T0 - 1), None);
+        let mut t = primary_down_long(&entry);
+        for outcome in [
+            unreachable(),
+            strike(),
+            decisive(),
+            neutral(),
+            healthy(false),
+        ] {
+            t += ROUND;
+            let probe = fails_and_probes(&entry, t);
+            assert_eq!(entry.record_at(probe.endpoint, &outcome, t + 50), None);
+            assert_eq!(entry.preferred(), Endpoint::Primary, "{outcome:?}");
+            let s = crate::lock(&entry.state);
+            assert_eq!(s.strikes, vec![T0 - 1], "{outcome:?}");
+            assert!(!s.primary_suspect, "{outcome:?}");
+        }
+        // The RU entry remembered from before the hold (the primary on probation): the record and
+        // the probation stay as they were too.
+        let file = TempFile::new();
+        let old = Record {
+            v: VERSION,
+            server_url: PROD.into(),
+            prefer: "ru".into(),
+            since_ms: T0 - ms(RU_HOLD) - H,
+            why: "test".into(),
+        };
+        std::fs::write(&file.0, serde_json::to_string(&old).expect("json")).expect("write");
+        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+        assert_eq!(entry.preferred(), Endpoint::Primary, "past the hold");
+        let mut t = primary_down_long(&entry);
+        for outcome in [unreachable(), decisive(), healthy(false)] {
+            t += ROUND;
+            let probe = fails_and_probes(&entry, t);
+            assert_eq!(entry.record_at(probe.endpoint, &outcome, t + 50), None);
+            let s = crate::lock(&entry.state);
+            assert_eq!(s.saved.as_ref(), Some(&old), "{outcome:?}");
+            assert!(s.primary_suspect && s.strikes.is_empty(), "{outcome:?}");
+        }
+        assert!(entry.flush());
+        assert_eq!(file.read(), Some(old), "the file untouched");
+    }
+
+    #[test]
+    fn an_authenticated_probe_switches_as_any_switch_and_the_ru_rules_follow() {
+        let file = TempFile::new();
+        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+        let t = primary_down_long(&entry) + ROUND;
+        let probe = fails_and_probes(&entry, t);
+        let at = t + 500;
+        entry.connected_at(probe.endpoint, at);
+        assert!(entry.flush());
+        let saved = file.read().expect("remembered");
+        assert_eq!((saved.prefer.as_str(), saved.since_ms), ("ru", at));
+        assert!(
+            saved.why.contains("4 time(s) in a row")
+                && saved
+                    .why
+                    .contains("a probe of the RU entry right after the last was authenticated"),
+            "{}",
+            saved.why
+        );
+        {
+            let s = crate::lock(&entry.state);
+            assert_eq!(s.current, Endpoint::Ru);
+            assert!(s.primary_suspect && s.strikes.is_empty() && s.primary_down.is_none());
+        }
+        // The hold counts from the switch: the RU entry just before it, the primary at it, on
+        // probation.
+        let hold = ms(RU_HOLD);
+        assert_eq!(entry.next_attempt_at(at + hold - 1).endpoint, Endpoint::Ru);
+        let back = entry.next_attempt_at(at + hold);
+        assert_eq!(back.endpoint, Endpoint::Primary);
+        assert!(back.why.contains("probation"), "{}", back.why);
+    }
+
+    #[test]
+    fn an_authenticated_probe_that_then_ends_counts_by_the_ru_entrys_rules() {
+        let file = TempFile::new();
+        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+        let t = primary_down_long(&entry) + ROUND;
+        let probe = fails_and_probes(&entry, t);
+        entry.connected_at(probe.endpoint, t + 500);
+        // The connection the probe opened goes silent after a few kilobytes: a strike on the RU
+        // entry in use; its name failing at the next attempt: the second, back to the primary.
+        let silent = Verdict::new(Weight::Strike, "went silent".into());
+        assert_eq!(entry.record_at(Endpoint::Ru, &silent, t + MIN), None);
+        assert_eq!(entry.next_attempt_at(t + 2 * MIN).endpoint, Endpoint::Ru);
+        assert_eq!(
+            entry.record_at(Endpoint::Ru, &unreachable(), t + 2 * MIN),
+            None
+        );
+        let back = entry.next_attempt_at(t + 3 * MIN);
+        assert_eq!(back.endpoint, Endpoint::Primary);
+        assert!(back.why.contains("probation"), "{}", back.why);
+        assert!(entry.flush());
+        assert_eq!(file.read(), None, "forgotten as the RU entry failed");
+    }
+
+    #[test]
+    fn a_connection_through_the_ru_entry_without_a_probe_switches_nothing() {
+        let file = TempFile::new();
+        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+        let log = logged(|| entry.connected_at(Endpoint::Ru, T0));
+        assert!(
+            log.contains("WARN") && log.contains("no probe was due"),
+            "{log}"
+        );
+        assert_eq!(entry.preferred(), Endpoint::Primary);
+        assert!(entry.flush());
+        assert_eq!(file.read(), None);
+    }
+
+    #[test]
+    fn any_other_outcome_on_the_primary_ends_the_run() {
+        for other in [neutral(), healthy(false), strike()] {
+            let entry = Entry::open(None, PROD, T0);
+            let last = primary_down_long(&entry);
+            assert_eq!(
+                entry.record_at(Endpoint::Primary, &other, last + 1000),
+                None
+            );
+            assert!(
+                crate::lock(&entry.state).primary_down.is_none(),
+                "{other:?}"
+            );
+            // A new run starts from one: two failures ask for nothing, however late.
+            assert_eq!(
+                entry.record_at(Endpoint::Primary, &unreachable(), last + 2000),
+                None
+            );
+            assert_eq!(
+                entry.record_at(Endpoint::Primary, &unreachable(), last + 10 * MIN),
+                None,
+                "two since {other:?}"
+            );
+        }
+        // A switch by a decisive failure ends it as well; the RU entry is then simply in use.
+        let entry = Entry::open(None, PROD, T0);
+        let last = primary_down_long(&entry);
+        assert_eq!(
+            entry.record_at(Endpoint::Primary, &decisive(), last + 1000),
+            None
+        );
+        assert!(crate::lock(&entry.state).primary_down.is_none());
+        assert_eq!(entry.next_attempt_at(last + 2000).endpoint, Endpoint::Ru);
+    }
+
+    #[test]
+    fn a_server_without_an_alternative_never_probes() {
+        for server in [
+            "ws://localhost:8787/ws/agent",
+            "wss://example.test/ws/agent",
+        ] {
+            let entry = Entry::open(None, server, T0);
+            for i in 0..10 {
+                let t = T0 + i * MIN;
+                let next = entry.next_attempt_at(t);
+                assert_eq!(
+                    (next.endpoint, next.url.as_str()),
+                    (Endpoint::Primary, server)
+                );
+                assert_eq!(
+                    entry.record_at(Endpoint::Primary, &unreachable(), t + 100),
+                    None
+                );
+            }
+            assert!(crate::lock(&entry.state).primary_down.is_none());
+        }
+    }
+
+    #[test]
+    fn each_decision_of_the_run_is_logged_with_its_counts() {
+        let entry = Entry::open(None, PROD, T0);
+        let log = logged(|| {
+            let t = primary_down_long(&entry) + ROUND;
+            let probe = fails_and_probes(&entry, t);
+            entry.record_at(probe.endpoint, &unreachable(), t + 100);
+            fails_and_probes(&entry, t + ROUND);
+            entry.record_at(Endpoint::Ru, &neutral(), t + ROUND + 100);
+            entry.record_at(Endpoint::Primary, &neutral(), t + 2 * ROUND);
+        });
+        let lines =
+            |what: &str| -> Vec<&str> { log.lines().filter(|l| l.contains(what)).collect() };
+        let failed = lines("the configured address's name or route failed");
+        let expected = [
+            "failures=1 lasted_s=0 strikes=0 probe_after_failures=3 probe_after_s=60 probe=false",
+            "failures=2 lasted_s=25",
+            "failures=3 lasted_s=50 strikes=0 probe_after_failures=3 probe_after_s=60 probe=false",
+            "failures=4 lasted_s=75 strikes=0 probe_after_failures=3 probe_after_s=60 probe=true",
+            "failures=5 lasted_s=100",
+        ];
+        assert_eq!(failed.len(), expected.len(), "{log}");
+        for (line, fields) in failed.iter().zip(expected) {
+            assert!(
+                line.contains("DEBUG") && line.contains(fields),
+                "{fields}: {line}"
+            );
+        }
+        for (what, fields) in [
+            (
+                "this PC's own network looks down; noted only",
+                "failures=4 lasted_s=75",
+            ),
+            (
+                "ended short of authentication; noted only",
+                "failures=5 lasted_s=100 weight=\"neutral\"",
+            ),
+            (
+                "the run of those ends",
+                "failures=5 lasted_s=125 weight=\"neutral\"",
+            ),
+        ] {
+            assert!(
+                lines(what).iter().any(|l| l.contains(fields)),
+                "{what} / {fields}:\n{log}"
+            );
         }
     }
 

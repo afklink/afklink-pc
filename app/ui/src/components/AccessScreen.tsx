@@ -42,6 +42,7 @@ import {
   useTrustedQuestions,
 } from "./TrustedDevices";
 import { Button } from "./ui/button";
+import { Card, Row } from "./ui/card";
 
 /** Whether a person is on the screen right now: video up, asked for, or neither. */
 type Watch = "live" | "connecting" | null;
@@ -328,17 +329,18 @@ export function AccessScreen({
     <div className="flex min-h-full shrink-0 flex-col">
       {layers}
       {people.length > 0 ? (
-        <ul
+        <Card
+          as="ul"
           ref={listRef}
           tabIndex={-1}
           aria-label={t("app.access")}
           // `shrink-0`: the screen is at least the box's height (`min-h-full`), and a list taller than
           // that (open rows with their devices) would otherwise be squeezed into it and clipped
           // (`overflow-hidden` lets a flex item shrink below its content); the box scrolls instead.
-          className="shrink-0 overflow-hidden rounded-card border border-line bg-panel outline-none"
+          className="shrink-0 overflow-hidden outline-none"
         >
           {people.map((p) => row(p, "list"))}
-        </ul>
+        </Card>
       ) : null}
       {cards.map((card) => (
         <PartyCard
@@ -498,12 +500,18 @@ function PersonRow({
   const lines = <PersonLines person={p} mode={mode} />;
 
   if (!opens(p)) {
-    return <li className="border-t border-line px-4 py-2.5 first:border-t-0">{lines}</li>;
+    return (
+      <Row as="li" density="person">
+        {lines}
+      </Row>
+    );
   }
 
   return (
-    <li
-      className={cn("border-t border-line first:border-t-0", open && "bg-white/4")}
+    <Row
+      as="li"
+      density="flush"
+      className={open ? "bg-white/4" : undefined}
       onKeyDown={(e) => {
         if (e.key === "Escape" && confirming) {
           e.stopPropagation();
@@ -570,7 +578,7 @@ function PersonRow({
           )}
         </div>
       ) : null}
-    </li>
+    </Row>
   );
 }
 
@@ -686,7 +694,8 @@ function RemovePersonButton({ locked, onPress }: { locked: boolean; onPress: () 
   return (
     <Button
       size="sm"
-      className="w-full text-danger"
+      variant="danger"
+      className="w-full"
       aria-haspopup="dialog"
       disabled={locked}
       aria-disabled={locked || undefined}
@@ -790,7 +799,8 @@ function RowActions({
       ) : null}
       <Button
         size="sm"
-        className={cn(ACTION, "text-danger")}
+        variant="danger"
+        className={ACTION}
         // The owner's «Отвязать» is a request to the owner too: one at a time.
         aria-disabled={(owner && held) || undefined}
         onClick={onRevoke}
@@ -1036,9 +1046,10 @@ function PairFace({ face, pair }: { face: Face; pair: Face[] }) {
 
 /**
  * «Отмена» / «Отвязать» under a person — in the access list and on a journal entry, the same
- * confirmation. «Отмена» takes focus when it opens. One revoke at a time: a second press while the
- * first is in flight is dropped, not sent again. On failure the confirmation stays, so the press
- * visibly did not go through; Rust logs the command itself.
+ * confirmation, with a dialog's buttons (the kit's default 36 px, not the 32 px row actions it
+ * takes the place of). «Отмена» takes focus when it opens. One revoke at a time: a second press
+ * while the first is in flight is dropped, not sent again. On failure the confirmation stays, so
+ * the press visibly did not go through; Rust logs the command itself.
  *
  * On the owner (`owner`) the line above the buttons says the owner must confirm it — in Telegram,
  * where the question goes: the access does not go at once, and the row then says «Ждём
@@ -1092,12 +1103,11 @@ export function RevokeConfirm({
         </p>
       ))}
       <div className="flex gap-2">
-        <Button size="sm" autoFocus className="flex-1" onClick={onCancel}>
+        <Button autoFocus className="flex-1" onClick={onCancel}>
           {t("common.cancel")}
         </Button>
         <Button
           variant="destructive"
-          size="sm"
           className="flex-1"
           aria-disabled={revoking || held || undefined}
           onClick={revoke}

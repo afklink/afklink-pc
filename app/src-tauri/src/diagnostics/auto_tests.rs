@@ -327,7 +327,6 @@ fn which_session_ends_are_failures() {
     every.extend(end_reason::local::ALL);
     every.extend([
         end_reason::UNKNOWN_SESSION,
-        end_reason::OWNER_ENDED,
         end_reason::BLOCKED,
         "",
         "something_new",
@@ -344,12 +343,13 @@ fn which_session_ends_are_failures() {
         end_reason::PAUSED_ON_PC,
         end_reason::PEER_CLOSED,
         end_reason::AGENT_ENDED,
+        end_reason::OWNER_ENDED,
         end_reason::UNBOUND,
         end_reason::local::SERVER_ENDED,
     ] {
         let mut auto = Auto::new(Limiter::default());
         assert_eq!(
-            auto.session_ended(SESSION, normal, 0, NOW, true),
+            auto.session_ended(SESSION, normal, at(0, 0), NOW, true),
             None,
             "{normal}"
         );
@@ -358,7 +358,7 @@ fn which_session_ends_are_failures() {
     for reason in FAILED_REASONS {
         let mut auto = Auto::new(Limiter::default());
         assert_eq!(
-            auto.session_ended(SESSION, reason, 0, NOW, true),
+            auto.session_ended(SESSION, reason, at(0, 0), NOW, true),
             Some(Fire::Opened),
             "{reason}"
         );
@@ -376,12 +376,12 @@ fn how_the_last_run_ended_decides_a_crash_report() {
         kind,
         at: Some(NOW - HOUR),
     };
-    let panic = crash_fired(ended(AgentExitKind::Panic), NOW).expect("a panic");
+    let panic = crash_fired(ended(AgentExitKind::Panic), None, NOW).expect("a panic");
     assert_eq!(
         (panic.trigger, panic.detail.as_deref(), panic.at_ms),
         (Trigger::Crash, Some("panic"), NOW - HOUR)
     );
-    let crash = crash_fired(ended(AgentExitKind::Crash), NOW).expect("a crash");
+    let crash = crash_fired(ended(AgentExitKind::Crash), None, NOW).expect("a crash");
     assert_eq!(crash.detail.as_deref(), Some("crash"));
     for kind in [
         AgentExitKind::AppExit,
@@ -389,7 +389,7 @@ fn how_the_last_run_ended_decides_a_crash_report() {
         AgentExitKind::OsShutdown,
         AgentExitKind::Unknown,
     ] {
-        assert_eq!(crash_fired(ended(kind), NOW), None, "{kind:?}");
+        assert_eq!(crash_fired(ended(kind), None, NOW), None, "{kind:?}");
     }
     // No time recorded: now stands in.
     let untimed = crash_fired(
@@ -397,10 +397,235 @@ fn how_the_last_run_ended_decides_a_crash_report() {
             kind: AgentExitKind::Crash,
             at: None,
         },
+        None,
         NOW,
     )
     .expect("a crash");
     assert_eq!(untimed.at_ms, NOW);
+}
+
+/// An unmarked end with Windows started since is the PC going down (power, a reset, a blue screen),
+/// not the app: no report. A panic is the app's own whatever followed; no boot verdict decides
+/// nothing.
+#[test]
+fn a_crash_next_to_a_windows_start_is_not_reported() {
+    let ended = |kind| AgentLastExit {
+        kind,
+        at: Some(NOW - HOUR),
+    };
+    assert_eq!(
+        crash_fired(ended(AgentExitKind::Crash), Some(true), NOW),
+        None
+    );
+    for pc_restarted in [Some(false), None] {
+        let crash = crash_fired(ended(AgentExitKind::Crash), pc_restarted, NOW);
+        assert_eq!(
+            crash.and_then(|f| f.detail).as_deref(),
+            Some("crash"),
+            "{pc_restarted:?}"
+        );
+    }
+    let panic = crash_fired(ended(AgentExitKind::Panic), Some(true), NOW).expect("a panic");
+    assert_eq!(panic.detail.as_deref(), Some("panic"));
+}
+
+/// A session the PC slept in: the sleep said goodbye to the server, which ended it then; what the
+/// agent ends after the wake (`ice_timeout`) is not reported. No sleep, or a start not seen: it is.
+#[test]
+fn a_session_that_failed_after_a_sleep_is_not_reported() {
+    // Two hours on the wall clock, ten minutes awake: slept through.
+    let mut auto = Auto::new(Limiter::default());
+    auto.session_started(SESSION, at(1_000, 1_000));
+    assert_eq!(
+        auto.session_ended(
+            SESSION,
+            end_reason::ICE_TIMEOUT,
+            at(1_000 + 2 * HOUR, 1_000 + 10 * MIN),
+            NOW,
+            true
+        ),
+        None
+    );
+    assert!(auto.take_due(DAY).is_none());
+    // Four hours awake, a second of jitter between the clocks: a failure on this side.
+    let mut auto = Auto::new(Limiter::default());
+    auto.session_started(SESSION, at(1_000, 1_000));
+    assert_eq!(
+        auto.session_ended(
+            SESSION,
+            end_reason::ICE_TIMEOUT,
+            at(1_000 + 4 * HOUR, 4 * HOUR),
+            NOW,
+            true
+        ),
+        Some(Fire::Opened)
+    );
+    // Its start not seen: judged without its sleep.
+    let mut auto = Auto::new(Limiter::default());
+    auto.session_started("another", at(0, 0));
+    assert_eq!(
+        auto.session_ended(SESSION, end_reason::ICE_TIMEOUT, at(HOUR, 0), NOW, true),
+        Some(Fire::Opened)
+    );
+    // At most SESSIONS_TIMED are kept: the oldest is forgotten, and judged without its sleep.
+    let mut auto = Auto::new(Limiter::default());
+    for i in 0..=SESSIONS_TIMED {
+        auto.session_started(&format!("s{i}"), at(0, 0));
+    }
+    assert_eq!(
+        auto.session_ended("s0", end_reason::ICE_TIMEOUT, at(HOUR, 0), NOW, true),
+        Some(Fire::Opened),
+        "the oldest was forgotten"
+    );
+    assert_eq!(
+        auto.session_ended("s1", end_reason::ICE_TIMEOUT, at(HOUR, 0), NOW, true),
+        None,
+        "a timed one that slept"
+    );
+    // Every link failure after a sleep is its remains; anything else is still the agent's own.
+    for reason in FAILED_REASONS {
+        let mut auto = Auto::new(Limiter::default());
+        auto.session_started(SESSION, at(0, 0));
+        let fire = auto.session_ended(SESSION, reason, at(HOUR, 10 * MIN), NOW, true);
+        if SLEEP_EXPLAINS.contains(&reason) {
+            assert_eq!(fire, None, "{reason}");
+        } else {
+            assert_eq!(fire, Some(Fire::Opened), "{reason}");
+        }
+    }
+    assert_eq!(
+        SLEEP_EXPLAINS,
+        [
+            end_reason::ICE_TIMEOUT,
+            end_reason::ICE_RESTART_FAILED,
+            end_reason::PEER_ERROR
+        ]
+    );
+    // An offer nobody answered is the server's to judge: the agent cannot tell a viewer that left.
+    assert!(!session_failed(end_reason::NO_SESSION_REQUEST));
+}
+
+/// A note the log kept out (off at the hang's start), a limit blocked, or another trigger's report
+/// took in records no hang: the same hang's next note opens its stall report — once.
+#[test]
+fn a_hang_noted_while_the_log_was_off_reports_once_it_is_on() {
+    let mut auto = Auto::new(Limiter::default());
+    let every = 5 * MIN;
+    assert_eq!(
+        auto.stall_noted("main_thread", NOW, 0, NOW, false),
+        Some(Fire::Ignored)
+    );
+    assert_eq!(auto.stall_episode("main_thread"), None);
+    assert_eq!(
+        auto.stall_noted("main_thread", NOW + every, every, NOW + every, true),
+        Some(Fire::Opened)
+    );
+    assert_eq!(
+        auto.stall_noted(
+            "main_thread",
+            NOW + 2 * every,
+            2 * every,
+            NOW + 2 * every,
+            true
+        ),
+        None
+    );
+    assert_eq!(auto.stall_episode("main_thread").map(|e| e.notes), Some(2));
+    // A limit that blocks a note records no hang either: the next note is judged again.
+    let mut auto = Auto::new(limiter_with(&[(NOW, Trigger::Offline)]));
+    assert_eq!(
+        auto.stall_noted("async_worker", NOW + MIN, MIN, NOW + MIN, true),
+        Some(Fire::Skipped("min_gap"))
+    );
+    assert_eq!(auto.stall_episode("async_worker"), None);
+    assert_eq!(
+        auto.stall_noted(
+            "async_worker",
+            NOW + 16 * MIN,
+            16 * MIN,
+            NOW + 16 * MIN,
+            true
+        ),
+        Some(Fire::Opened)
+    );
+    // A note merged into another trigger's report records no hang: a later note of the same hang
+    // opens its own stall report.
+    let mut auto = Auto::new(Limiter::default());
+    assert_eq!(
+        auto.fire(fired(Trigger::Offline), 0, NOW, true),
+        Fire::Opened
+    );
+    assert_eq!(
+        auto.stall_noted("main_thread", NOW + 10_000, 10_000, NOW + 10_000, true),
+        Some(Fire::Merged)
+    );
+    assert_eq!(auto.stall_episode("main_thread"), None);
+    let c = auto.take_due(MERGE_WINDOW_MS).expect("due");
+    auto.add_ready(c, ready_for_tests(None), MERGE_WINDOW_MS);
+    assert_eq!(
+        auto.stall_noted(
+            "main_thread",
+            NOW + 16 * MIN,
+            16 * MIN,
+            NOW + 16 * MIN,
+            true
+        ),
+        Some(Fire::Opened)
+    );
+    assert_eq!(auto.stall_episode("main_thread").map(|e| e.notes), Some(1));
+}
+
+/// One continuous hang, noted again every five minutes: one report, the repeats counted — not
+/// reported, not counted as skipped. A note long after the last is a new hang; another side is its
+/// own.
+#[test]
+fn one_hang_is_one_report() {
+    let mut auto = Auto::new(Limiter::default());
+    let every = 5 * MIN;
+    assert_eq!(
+        auto.stall_noted("main_thread", NOW, 0, NOW, true),
+        Some(Fire::Opened)
+    );
+    let c = auto.take_due(MERGE_WINDOW_MS).expect("due");
+    assert_eq!(c.first.detail.as_deref(), Some("side=main_thread"));
+    auto.add_ready(c, ready_for_tests(None), MERGE_WINDOW_MS);
+    for n in 1..=4 {
+        assert_eq!(
+            auto.stall_noted(
+                "main_thread",
+                NOW + n * every,
+                n * every,
+                NOW + n * every,
+                true
+            ),
+            None,
+            "repeat {n}"
+        );
+    }
+    assert_eq!(
+        auto.stall_episode("main_thread"),
+        Some(StallEpisode {
+            first_ms: 0,
+            last_ms: 4 * every,
+            notes: 5
+        })
+    );
+    assert!(auto.limiter.skipped().is_empty(), "repeats are not skips");
+    assert!(auto.take_due(DAY).is_none());
+    assert_eq!(auto.pending_len(), 1);
+    // Another side meanwhile: its own hang (the limits judge it).
+    assert_eq!(
+        auto.stall_noted("async_worker", NOW + every, every, NOW + every, true),
+        Some(Fire::Skipped("min_gap"))
+    );
+    // Past the gap since the last note: a new hang.
+    let later = 4 * every + STALL_EPISODE_GAP_MS + 1;
+    assert_eq!(
+        auto.stall_noted("main_thread", NOW + later, later, NOW + later, true),
+        Some(Fire::Opened)
+    );
+    assert_eq!(auto.stall_episode("main_thread").map(|e| e.notes), Some(1));
+    assert!(STALL_EPISODE_GAP_MS > crate::stall_watch::ERROR_EVERY.as_millis() as u64);
 }
 
 /// A crash is in the past: its report is packed at once, not after the merge window — a run that
@@ -413,6 +638,7 @@ fn a_crash_report_is_packed_at_once() {
             kind: AgentExitKind::Crash,
             at: Some(NOW - HOUR),
         },
+        None,
         NOW,
     )
     .expect("a crash");
@@ -542,7 +768,7 @@ fn triggers_in_the_window_merge() {
         auto.session_ended(
             SESSION,
             end_reason::ENCODER_ERROR,
-            10_000,
+            at(10_000, 10_000),
             NOW + 10_000,
             true
         ),
@@ -607,7 +833,7 @@ fn with_the_log_off_nothing_is_recorded_or_sent() {
         Fire::Ignored
     );
     assert_eq!(
-        auto.session_ended(SESSION, end_reason::PEER_ERROR, 0, NOW, false),
+        auto.session_ended(SESSION, end_reason::PEER_ERROR, at(0, 0), NOW, false),
         Some(Fire::Ignored)
     );
     assert!(auto.take_due(DAY).is_none());
@@ -964,7 +1190,7 @@ fn meta_of(prepared: &upload::Prepared) -> Value {
 fn the_metadata_carries_auto_as_the_contract_has_it() {
     let dir = TempDir::new("meta");
     let mut auto = Auto::new(Limiter::default());
-    auto.session_ended(SESSION, end_reason::ENCODER_ERROR, 0, NOW, true);
+    auto.session_ended(SESSION, end_reason::ENCODER_ERROR, at(0, 0), NOW, true);
     let c = auto.take_due(MERGE_WINDOW_MS).expect("due");
     let package = small_package(&dir, Some(SESSION));
     assert!(package
@@ -1387,6 +1613,7 @@ fn an_attempt_is_recorded_before_its_upload_starts() {
                 kind: AgentExitKind::Crash,
                 at: Some(NOW - HOUR),
             },
+            None,
             NOW,
         )
         .expect("a crash")

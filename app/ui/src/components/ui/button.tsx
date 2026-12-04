@@ -11,9 +11,19 @@ import { cn } from "../../lib/utils";
  *                Resume, Allow); lighter on hover, darker while pressed;
  *   secondary    tonal Graphite — everything that is an action but not *the* action;
  *   ghost        text-weight, for rows and icon buttons;
- *   destructive  tonal Cut — ends sessions or revokes access, never the default in its group;
+ *   danger       `secondary` with Cut words — a press that only opens a confirmation (a dialog,
+ *                or a confirm line in place of the row's actions); nothing is gone yet;
+ *   destructive  tonal Cut — the confirmation's own button, the one that ends sessions or revokes
+ *                access; never the default in its group;
  *   dangerQuiet  a neutral outline that turns Cut on hover — the idle kill switch;
  *   dangerSolid  solid Cut with Charcoal text, like lime — only the kill switch's confirmation.
+ *
+ * The kill switch has its own three looks: `dangerQuiet` while idle, `destructive` while someone
+ * is on (its press still only asks), `dangerSolid` for its confirmation. Everywhere else `danger`
+ * leads to the question and `destructive` answers it.
+ *
+ * An action repeated on every row (e.g. «Удалить из доверенных» on each device) stays `secondary`
+ * even when it asks first: three red labels in a row shout, and the red belongs to the question.
  *
  * No glows: a coloured shadow under a button says nothing the fill does not.
  *
@@ -43,6 +53,7 @@ const buttonVariants = cva(
           "border-transparent bg-accent font-semibold text-accent-ink hover:bg-accent-strong active:bg-accent-pressed",
         ghost:
           "border-transparent bg-transparent text-muted hover:bg-white/6 hover:text-ink disabled:border-transparent aria-disabled:border-transparent",
+        danger: "border-line bg-panel text-danger hover:border-line-strong hover:bg-panel-raised",
         destructive:
           "border-danger/35 bg-danger-dim font-semibold text-danger hover:border-danger/55 hover:bg-danger/15",
         dangerQuiet:
@@ -50,6 +61,25 @@ const buttonVariants = cva(
         dangerSolid:
           "border-transparent bg-danger-solid font-semibold text-danger-ink hover:brightness-110 active:brightness-95",
       },
+      /*
+       * Four heights, each with its role (buttons of one kind look alike, so a size is picked by
+       * what the button is for, never set by hand with `h-*`):
+       *   xs         24  the status lines' actions, and only theirs (below);
+       *   sm         32  an action in a card or a row: a row's own button, a card's answers, the
+       *                  name field's «Сохранить» inside its 36 px field;
+       *   default    36  a dialog's buttons, and the confirm line that takes a row's actions'
+       *                  place («Отмена · Отвязать»), as in a dialog;
+       *   block      40  the window's main action, full width (the kill switch, «Убрать ПК из пати»).
+       * Icon buttons are square and keep their square beside a long neighbour (`shrink-0`):
+       *   icon       32  an icon button in a row or in the window's header (Copy, Back), beside `sm`;
+       *   iconBlock  40  the icon button beside a `block` action (Settings by the kill switch);
+       *   close      28  the dialog's ✕, and only it: drawn 28, so the dialog's header keeps its
+       *                  28 px, taking presses 32×32 (the least target with a mouse) through a
+       *                  transparent `::before` 2 px past each side. No border (`border-0`): the
+       *                  `::before` is placed from the padding box, so a 1 px border would leave
+       *                  it 30; the hover fill is the same 28 square either way. Its colour
+       *                  (`text-faint`) and place (`-mr-1.5`) are the dialog's.
+       */
       size: {
         default: "h-9 px-3.5",
         sm: "h-8 px-3",
@@ -64,8 +94,10 @@ const buttonVariants = cva(
          */
         xs: "h-6 rounded-inner px-2.5",
         block: "h-10 w-full px-4",
-        icon: "size-9",
-        iconBlock: "size-10",
+        icon: "size-8 shrink-0",
+        iconBlock: "size-10 shrink-0",
+        close:
+          "relative size-7 shrink-0 border-0 before:absolute before:-inset-0.5 before:content-['']",
       },
     },
     defaultVariants: { variant: "secondary", size: "default" },

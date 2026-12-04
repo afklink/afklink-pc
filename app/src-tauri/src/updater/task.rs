@@ -225,7 +225,7 @@ pub(crate) trait UpdateIo: Send + Sync + 'static {
     fn sessions(&self) -> usize;
 
     /// What [`policy::decide`] looks at, sampled now.
-    fn conditions(&self, owner_asked: bool) -> Conditions;
+    fn conditions(&self, owner_asked: bool) -> impl Future<Output = Conditions> + Send;
 
     /// Put `ready` in place of the running exe. It comes back unless the task that installs lost it.
     fn apply(
@@ -234,7 +234,7 @@ pub(crate) trait UpdateIo: Send + Sync + 'static {
     ) -> impl Future<Output = (ApplyOutcome, Option<Downloaded>)> + Send;
 
     /// The watchdog has taken over: exit.
-    fn exit_for_update(&self);
+    fn exit_for_update(&self) -> impl Future<Output = ()> + Send;
 
     /// Tell the window ([`super::STATUS_EVENT`]).
     fn publish(&self, status: &UpdateStatusDto);
@@ -533,11 +533,15 @@ impl<I: UpdateIo> Updater<I> {
                     _ => None,
                 };
                 if let Some(version) = failed {
-                    let forgotten = apply::update_state(&self.dirs, |s| {
-                        if let Some(f) = s.forget(&version) {
-                            tracing::info!(%version, strikes = f.strikes, reason = %f.reason, "updates: the owner retries a version that failed; its record is cleared");
-                        }
-                    });
+                    let dirs = self.dirs.clone();
+                    let forgotten = off_runtime("forget a failure in state.json", move || {
+                        apply::update_state(&dirs, |s| {
+                            if let Some(f) = s.forget(&version) {
+                                tracing::info!(%version, strikes = f.strikes, reason = %f.reason, "updates: the owner retries a version that failed; its record is cleared");
+                            }
+                        })
+                    })
+                    .await;
                     if let Err(e) = forgotten {
                         tracing::warn!("updates: failure record not cleared: {e}");
                     }
@@ -606,7 +610,8 @@ impl<I: UpdateIo> Updater<I> {
             }
             Ok(answer) => {
                 self.next_check = now + CHECK_EVERY;
-                self.remember_check(answer.remote.as_ref(), answer.found.is_none());
+                self.remember_check(answer.remote.as_ref(), answer.found.is_none())
+                    .await;
                 match answer.found {
                     None => {
                         tracing::info!(
@@ -637,15 +642,18 @@ impl<I: UpdateIo> Updater<I> {
     }
 
     /// A check got an answer: its time for the section («проверено в 16:50»), and in `check.json`
-    /// for the next start. The window hears of it with the status that follows.
-    fn remember_check(&self, remote: Option<&Version>, up_to_date: bool) {
+    /// for the next start. The window hears of it with the status that follows. Written off the
+    /// runtime ([`off_runtime`]) and waited for.
+    async fn remember_check(&self, remote: Option<&Version>, up_to_date: bool) {
         let last = LastCheck {
             at_ms: state::now_ms(),
             version: self.current.to_string(),
             latest: remote.map(ToString::to_string),
             up_to_date,
         };
-        match state::save_check(&self.dirs.updates, &last) {
+        let dir = self.dirs.updates.clone();
+        let kept = last.clone();
+        match off_runtime("write check.json", move || state::save_check(&dir, &kept)).await {
             Ok(()) => tracing::debug!(?last, "updates: last check kept in check.json"),
             Err(e) => tracing::warn!(
                 "updates: last check not kept ({e}); the next start shows nothing until its own check"
@@ -668,7 +676,7 @@ impl<I: UpdateIo> Updater<I> {
                 return;
             }
         };
-        let st = self.load_state();
+        let st = load_state_off_runtime(&self.dirs).await;
         let retry = st.retry(&raw, state::now_ms());
         if retry != Retry::Now {
             if self.last_blocked.as_ref() != Some(&(version.clone(), retry)) {
@@ -795,16 +803,12 @@ impl<I: UpdateIo> Updater<I> {
         }
     }
 
-    fn load_state(&self) -> state::UpdateState {
-        load_state(&self.dirs)
-    }
-
     /// Install the downloaded update if nothing is in the way; else show what is.
     async fn maybe_apply(&mut self) {
         let Some(version) = self.ready.as_ref().map(|r| r.version.clone()) else {
             return;
         };
-        let c = self.io.conditions(self.owner_asked);
+        let c = self.io.conditions(self.owner_asked).await;
         let decision = policy::decide(&c);
         if self.last_decision != Some(decision) {
             match decision {
@@ -846,12 +850,12 @@ impl<I: UpdateIo> Updater<I> {
         match outcome {
             ApplyOutcome::HandedOver { watchdog_pid } => {
                 tracing::info!(watchdog_pid, to = %version, "updates: the watchdog took over; exiting so it can start {version}");
-                self.io.exit_for_update();
+                self.io.exit_for_update().await;
             }
             ApplyOutcome::NotNow { defer, why } => {
                 // What is in the way now, as the decision sees it (a session or a pairing prompt
                 // that appeared at the last moment); the reason `apply` gave if it sees nothing.
-                let defer = policy::decide(&self.io.conditions(self.owner_asked))
+                let defer = policy::decide(&self.io.conditions(self.owner_asked).await)
                     .err()
                     .unwrap_or(defer);
                 tracing::info!(%version, reason = defer.as_str(), "updates: not installed at the last moment: {why}; waiting again");
@@ -881,7 +885,7 @@ impl<I: UpdateIo> Updater<I> {
             }
             ApplyOutcome::Failed { why, strike } => {
                 tracing::error!(%version, strike, "updates: not applied: {why}");
-                self.record_strike(&version, strike);
+                self.record_strike(&version, strike).await;
                 self.owner_asked = false;
                 self.set_phase(
                     Phase::Blocked {
@@ -909,12 +913,17 @@ impl<I: UpdateIo> Updater<I> {
         }
     }
 
-    fn record_strike(&mut self, version: &Version, reason: &str) {
+    /// A strike in `state.json`, written off the runtime ([`off_runtime`]) and waited for.
+    async fn record_strike(&mut self, version: &Version, reason: &'static str) {
         let v = version.to_string();
-        let result = apply::update_state(&self.dirs, |s| {
-            let strikes = s.record_failure(&v, reason, false, state::now_ms());
-            tracing::info!(version = %v, strikes, reason, "updates: failure recorded");
-        });
+        let dirs = self.dirs.clone();
+        let result = off_runtime("record a failure in state.json", move || {
+            apply::update_state(&dirs, |s| {
+                let strikes = s.record_failure(&v, reason, false, state::now_ms());
+                tracing::info!(version = %v, strikes, reason, "updates: failure recorded");
+            })
+        })
+        .await;
         if let Err(e) = result {
             tracing::warn!("updates: failure not recorded: {e}");
         }
@@ -971,6 +980,63 @@ fn load_state(dirs: &Dirs) -> state::UpdateState {
         tracing::warn!("updates: {e}; taken as empty");
         state::UpdateState::default()
     })
+}
+
+/// [`load_state`] off the runtime ([`off_runtime`]).
+async fn load_state_off_runtime(dirs: &Dirs) -> state::UpdateState {
+    let dirs = dirs.clone();
+    off_runtime("read state.json", move || load_state(&dirs)).await
+}
+
+/// How often [`off_runtime`] says it is still waiting.
+const STILL_WAITING_EVERY: Duration = Duration::from_secs(5);
+
+/// Run `work` — the updater's file reads and writes — on Tauri's blocking pool, and wait for it
+/// there: the task waits, the runtime's worker does not, so a stalled disk cannot stop the app's
+/// timers and sockets. Never given up on (a write left behind could land after a later one), but
+/// each [`STILL_WAITING_EVERY`] of waiting is said at warn. A panic in `work` goes on in the calling
+/// task, as it would have in place; a runtime shutting down ends the task here.
+pub(crate) async fn off_runtime<T: Send + 'static>(
+    what: &'static str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let started = Instant::now();
+    let mut handle = std::pin::pin!(tauri::async_runtime::spawn_blocking(work));
+    let mut warn_at = started + STILL_WAITING_EVERY;
+    let joined = loop {
+        match tokio::time::timeout_at(warn_at.into(), handle.as_mut()).await {
+            Ok(joined) => break joined,
+            Err(_) => {
+                tracing::warn!(
+                    what,
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "updates: still waiting for blocking work (the disk stalled?)"
+                );
+                warn_at += STILL_WAITING_EVERY;
+            }
+        }
+    };
+    match joined {
+        Ok(value) => {
+            tracing::trace!(
+                what,
+                took_ms = started.elapsed().as_millis() as u64,
+                "updates: blocking work done"
+            );
+            value
+        }
+        Err(tauri::Error::JoinError(e)) if e.is_panic() => {
+            tracing::error!(what, "updates: blocking work panicked");
+            std::panic::resume_unwind(e.into_panic())
+        }
+        Err(e) => {
+            tracing::warn!(
+                what,
+                "updates: blocking work ended without a result ({e}); the runtime is shutting down"
+            );
+            std::future::pending().await
+        }
+    }
 }
 
 /// A download's progress, thinned out for the window: a new whole percent at most every
@@ -1125,7 +1191,11 @@ impl<R: Runtime> UpdateIo for TauriIo<R> {
         afklink_core::lock(&self.control.state).sessions.len()
     }
 
-    fn conditions(&self, owner_asked: bool) -> Conditions {
+    async fn conditions(&self, owner_asked: bool) -> Conditions {
+        // `state.json` first, off the runtime, and only when no watchdog answers already; then the
+        // agent's state, so what the decision sees of it is as fresh as it can be.
+        let in_flight =
+            process::watchdog_alive() || load_state_off_runtime(&self.dirs).await.attempt.is_some();
         let (sessions, pairing, online, paused) = {
             let s = afklink_core::lock(&self.control.state);
             (
@@ -1135,7 +1205,6 @@ impl<R: Runtime> UpdateIo for TauriIo<R> {
                 s.paused,
             )
         };
-        let in_flight = process::watchdog_alive() || load_state(&self.dirs).attempt.is_some();
         Conditions {
             auto_update: self.auto_update(),
             owner_asked,
@@ -1173,11 +1242,7 @@ impl<R: Runtime> UpdateIo for TauriIo<R> {
                 )
             }
         };
-        let hidden = self
-            .app
-            .get_webview_window("main")
-            .and_then(|w| w.is_visible().ok())
-            .is_some_and(|visible| !visible);
+        let hidden = window_hidden(&self.app).await;
         let control = self.control.clone();
         let dirs = self.dirs.clone();
         let from = self.current.clone();
@@ -1245,13 +1310,19 @@ impl<R: Runtime> UpdateIo for TauriIo<R> {
     /// for it, so the new version's quick return does not flicker in «Мои ПК» — on a thread of its
     /// own, since this runs on an async task and the goodbye's wait blocks (at most
     /// [`afklink_core::GOODBYE_BUDGET`]); then the exit. The exit's own goodbye finds it said.
-    fn exit_for_update(&self) {
+    async fn exit_for_update(&self) {
         // The next start's `last_exit` (`afklink_core::run_state`): an update's, whichever way this
         // process goes from here — the app's exit that follows finds it recorded and keeps it.
-        afklink_core::run_state::record_exit(
-            afklink_core::run_state::ExitKind::Update,
-            "exiting for the update's watchdog",
-        );
+        // Written off the runtime (a file), and waited for: recorded before anything below runs.
+        // The blocking pool's threads carry the runtime's thread name, so the record's flush is
+        // still handed to the run state's thread, as on a worker.
+        off_runtime("record the update's exit", || {
+            afklink_core::run_state::record_exit(
+                afklink_core::run_state::ExitKind::Update,
+                "exiting for the update's watchdog",
+            );
+        })
+        .await;
         std::thread::spawn(|| {
             std::thread::sleep(EXIT_FALLBACK);
             tracing::warn!(
@@ -1348,29 +1419,35 @@ pub(crate) async fn watch_health<R: Runtime>(
     }
     // Put back by the watchdog: the update is over, rolled back — the strike the watchdog recorded
     // says why, and when (the event's `at`, the same however often this start is repeated).
+    // Off the runtime ([`off_runtime`]): `state.json` read, the event queue's file written.
     if let Launch::RolledBack { from, .. } = &launch {
         let failed = from.to_string();
-        let failure = state::load_state(&dirs.updates)
-            .map_err(|e| tracing::warn!("updates: {e}; the rollback's reason is unknown"))
-            .ok()
-            .and_then(|st| st.failures.get(&failed).cloned());
-        update_finished(
-            &current.to_string(),
-            &failed,
-            afklink_protocol::metrics::UpdateOutcome::RolledBack,
-            failure.as_ref().map(|f| f.reason.as_str()),
-            failure.as_ref().map_or_else(
-                || OutcomeAt {
-                    at: state::now_ms(),
-                    source: "now_no_strike_on_disk",
-                },
-                |f| OutcomeAt {
-                    at: f.last_at_ms,
-                    source: "state_json_strike",
-                },
-            ),
-            "started by the watchdog after a rollback",
-        );
+        let me = current.to_string();
+        let updates = dirs.updates.clone();
+        off_runtime("record the rollback's outcome", move || {
+            let failure = state::load_state(&updates)
+                .map_err(|e| tracing::warn!("updates: {e}; the rollback's reason is unknown"))
+                .ok()
+                .and_then(|st| st.failures.get(&failed).cloned());
+            update_finished(
+                &me,
+                &failed,
+                afklink_protocol::metrics::UpdateOutcome::RolledBack,
+                failure.as_ref().map(|f| f.reason.as_str()),
+                failure.as_ref().map_or_else(
+                    || OutcomeAt {
+                        at: state::now_ms(),
+                        source: "now_no_strike_on_disk",
+                    },
+                    |f| OutcomeAt {
+                        at: f.last_at_ms,
+                        source: "state_json_strike",
+                    },
+                ),
+                "started by the watchdog after a rollback",
+            );
+        })
+        .await;
     }
     let mut verifying = match &launch {
         Launch::RolledBack { from, .. } => {
@@ -1403,14 +1480,24 @@ pub(crate) async fn watch_health<R: Runtime>(
         let now = Instant::now();
         if connected {
             if let Some((failed, _)) = verifying.take() {
-                settle_verdict(&dirs, &failed, true);
+                settle_verdict_off_runtime(&dirs, failed, true).await;
             }
         }
         if connected && !reported && now >= next_beat {
             // Health is the server reached *and* the window thread answering: a new version whose
             // event loop hangs must not pass for a working one.
             if main_thread_answers(&app).await {
-                report_health(&app, &dirs, &current, locale, came_from.as_deref());
+                let (app, dirs, current, from) = (
+                    app.clone(),
+                    dirs.clone(),
+                    current.clone(),
+                    came_from.clone(),
+                );
+                // Waited for: the heartbeat that follows rewrites the file this writes.
+                off_runtime("report health", move || {
+                    report_health(&app, &dirs, &current, locale, from.as_deref());
+                })
+                .await;
                 reported = true;
                 beating_until = Some(now + BEAT_FOR);
             } else if !silent_logged {
@@ -1424,10 +1511,18 @@ pub(crate) async fn watch_health<R: Runtime>(
                 beating_until = None;
                 // Past the watchdog's probation: it has decided — and this process still runs, so
                 // not a rollback. `state.json` says whether it recorded the success.
-                confirmed_after_probation(&dirs, &current, came_from.as_deref());
+                let (dirs, current, from) = (dirs.clone(), current.clone(), came_from.clone());
+                off_runtime(
+                    "look whether the watchdog confirmed the update",
+                    move || {
+                        confirmed_after_probation(&dirs, &current, from.as_deref());
+                    },
+                )
+                .await;
             } else if now >= next_beat {
                 if main_thread_answers(&app).await {
-                    beat(&dirs, &current);
+                    let (dirs, current) = (dirs.clone(), current.clone());
+                    off_runtime("write a heartbeat", move || beat(&dirs, &current)).await;
                 } else if !silent_logged {
                     tracing::warn!("updates: the window thread does not answer on probation; no heartbeat (the watchdog rolls back if it stays so)");
                     silent_logged = true;
@@ -1455,7 +1550,7 @@ pub(crate) async fn watch_health<R: Runtime>(
                     .is_some_and(|(_, at)| Instant::now() >= *at)
                 {
                     if let Some((failed, _)) = verifying.take() {
-                        settle_verdict(&dirs, &failed, false);
+                        settle_verdict_off_runtime(&dirs, failed, false).await;
                     }
                 }
             }
@@ -1484,35 +1579,77 @@ async fn sleep_until(deadline: Option<Instant>) {
     }
 }
 
-/// Whether the window thread (Tauri's event loop) runs a closure within [`MAIN_THREAD_ANSWER`].
-async fn main_thread_answers<R: Runtime>(app: &AppHandle<R>) -> bool {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    if let Err(e) = app.run_on_main_thread(move || {
-        let _ = tx.send(());
-    }) {
-        tracing::warn!("updates: the window thread not reached: {e}");
-        return false;
-    }
-    match tokio::time::timeout(MAIN_THREAD_ANSWER, rx).await {
-        Ok(Ok(())) => true,
-        Ok(Err(_)) => {
-            tracing::debug!("updates: the window thread dropped the check unanswered");
-            false
-        }
-        Err(_) => {
+/// The window thread's answer to [`window_hidden`]: the main window's visibility, `None` with no
+/// main window.
+type VisibleAnswer = Option<Result<bool, String>>;
+
+/// [`window_hidden`]'s errand, at most one waiting on the window thread.
+static VISIBLE_ASKED: crate::main_thread::AskSlot<VisibleAnswer> =
+    crate::main_thread::AskSlot::new();
+
+/// [`main_thread_answers`]'s errand, at most one waiting on the window thread.
+static ANSWER_ASKED: crate::main_thread::AskSlot<()> = crate::main_thread::AskSlot::new();
+
+/// Whether the main window is hidden now: asked on the window thread, where its getters belong
+/// ([`crate::main_thread::ask`], at most [`MAIN_THREAD_ANSWER`]). No answer is taken as shown, as a
+/// window that cannot be asked always was.
+async fn window_hidden<R: Runtime>(app: &AppHandle<R>) -> bool {
+    let handle = app.clone();
+    let answer = crate::main_thread::ask(
+        app,
+        &VISIBLE_ASKED,
+        "updates: whether the window is visible, for the new version",
+        MAIN_THREAD_ANSWER,
+        move || {
+            handle
+                .get_webview_window("main")
+                .map(|w| w.is_visible().map_err(|e| e.to_string()))
+        },
+    )
+    .await;
+    match answer {
+        Some(Some(Ok(visible))) => {
             tracing::debug!(
-                timeout_ms = MAIN_THREAD_ANSWER.as_millis() as u64,
-                "updates: the window thread did not answer in time"
+                visible,
+                "updates: the window's visibility, for the new version"
             );
+            !visible
+        }
+        Some(Some(Err(e))) => {
+            tracing::debug!("updates: the window's visibility unknown ({e}); taken as shown");
+            false
+        }
+        Some(None) => {
+            tracing::debug!("updates: no main window; taken as shown");
+            false
+        }
+        None => {
+            tracing::debug!("updates: the window thread did not say; the window taken as shown");
             false
         }
     }
+}
+
+/// Whether the window thread (Tauri's event loop) runs a closure within [`MAIN_THREAD_ANSWER`]
+/// ([`crate::main_thread::ask`]: one at a time waits on it).
+async fn main_thread_answers<R: Runtime>(app: &AppHandle<R>) -> bool {
+    crate::main_thread::ask(
+        app,
+        &ANSWER_ASKED,
+        "updates: the window thread's answer on probation",
+        MAIN_THREAD_ANSWER,
+        || (),
+    )
+    .await
+    .is_some()
 }
 
 /// A heartbeat on probation: `health.json` rewritten with a new `beat_at_ms`.
 fn beat(dirs: &Dirs, current: &Version) {
     let me = current.to_string();
     let pid = std::process::id();
+    // Read and written whole under the lock: a clean-quit mark written meanwhile is kept.
+    let _one_writer = state::health_file_lock();
     let mut health = match state::load_health(&dirs.updates) {
         Ok(Some(h)) if h.is_from(&me, pid) => h,
         other => {
@@ -1584,6 +1721,9 @@ fn settle_startup(dirs: &Dirs, me: &str, rolled_back: bool) -> (bool, Option<Str
     if let Some(exe) = &exe {
         apply::remove_restore_leftovers(exe);
     }
+    // `state.json` read, settled and written under its lock; a watchdog to adopt is started after,
+    // with the lock released (starting it waits for its answer).
+    let one_writer = state::state_file_lock();
     let mut st = state::load_state(&dirs.updates).unwrap_or_else(|e| {
         tracing::warn!("updates: {e}; taken as empty");
         state::UpdateState::default()
@@ -1609,15 +1749,14 @@ fn settle_startup(dirs: &Dirs, me: &str, rolled_back: bool) -> (bool, Option<Str
     );
     let mut on_probation = false;
     let mut changed = false;
+    let mut adopt = None;
     let came_from = st.attempt.as_ref().map(|a| a.from.clone());
     match resolution {
         StartupResolution::Nothing => {}
         StartupResolution::OnProbation { need_watchdog } => {
             on_probation = true;
             if need_watchdog {
-                if let (Some(attempt), Some(exe)) = (&st.attempt, &exe) {
-                    adopt_watchdog(dirs, attempt, exe, me);
-                }
+                adopt = st.attempt.clone();
             }
         }
         StartupResolution::Confirmed => {
@@ -1680,6 +1819,10 @@ fn settle_startup(dirs: &Dirs, me: &str, rolled_back: bool) -> (bool, Option<Str
             tracing::warn!("updates: state.json not written: {e}");
         }
     }
+    drop(one_writer);
+    if let (Some(attempt), Some(exe)) = (&adopt, &exe) {
+        adopt_watchdog(dirs, attempt, exe, me);
+    }
     (on_probation, came_from)
 }
 
@@ -1730,15 +1873,8 @@ fn report_health<R: Runtime>(
 ) {
     let me = current.to_string();
     let pid = std::process::id();
-    let now = state::now_ms();
-    let health = state::Health {
-        version: me.clone(),
-        pid,
-        healthy_at_ms: Some(now),
-        beat_at_ms: Some(now),
-        quit_at_ms: None,
-    };
-    match state::save_health(&dirs.updates, &health) {
+    let (health, saved) = write_health_report(dirs, &me, pid, state::now_ms());
+    match saved {
         Ok(()) => {
             tracing::info!(version = %me, pid, "updates: connected to the server on probation; health reported")
         }
@@ -1770,6 +1906,47 @@ fn report_health<R: Runtime>(
             );
         }
     }
+}
+
+/// [`settle_verdict`] off the runtime ([`off_runtime`]), waited for.
+async fn settle_verdict_off_runtime(dirs: &Dirs, failed: String, reachable: bool) {
+    let dirs = dirs.clone();
+    off_runtime("write the verdict on the failed version", move || {
+        settle_verdict(&dirs, &failed, reachable);
+    })
+    .await;
+}
+
+/// `health.json` for this process's first health report, read and written under the lock: healthy
+/// and beating `now`, and a clean-quit mark this process wrote already (a quit racing the report)
+/// kept. The report as written, and whether it was.
+fn write_health_report(
+    dirs: &Dirs,
+    me: &str,
+    pid: u32,
+    now: u64,
+) -> (state::Health, Result<(), String>) {
+    let _one_writer = state::health_file_lock();
+    let quit_at_ms = match state::load_health(&dirs.updates) {
+        Ok(Some(h)) if h.is_from(me, pid) => h.quit_at_ms,
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!("updates: {e}; the health report is written over it");
+            None
+        }
+    };
+    if quit_at_ms.is_some() {
+        tracing::debug!("updates: this process's clean-quit mark is kept in the health report");
+    }
+    let health = state::Health {
+        version: me.to_string(),
+        pid,
+        healthy_at_ms: Some(now),
+        beat_at_ms: Some(now),
+        quit_at_ms,
+    };
+    let saved = state::save_health(&dirs.updates, &health);
+    (health, saved)
 }
 
 /// The restored version's verdict on the failed one.
@@ -1816,6 +1993,9 @@ fn toast<R: Runtime>(app: &AppHandle<R>, locale: Locale, text: NativeText, versi
 /// `health.json` gets `quit` when this process, on probation, exits cleanly.
 pub(crate) fn report_quit(p: &Probation) {
     let pid = std::process::id();
+    // Read and written whole under the lock: a heartbeat in flight cannot write over the mark.
+    // Only file work under it (the heartbeat's thread holds it for one read and one write).
+    let one_writer = state::health_file_lock();
     let mut health = match state::load_health(&p.dirs.updates) {
         Ok(Some(h)) if h.is_from(&p.version, pid) => h,
         _ => state::Health {
@@ -1827,7 +2007,9 @@ pub(crate) fn report_quit(p: &Probation) {
         },
     };
     health.quit_at_ms = Some(state::now_ms());
-    match state::save_health(&p.dirs.updates, &health) {
+    let saved = state::save_health(&p.dirs.updates, &health);
+    drop(one_writer);
+    match saved {
         Ok(()) => {
             tracing::info!(version = %p.version, healthy = health.healthy_at_ms.is_some(), "updates: clean exit on probation reported");
             // The watchdog's rule: a clean exit after health is the update's success
@@ -2023,6 +2205,12 @@ mod tests {
         applied: Mutex<Vec<String>>,
         exited: AtomicBool,
         published: Mutex<Vec<UpdateStatusDto>>,
+        /// The next `apply` fails with this strike, once.
+        fail_apply: Mutex<Option<&'static str>>,
+        /// The loop's folder, to look at `state.json` when the window is told «rolled back».
+        dir: Mutex<Option<PathBuf>>,
+        /// The failures in `state.json` at each «rolled back» status, as the window was told it.
+        failures_when_blocked: Mutex<Vec<usize>>,
     }
 
     impl Fake {
@@ -2040,6 +2228,9 @@ mod tests {
                 applied: Mutex::new(Vec::new()),
                 exited: AtomicBool::new(false),
                 published: Mutex::new(Vec::new()),
+                fail_apply: Mutex::new(None),
+                dir: Mutex::new(None),
+                failures_when_blocked: Mutex::new(Vec::new()),
             }
         }
 
@@ -2136,7 +2327,7 @@ mod tests {
             self.sessions.load(SeqCst)
         }
 
-        fn conditions(&self, owner_asked: bool) -> Conditions {
+        async fn conditions(&self, owner_asked: bool) -> Conditions {
             Conditions {
                 auto_update: self.auto_update(),
                 owner_asked,
@@ -2150,6 +2341,15 @@ mod tests {
         }
 
         async fn apply(&self, ready: Downloaded) -> (ApplyOutcome, Option<Downloaded>) {
+            if let Some(strike) = afklink_core::lock(&self.fail_apply).take() {
+                return (
+                    ApplyOutcome::Failed {
+                        why: "the test's failed swap".into(),
+                        strike,
+                    },
+                    Some(ready),
+                );
+            }
             if let Some(defer) = afklink_core::lock(&self.last_moment).take() {
                 return (
                     ApplyOutcome::NotNow {
@@ -2163,11 +2363,17 @@ mod tests {
             (ApplyOutcome::HandedOver { watchdog_pid: 42 }, Some(ready))
         }
 
-        fn exit_for_update(&self) {
+        async fn exit_for_update(&self) {
             self.exited.store(true, SeqCst);
         }
 
         fn publish(&self, status: &UpdateStatusDto) {
+            if status.state == "rolled_back" {
+                if let Some(dir) = afklink_core::lock(&self.dir).as_ref() {
+                    let failures = state::load_state(dir).map_or(0, |s| s.failures.len());
+                    afklink_core::lock(&self.failures_when_blocked).push(failures);
+                }
+            }
             afklink_core::lock(&self.published).push(status.clone());
         }
     }
@@ -2627,6 +2833,102 @@ mod tests {
         // Another version on an ordinary start: nothing until its own check.
         let (other, _tx) = updater_in(Fake::new(), &normal(), &dir, "0.1.2");
         assert_eq!(phase(&other), Phase::Idle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed install: its strike is in `state.json` before the window hears «rolled back».
+    #[test]
+    fn a_failed_install_is_recorded_before_the_window_is_told() {
+        let dir = temp_dir();
+        let fake = Fake::new();
+        fake.answer(Ok(Some("0.1.1")));
+        *afklink_core::lock(&fake.fail_apply) = Some("swap_failed");
+        *afklink_core::lock(&fake.dir) = Some(dir.clone());
+        let (mut u, _tx) = updater_in(fake, &normal(), &dir, "0.1.0");
+        block_on(u.check(Why::Scheduled));
+        assert_eq!(
+            phase(&u),
+            Phase::Blocked {
+                version: "0.1.1".into()
+            }
+        );
+        assert_eq!(*afklink_core::lock(&u.io.failures_when_blocked), [1]);
+        let st = state::load_state(&dir).unwrap();
+        assert_eq!(st.failures["0.1.1"].reason, "swap_failed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clean quit on probation, then a heartbeat or the first health report (racing it): the
+    /// quit mark stays in `health.json`, so the watchdog does not take the quit for a crash.
+    #[test]
+    fn a_quit_mark_survives_a_later_heartbeat_and_health_report() {
+        let dir = temp_dir();
+        let dirs = Dirs {
+            updates: dir.clone(),
+        };
+        let version = Version::parse("0.1.1").unwrap();
+        let probation = Probation {
+            dirs: dirs.clone(),
+            version: version.to_string(),
+            from: None,
+        };
+        let quit_at = |dir: &Path| state::load_health(dir).unwrap().unwrap().quit_at_ms;
+
+        report_quit(&probation);
+        let quit = quit_at(&dir);
+        assert!(quit.is_some());
+        beat(&dirs, &version);
+        assert_eq!(quit_at(&dir), quit, "the heartbeat keeps the quit mark");
+
+        let (_, saved) = write_health_report(&dirs, "0.1.1", std::process::id(), 7);
+        saved.unwrap();
+        let health = state::load_health(&dir).unwrap().unwrap();
+        assert_eq!(
+            health.quit_at_ms, quit,
+            "the health report keeps the quit mark"
+        );
+        assert_eq!(health.healthy_at_ms, Some(7));
+
+        // Another process's mark is not this one's: the report starts clean.
+        let (_, saved) = write_health_report(&dirs, "0.1.1", std::process::id() + 1, 8);
+        saved.unwrap();
+        assert_eq!(quit_at(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The loop's file work runs on the blocking pool, not on the thread that polls the loop.
+    #[test]
+    fn file_work_runs_off_the_loops_thread() {
+        let caller = std::thread::current().id();
+        let ran_on = block_on(off_runtime("a test's work", || std::thread::current().id()));
+        assert_ne!(ran_on, caller);
+    }
+
+    /// A folder the loop cannot read or write (here a file in its place): the check still shows its
+    /// answer and its time, the state is taken as empty (an unreadable file), and the loop goes on
+    /// to hand the update to `apply` — the fake's; the real one stops before the swap when it cannot
+    /// record the attempt (`apply::tests`).
+    #[test]
+    fn files_that_cannot_be_read_or_written_do_not_stop_the_loop() {
+        let dir = temp_dir();
+        let not_a_dir = dir.join("updates");
+        std::fs::write(&not_a_dir, b"a file where the folder should be").unwrap();
+
+        let (mut u, _tx) = updater_in(Fake::new(), &normal(), &not_a_dir, "0.1.0");
+        block_on(u.check(Why::Scheduled));
+        assert_eq!(phase(&u), Phase::UpToDate);
+        assert!(afklink_core::lock(&u.shared).checked_at_ms.is_some());
+        assert!(
+            !matches!(state::load_check(&not_a_dir), Ok(Some(_))),
+            "nothing was kept"
+        );
+
+        let fake = Fake::new();
+        fake.answer(Ok(Some("0.1.1")));
+        let (mut u, _tx) = updater_in(fake, &normal(), &not_a_dir, "0.1.0");
+        block_on(u.check(Why::Scheduled));
+        assert_eq!(u.io.applied(), ["0.1.1"]);
+        assert!(u.io.exited.load(SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -42,6 +42,7 @@ mod game_helper;
 mod game_only;
 mod guest_toast;
 mod home;
+mod hotkeys;
 mod instance_probe;
 mod journal_view;
 mod log_file;
@@ -50,6 +51,7 @@ mod log_route;
 mod main_thread;
 mod pair_prompt;
 mod staged_file;
+mod stall_stack;
 mod stall_watch;
 mod start_failure;
 mod supervise;
@@ -1473,12 +1475,19 @@ fn spawn_state_watcher(
             }
             // «Управление не доходит»: the highlight goes once the window has read the driver
             // installed; the toast goes out once a session while the presses are blocked and the
-            // main window is not on screen (`driver_hint`). Not under the state's lock.
+            // main window is not on screen (`driver_hint`). Not under the state's lock. Where the
+            // window is, only when the toast is due: looked at on the main thread, waited for a
+            // second at most (`driver_hint::window_presence`) — not by window calls from this task.
             driver_hint::clear_when_installed(&control, highlighted, input_blocked);
             let live: Vec<String> = sessions.iter().map(|(id, _, _)| id.clone()).collect();
-            match driver_toast.poll(input_blocked, &live, || {
-                driver_hint::main_window_presence(&app)
-            }) {
+            let step = match driver_toast.due(input_blocked, &live) {
+                None => driver_hint::ToastStep::Nothing,
+                Some(due) => {
+                    let presence = driver_hint::window_presence(&app).await;
+                    driver_toast.decide(due, presence)
+                }
+            };
+            match step {
                 driver_hint::ToastStep::Nothing => {}
                 driver_hint::ToastStep::Show { sessions: due, why } => {
                     // The event bold, what to do under it; no «AFKLink» title (`toast`).
@@ -2376,6 +2385,17 @@ pub fn run() {
     // thread before the runtime, as config.json is; a damaged list opens damaged (every key denied,
     // repaired from the window) and never stops the app.
     let agent = agent.with_trust_store(afklink_core::viewer_keys::TrustStore::open_default());
+    // The owner's hotkeys (`hotkeys`): what config.json binds, registered with Windows by their
+    // thread (started in `setup` past the single-instance lock), which hands the guard on every
+    // viewer's input what it registered (`afklink_core::owner_hotkeys`).
+    let hotkey_guard = Arc::new(afklink_core::owner_hotkeys::HotkeyGuard::new(Box::new(
+        afklink_input::SystemKeyboard,
+    )));
+    let owner_hotkeys = {
+        let bound = afklink_core::lock(&control.config).hotkeys.clone();
+        hotkeys::Hotkeys::new(Arc::clone(&hotkey_guard), &bound)
+    };
+    let agent = agent.with_owner_hotkeys(hotkey_guard);
     // Subscribed before the agent runs, so the updater's health watcher cannot miss the first
     // connection to the server — what a new version on probation reports to the watchdog.
     let update_events = control.subscribe();
@@ -2409,6 +2429,7 @@ pub fn run() {
         .manage(build)
         .manage(diagnostics)
         .manage(journal)
+        .manage(owner_hotkeys)
         .manage(home::HomeLog::default())
         .manage(access)
         // The main window out of the video while the pairing panel is open.
@@ -2512,6 +2533,8 @@ pub fn run() {
             // The goodbye to the backend when Windows ends the session or goes to sleep, and the
             // reconnect when it comes back (`system_events`).
             system_events::start(app.state::<AgentControl>().inner().clone());
+            // The owner's hotkeys, on a thread of their own, whether the window is open or not.
+            hotkeys::start(app.handle().clone(), locale);
             app.state::<diagnostics::Diagnostics>()
                 .track_sessions(session_events);
             // The automatic report after a crash, an outage, a failed session or a hang
@@ -2561,6 +2584,15 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            // «Прервать сеанс» above it while someone is connected (the tray's thread puts it in
+            // and takes it out): the sessions end, access stays open. Created now, shown only then.
+            let end_session = MenuItem::with_id(
+                app,
+                "end_session",
+                NativeText::TrayEndSession.t(locale),
+                true,
+                None::<&str>,
+            )?;
             // «Возобновить» takes the kill switch's place while the PC is paused (the tray's thread
             // swaps them), so the owner who paused from the tray can resume from it too. Created
             // now, shown only then.
@@ -2599,6 +2631,15 @@ pub fn run() {
                             send_command(&control, AgentCommand::KillSwitch, "tray");
                         } else {
                             tracing::error!("tray: kill switch pressed, but the agent is not running");
+                        }
+                    }
+                    "end_session" => {
+                        if let Some(control) = app.try_state::<AgentControl>() {
+                            let live = afklink_core::lock(&control.state).sessions.len();
+                            tracing::info!(live, "owner pressed «Прервать сеанс» in the tray");
+                            send_command(&control, AgentCommand::EndSessions, "tray");
+                        } else {
+                            tracing::error!("tray: «Прервать сеанс» pressed, but the agent is not running");
                         }
                     }
                     "resume" => {
@@ -2646,6 +2687,7 @@ pub fn run() {
                     status: status_item.clone(),
                     kill: kill.clone(),
                     resume,
+                    end_session,
                 },
             ));
 
@@ -2754,6 +2796,12 @@ pub fn run() {
                             if let Err(e) = window.hide() {
                                 tracing::debug!(window = window.label(), "window not hidden: {e}");
                             }
+                            // A capture of a new hotkey cannot be finished in a hidden window.
+                            if window.label() == "main" {
+                                if let Some(hotkeys) = window.try_state::<hotkeys::Hotkeys>() {
+                                    hotkeys.window_hidden();
+                                }
+                            }
                             tracing::debug!(window = window.label(), "window closed: parked in the tray");
                             if window.label() == pair_prompt::WINDOW {
                                 if let Some(prompt) = window.try_state::<pair_prompt::PairPrompt>() {
@@ -2800,6 +2848,11 @@ pub fn run() {
             cancel_owner_request,
             kill_switch,
             resume_sessions,
+            hotkeys::end_sessions,
+            hotkeys::get_hotkeys,
+            hotkeys::set_hotkey,
+            hotkeys::reset_hotkey,
+            hotkeys::hotkey_capture,
             set_name,
             retry_connection,
             set_autostart,

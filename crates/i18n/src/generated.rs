@@ -23,6 +23,8 @@ pub enum NativeText {
     DurationMinutes,
     /// «меньше минуты»
     DurationUnderMinute,
+    /// «Доступ уже приостановлен\nНажми „Возобновить“ в окне AFKLink или в трее»
+    NotifyAlreadyPaused,
     /// «Браузер на {platform}»
     NotifyDeviceBrowser,
     /// «Браузер»
@@ -43,6 +45,8 @@ pub enum NativeText {
     NotifyDriverNeeded,
     /// «Новый гость: {user}\nПо ссылке владельца»
     NotifyGuestInvited,
+    /// «Нет активных сеансов»
+    NotifyNoSessions,
     /// «{user} просит доступ к компьютеру»
     NotifyPairRequestBody,
     /// «Запрос на доступ»
@@ -59,6 +63,8 @@ pub enum NativeText {
     NotifyPartyLeader,
     /// «ПК убран из пати „{party}“»
     NotifyPartyLeft,
+    /// «Доступ приостановлен\nНажми „Возобновить“ в окне AFKLink или в трее»
+    NotifyPaused,
     /// «{user} отключается»
     NotifySessionEnded,
     /// «{user} управляет ПК»
@@ -75,6 +81,8 @@ pub enum NativeText {
     StartupWebViewMissing,
     /// «AFKLink: во время сеанса запускает выбранную игру и возвращает её на экран»
     TaskGameHelper,
+    /// «Прервать сеанс»
+    TrayEndSession,
     /// «Приостановить доступ»
     TrayKill,
     /// «Выход»
@@ -107,6 +115,7 @@ impl NativeText {
             Self::DurationHours => "duration.hours.native",
             Self::DurationMinutes => "duration.minutes.native",
             Self::DurationUnderMinute => "duration.underMinute.native",
+            Self::NotifyAlreadyPaused => "notify.alreadyPaused.native",
             Self::NotifyDeviceBrowser => "notify.deviceBrowser.native",
             Self::NotifyDeviceBrowserAny => "notify.deviceBrowserAny.native",
             Self::NotifyDeviceDesktop => "notify.deviceDesktop.native",
@@ -117,6 +126,7 @@ impl NativeText {
             Self::NotifyDeviceUnknown => "notify.deviceUnknown.native",
             Self::NotifyDriverNeeded => "notify.driverNeeded.native",
             Self::NotifyGuestInvited => "notify.guestInvited.native",
+            Self::NotifyNoSessions => "notify.noSessions.native",
             Self::NotifyPairRequestBody => "notify.pairRequestBody.native",
             Self::NotifyPairRequestTitle => "notify.pairRequestTitle.native",
             Self::NotifyPartyAdded => "notify.partyAdded.native",
@@ -125,6 +135,7 @@ impl NativeText {
             Self::NotifyPartyGuest => "notify.partyGuest.native",
             Self::NotifyPartyLeader => "notify.partyLeader.native",
             Self::NotifyPartyLeft => "notify.partyLeft.native",
+            Self::NotifyPaused => "notify.paused.native",
             Self::NotifySessionEnded => "notify.sessionEnded.native",
             Self::NotifySessionStarted => "notify.sessionStarted.native",
             Self::NotifyTitle => "notify.title.native",
@@ -133,6 +144,7 @@ impl NativeText {
             Self::StartupWebViewDownload => "startup.webViewDownload.native",
             Self::StartupWebViewMissing => "startup.webViewMissing.native",
             Self::TaskGameHelper => "task.gameHelper.native",
+            Self::TrayEndSession => "tray.endSession.native",
             Self::TrayKill => "tray.kill.native",
             Self::TrayQuit => "tray.quit.native",
             Self::TrayResume => "tray.resume.native",
@@ -159,6 +171,8 @@ impl NativeText {
             (Self::DurationMinutes, Locale::En) => "{minutes} min",
             (Self::DurationUnderMinute, Locale::Ru) => "меньше минуты",
             (Self::DurationUnderMinute, Locale::En) => "under a minute",
+            (Self::NotifyAlreadyPaused, Locale::Ru) => "Доступ уже приостановлен\nНажми «Возобновить» в окне AFKLink или в трее",
+            (Self::NotifyAlreadyPaused, Locale::En) => "Access already paused\nClick “Resume” in the AFKLink window or tray",
             (Self::NotifyDeviceBrowser, Locale::Ru) => "Браузер на {platform}",
             (Self::NotifyDeviceBrowser, Locale::En) => "Browser on {platform}",
             (Self::NotifyDeviceBrowserAny, Locale::Ru) => "Браузер",
@@ -179,6 +193,8 @@ impl NativeText {
             (Self::NotifyDriverNeeded, Locale::En) => "Controls aren't reaching the game\nInstall the driver in the AFKLink window",
             (Self::NotifyGuestInvited, Locale::Ru) => "Новый гость: {user}\nПо ссылке владельца",
             (Self::NotifyGuestInvited, Locale::En) => "New guest: {user}\nVia the owner's link",
+            (Self::NotifyNoSessions, Locale::Ru) => "Нет активных сеансов",
+            (Self::NotifyNoSessions, Locale::En) => "No active sessions",
             (Self::NotifyPairRequestBody, Locale::Ru) => "{user} просит доступ к компьютеру",
             (Self::NotifyPairRequestBody, Locale::En) => "{user} is requesting access to the computer",
             (Self::NotifyPairRequestTitle, Locale::Ru) => "Запрос на доступ",
@@ -195,6 +211,8 @@ impl NativeText {
             (Self::NotifyPartyLeader, Locale::En) => "New leader of “{party}”: {user}",
             (Self::NotifyPartyLeft, Locale::Ru) => "ПК убран из пати «{party}»",
             (Self::NotifyPartyLeft, Locale::En) => "PC removed from “{party}”",
+            (Self::NotifyPaused, Locale::Ru) => "Доступ приостановлен\nНажми «Возобновить» в окне AFKLink или в трее",
+            (Self::NotifyPaused, Locale::En) => "Access paused\nClick “Resume” in the AFKLink window or tray",
             (Self::NotifySessionEnded, Locale::Ru) => "{user} отключается",
             (Self::NotifySessionEnded, Locale::En) => "{user} disconnected",
             (Self::NotifySessionStarted, Locale::Ru) => "{user} управляет ПК",
@@ -211,6 +229,8 @@ impl NativeText {
             (Self::StartupWebViewMissing, Locale::En) => "AFKLink needs the Microsoft Edge WebView2 Runtime.",
             (Self::TaskGameHelper, Locale::Ru) => "AFKLink: во время сеанса запускает выбранную игру и возвращает её на экран",
             (Self::TaskGameHelper, Locale::En) => "AFKLink: during a session, starts the chosen game and brings it back to the front",
+            (Self::TrayEndSession, Locale::Ru) => "Прервать сеанс",
+            (Self::TrayEndSession, Locale::En) => "End session",
             (Self::TrayKill, Locale::Ru) => "Приостановить доступ",
             (Self::TrayKill, Locale::En) => "Pause access",
             (Self::TrayQuit, Locale::Ru) => "Выход",
@@ -237,12 +257,13 @@ impl NativeText {
 
 /// Every native string, for tests that walk the set.
 #[rustfmt::skip]
-pub const ALL_NATIVE_TEXT: [NativeText; 41] = [
+pub const ALL_NATIVE_TEXT: [NativeText; 45] = [
     NativeText::DialogGameLaunchFilter,
     NativeText::DialogGameLaunchTitle,
     NativeText::DurationHours,
     NativeText::DurationMinutes,
     NativeText::DurationUnderMinute,
+    NativeText::NotifyAlreadyPaused,
     NativeText::NotifyDeviceBrowser,
     NativeText::NotifyDeviceBrowserAny,
     NativeText::NotifyDeviceDesktop,
@@ -253,6 +274,7 @@ pub const ALL_NATIVE_TEXT: [NativeText; 41] = [
     NativeText::NotifyDeviceUnknown,
     NativeText::NotifyDriverNeeded,
     NativeText::NotifyGuestInvited,
+    NativeText::NotifyNoSessions,
     NativeText::NotifyPairRequestBody,
     NativeText::NotifyPairRequestTitle,
     NativeText::NotifyPartyAdded,
@@ -261,6 +283,7 @@ pub const ALL_NATIVE_TEXT: [NativeText; 41] = [
     NativeText::NotifyPartyGuest,
     NativeText::NotifyPartyLeader,
     NativeText::NotifyPartyLeft,
+    NativeText::NotifyPaused,
     NativeText::NotifySessionEnded,
     NativeText::NotifySessionStarted,
     NativeText::NotifyTitle,
@@ -269,6 +292,7 @@ pub const ALL_NATIVE_TEXT: [NativeText; 41] = [
     NativeText::StartupWebViewDownload,
     NativeText::StartupWebViewMissing,
     NativeText::TaskGameHelper,
+    NativeText::TrayEndSession,
     NativeText::TrayKill,
     NativeText::TrayQuit,
     NativeText::TrayResume,
@@ -288,6 +312,7 @@ pub const KEY_DIALOG_GAME_LAUNCH_TITLE: &str = "dialog.gameLaunchTitle.native";
 pub const KEY_DURATION_HOURS: &str = "duration.hours.native";
 pub const KEY_DURATION_MINUTES: &str = "duration.minutes.native";
 pub const KEY_DURATION_UNDER_MINUTE: &str = "duration.underMinute.native";
+pub const KEY_NOTIFY_ALREADY_PAUSED: &str = "notify.alreadyPaused.native";
 pub const KEY_NOTIFY_DEVICE_BROWSER: &str = "notify.deviceBrowser.native";
 pub const KEY_NOTIFY_DEVICE_BROWSER_ANY: &str = "notify.deviceBrowserAny.native";
 pub const KEY_NOTIFY_DEVICE_DESKTOP: &str = "notify.deviceDesktop.native";
@@ -298,6 +323,7 @@ pub const KEY_NOTIFY_DEVICE_TELEGRAM: &str = "notify.deviceTelegram.native";
 pub const KEY_NOTIFY_DEVICE_UNKNOWN: &str = "notify.deviceUnknown.native";
 pub const KEY_NOTIFY_DRIVER_NEEDED: &str = "notify.driverNeeded.native";
 pub const KEY_NOTIFY_GUEST_INVITED: &str = "notify.guestInvited.native";
+pub const KEY_NOTIFY_NO_SESSIONS: &str = "notify.noSessions.native";
 pub const KEY_NOTIFY_PAIR_REQUEST_BODY: &str = "notify.pairRequestBody.native";
 pub const KEY_NOTIFY_PAIR_REQUEST_TITLE: &str = "notify.pairRequestTitle.native";
 pub const KEY_NOTIFY_PARTY_ADDED: &str = "notify.partyAdded.native";
@@ -306,6 +332,7 @@ pub const KEY_NOTIFY_PARTY_DEVICE_LIMIT: &str = "notify.partyDeviceLimit.native"
 pub const KEY_NOTIFY_PARTY_GUEST: &str = "notify.partyGuest.native";
 pub const KEY_NOTIFY_PARTY_LEADER: &str = "notify.partyLeader.native";
 pub const KEY_NOTIFY_PARTY_LEFT: &str = "notify.partyLeft.native";
+pub const KEY_NOTIFY_PAUSED: &str = "notify.paused.native";
 pub const KEY_NOTIFY_SESSION_ENDED: &str = "notify.sessionEnded.native";
 pub const KEY_NOTIFY_SESSION_STARTED: &str = "notify.sessionStarted.native";
 pub const KEY_NOTIFY_TITLE: &str = "notify.title.native";
@@ -314,6 +341,7 @@ pub const KEY_NOTIFY_UPDATED: &str = "notify.updated.native";
 pub const KEY_STARTUP_WEB_VIEW_DOWNLOAD: &str = "startup.webViewDownload.native";
 pub const KEY_STARTUP_WEB_VIEW_MISSING: &str = "startup.webViewMissing.native";
 pub const KEY_TASK_GAME_HELPER: &str = "task.gameHelper.native";
+pub const KEY_TRAY_END_SESSION: &str = "tray.endSession.native";
 pub const KEY_TRAY_KILL: &str = "tray.kill.native";
 pub const KEY_TRAY_QUIT: &str = "tray.quit.native";
 pub const KEY_TRAY_RESUME: &str = "tray.resume.native";

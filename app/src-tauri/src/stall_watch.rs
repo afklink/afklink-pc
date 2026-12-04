@@ -33,13 +33,17 @@
 //! look far later than due ([`AWAY_AFTER`]: the PC asleep, the process paused) restarts the silence
 //! from that look. The app's exit stops the watch ([`stop`]).
 //!
+//! **The main thread's stack** (`stall_stack`): when its `error` is said, the watch's thread copies
+//! the main thread's stack (suspended for that copy alone) and writes the return addresses in it,
+//! to say what the main thread is stuck in. Once per hang.
+//!
 //! **The nudge** ([`Nudge`], every [`NUDGE_EVERY`]): tokio's multi-thread runtime (1.53) drives its
 //! I/O and timers only from an idle worker parked on the driver, and a worker woken with one task
 //! runs it without waking another (`Context::park_internal`). When that task blocks its thread,
 //! nobody drives the sockets and timers and the PC leaves the server's list. A task spawned from
 //! outside goes through the inject queue, which unparks a sleeping worker; one at a time.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,6 +51,7 @@ use afklink_core::step_watch::{Step, StepWatch};
 use tauri::{AppHandle, Runtime};
 
 use crate::log_route::SYSTEM_TARGET;
+use crate::stall_stack;
 
 /// How often the watch looks, and so how often a closure is handed to the main thread.
 pub(crate) const LOOK_EVERY: Duration = Duration::from_secs(2);
@@ -179,6 +184,8 @@ struct Notes {
     main_ran_at_ms: AtomicU64,
     /// When the runtime's task last noted the time.
     runtime_at_ms: AtomicU64,
+    /// The main thread's id as Windows numbers threads (0: not noted yet), for its stack.
+    main_os_thread: AtomicU32,
 }
 
 impl Notes {
@@ -226,6 +233,9 @@ impl MainSide {
         let number = self.handed;
         let noted = Arc::clone(notes);
         match app.run_on_main_thread(move || {
+            noted
+                .main_os_thread
+                .store(stall_stack::current_os_thread(), Ordering::SeqCst);
             noted.main_ran_at_ms.store(noted.now_ms(), Ordering::SeqCst);
             noted.main_ran.store(number, Ordering::SeqCst);
         }) {
@@ -717,6 +727,12 @@ pub(crate) fn start<R: Runtime>(app: &AppHandle<R>, steps: Arc<StepWatch>) {
         main_ran: AtomicU64::new(0),
         main_ran_at_ms: AtomicU64::new(0),
         runtime_at_ms: AtomicU64::new(0),
+        // `setup` runs on the main thread; the closures note it again from there on.
+        main_os_thread: AtomicU32::new(if crate::main_thread::is_current() {
+            stall_stack::current_os_thread()
+        } else {
+            0
+        }),
     });
     let ticker = Arc::clone(&notes);
     tauri::async_runtime::spawn(async move {
@@ -773,6 +789,8 @@ fn watch<R: Runtime>(app: &AppHandle<R>, notes: &Arc<Notes>, steps: &StepWatch, 
     let mut runtime = RuntimeSide::default();
     let mut step_side = StepSide::default();
     let mut workers = WorkerSide::default();
+    // The stack's buffers now, while nothing hangs: a capture allocates nothing.
+    let mut snapshot = stall_stack::Snapshot::new();
     let runtime_handle = nudge.handle.clone();
     let mut floor_ms = 0;
     let mut last_look_ms = notes.now_ms();
@@ -814,6 +832,10 @@ fn watch<R: Runtime>(app: &AppHandle<R>, notes: &Arc<Notes>, steps: &StepWatch, 
         let (said, say) = judge(main.said, main_look);
         main.said = said;
         report(Side::Main, say, main_silent_ms, runtime_silent_ms);
+        if matches!(say, Say::Hung { .. }) {
+            let thread = notes.main_os_thread.load(Ordering::SeqCst);
+            stall_stack::take(&mut snapshot, thread, main_silent_ms);
+        }
         let (said, say) = judge(runtime.said, runtime_look);
         runtime.said = said;
         report(Side::Runtime, say, main_silent_ms, runtime_silent_ms);

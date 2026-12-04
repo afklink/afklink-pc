@@ -40,6 +40,11 @@ use anyhow::Result;
 mod keymap;
 pub use keymap::{code_to_vk, key_stroke, vk_to_scan, KeyStroke};
 
+// The owner's hotkeys' view of the keyboard (`afklink_core::owner_hotkeys`): the layout mapping is
+// pure; the reads are Windows'.
+mod hotkey_probe;
+pub use hotkey_probe::SystemKeyboard;
+
 // Pure (its Win32 reads sit behind a trait); off Windows only the tests use it.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod cursor_sync;

@@ -10,7 +10,7 @@ const twMerge = extendTailwindMerge({
   extend: {
     theme: {
       text: ["hint", "body", "heading", "title", "code"],
-      radius: ["inner", "control", "card"],
+      radius: ["check", "inner", "control", "card"],
       font: ["display", "small"],
     },
   },

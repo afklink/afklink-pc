@@ -4,6 +4,7 @@ import { useId, useRef, useState } from "react";
 import { useT } from "../i18n";
 import { answerAutostartOffer } from "../tauri";
 import { Button } from "./ui/button";
+import { Card } from "./ui/card";
 
 /**
  * «Запускать вместе с Windows?» — once, in the main view's zone in place of the card, after the first
@@ -41,10 +42,7 @@ export function AutostartCard({ onAnswered }: { onAnswered: () => void }) {
   };
 
   return (
-    <section
-      aria-labelledby={titleId}
-      className="flex flex-col gap-3 rounded-card border border-line-strong bg-panel px-4 py-3.5"
-    >
+    <Card as="section" aria-labelledby={titleId} className="flex flex-col gap-3 px-4 py-3.5">
       <div className="flex items-center gap-3">
         <span
           aria-hidden="true"
@@ -80,6 +78,6 @@ export function AutostartCard({ onAnswered }: { onAnswered: () => void }) {
           {t("app.cardAutostartOn")}
         </Button>
       </div>
-    </section>
+    </Card>
   );
 }

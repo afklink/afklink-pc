@@ -17,6 +17,7 @@ import {
 } from "../tauri";
 import { WindowPicker } from "./GamePicker";
 import { Button } from "./ui/button";
+import { Card, Row } from "./ui/card";
 import { Label } from "./ui/input";
 import { MiddleEllipsis } from "./ui/middle-ellipsis";
 import { Switch } from "./ui/switch";
@@ -161,13 +162,13 @@ export function GameOnlySettings({
       <h2 id={titleId} className="mb-2 px-1 text-body font-semibold text-muted">
         {t("app.gameOnlyTitle")}
       </h2>
-      <div className="rounded-card border border-line bg-panel">
+      <Card>
         {/*
           The game's row, first, one shape with a game and without. The path for the name's tooltip
           comes with the section's own read: `home` has the name only. No game is amber: it waits
           for the owner's choice.
         */}
-        <div className="flex items-center justify-between gap-3 px-4 py-3">
+        <Row density="option" className="flex items-center justify-between gap-3">
           <div className="min-w-0">
             <p className="text-body text-ink">{t("app.gameOnlyGame")}</p>
             <p
@@ -196,13 +197,13 @@ export function GameOnlySettings({
           <Button size="sm" disabled={helperBusy} onClick={() => setPicking(true)}>
             {t("app.gameOnlyChoose")}
           </Button>
-        </div>
+        </Row>
         {/*
           The description under the switch's own label, the switch centred beside both: it says
           what this switch does, not what the section is. Balanced, so the narrow window breaks it
           at its comma (the semicolon in English) rather than leaving a word alone on a line.
         */}
-        <div className="flex items-center justify-between gap-3 border-t border-line px-4 py-3">
+        <Row density="option" className="flex items-center justify-between gap-3">
           <div className="min-w-0">
             <Label htmlFor={switchId} className="cursor-pointer">
               {t("app.gameOnlyToggle")}
@@ -219,7 +220,7 @@ export function GameOnlySettings({
             disabled={helperBusy || (!enabled && gameName === null)}
             onCheckedChange={toggle}
           />
-        </div>
+        </Row>
         <ForGuestsRow
           on={forGuests}
           // A dependent option of the mode's switch: off, it waits for the mode to be on (which
@@ -240,7 +241,7 @@ export function GameOnlySettings({
           onUpdate={() => runHelper(byOutcome, updateGameHelper, "update_game_helper")}
           onApply={() => runHelper(byOutcome, applyFoundLaunch, "apply_found_launch")}
         />
-      </div>
+      </Card>
       {picking ? <WindowPicker onPick={choose} onClose={() => setPicking(false)} /> : null}
     </section>
   );
@@ -271,7 +272,7 @@ function ForGuestsRow({
   // above it and its words start one step (16 px) in; its switch stays in the column of the
   // section's other switches.
   return (
-    <div className="ml-4 flex items-center justify-between gap-3 border-t border-line py-3 pr-4 pl-4">
+    <Row density="option" className="ml-4 flex items-center justify-between gap-3">
       <div className="min-w-0">
         <Label
           htmlFor={switchId}
@@ -290,7 +291,7 @@ function ForGuestsRow({
         disabled={disabled}
         onCheckedChange={onToggle}
       />
-    </div>
+    </Row>
   );
 }
 
@@ -559,7 +560,7 @@ function HelperRow({
   });
 
   return (
-    <div className="border-t border-line px-4 py-3">
+    <Row density="option">
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
           <Label
@@ -620,6 +621,6 @@ function HelperRow({
           </p>
         ))}
       </div>
-    </div>
+    </Row>
   );
 }

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::game::GameBinding;
 use crate::logging::{LevelMoved, LogLevel, UnknownLogLevel};
+use crate::owner_hotkeys::HotkeysConfig;
 use crate::paths::afklink_dir;
 
 /// Default signaling endpoint.
@@ -287,6 +288,14 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
 
+    /// The owner's hotkeys on this PC (Settings → «Горячие клавиши», `crate::owner_hotkeys`): per
+    /// action, absent = its default (Ctrl+F3 «Прервать сеанс»,
+    /// Ctrl+Shift+F3 «Приостановить доступ»), `null` = off, else the combination as text
+    /// (`"Ctrl+Alt+KeyQ"`). Set only by the desktop app on this PC; nothing from the network
+    /// reaches it. Not written while both are the defaults.
+    #[serde(default, skip_serializing_if = "HotkeysConfig::is_default")]
+    pub hotkeys: HotkeysConfig,
+
     #[serde(skip)]
     path: Option<PathBuf>,
 
@@ -371,6 +380,7 @@ impl Config {
             game: None,
             input_not_reaching: false,
             paused: false,
+            hotkeys: HotkeysConfig::default(),
             path: None,
             created: false,
             server_moved_from: None,
@@ -647,6 +657,7 @@ impl Config {
             game = %self.game.as_ref().map_or("-", GameBinding::shown_name),
             input_not_reaching = self.input_not_reaching,
             paused = self.paused,
+            hotkeys_default = self.hotkeys.is_default(),
             "config written"
         );
         Ok(())
@@ -1401,6 +1412,50 @@ mod tests {
                 .expect("created")
                 .paused
         );
+    }
+
+    /// The owner's hotkeys: an old config.json has none and reads as the defaults; a changed or
+    /// turned-off one survives a restart; back to the defaults, nothing is written.
+    #[test]
+    fn the_hotkeys_round_trip_and_are_not_written_while_default() {
+        use crate::owner_hotkeys::{Combo, HotkeyAction};
+        let tmp = TempConfig::with(Some(LEGACY));
+        let mut cfg = Config::load_or_create_at(tmp.0.clone()).expect("legacy config loads");
+        assert!(
+            cfg.hotkeys.is_default(),
+            "a config from before the field: the defaults"
+        );
+        assert_eq!(
+            cfg.hotkeys.binding(HotkeyAction::EndSession),
+            Some(HotkeyAction::EndSession.default_combo())
+        );
+        cfg.save().expect("save");
+        let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
+        assert!(!on_disk.contains("hotkeys"), "{on_disk}");
+
+        let alt_q = Combo::parse("Ctrl+Alt+KeyQ").expect("a combination");
+        cfg.hotkeys.set(HotkeyAction::EndSession, Some(&alt_q));
+        cfg.hotkeys.set(HotkeyAction::Pause, None);
+        cfg.save().expect("save");
+        let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
+        assert!(
+            on_disk.contains(r#""end_session": "Ctrl+Alt+KeyQ""#),
+            "{on_disk}"
+        );
+        assert!(on_disk.contains(r#""pause": null"#), "{on_disk}");
+        let mut again = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
+        assert_eq!(again.hotkeys.binding(HotkeyAction::EndSession), Some(alt_q));
+        assert_eq!(
+            again.hotkeys.binding(HotkeyAction::Pause),
+            None,
+            "off survives"
+        );
+
+        again.hotkeys.reset(HotkeyAction::EndSession);
+        again.hotkeys.reset(HotkeyAction::Pause);
+        again.save().expect("save");
+        let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
+        assert!(!on_disk.contains("hotkeys"), "{on_disk}");
     }
 
     /// A save that cannot put the new file in place (here: `path` is a directory) leaves what was

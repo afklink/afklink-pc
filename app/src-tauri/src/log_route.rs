@@ -1440,6 +1440,16 @@ mod tests {
         let old = session_file_name(LocalTime::new(2020, 1, 1, 0, 0, 0), "old00000");
         let fresh = session_file_name(LocalTime::now(), "fresh000");
         std::fs::write(sessions.join(&old), "x\n").expect("write");
+        // Last written long ago, as a file that old was: not kept as one written lately.
+        std::fs::File::options()
+            .write(true)
+            .open(sessions.join(&old))
+            .and_then(|file| {
+                file.set_modified(
+                    std::time::SystemTime::now() - crate::log_retention::KEEP_CLOSED_FOR * 2,
+                )
+            })
+            .expect("set modified");
         std::fs::write(sessions.join(&fresh), "x\n").expect("write");
         std::fs::write(dir.0.join("afklink-app.2020-01-01.log"), "x\n").expect("write");
         let files = open(&dir);

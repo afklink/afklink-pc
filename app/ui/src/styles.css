@@ -102,12 +102,14 @@
   --text-code: 40px;
   --text-code--line-height: 44px;
 
-  /* — Corner radii: one base (`--radius`, below the theme) and three steps derived from it, as in
+  /* — Corner radii: one base (`--radius`, below the theme) and four steps derived from it, as in
      shadcn — the Mini App's own numbers, 10 for controls and 14 for surfaces, so the two apps'
      buttons and cards match. Tailwind's own scale (rounded-sm … rounded-4xl) is dropped, so
      nothing can sit a couple of pixels off these; `rounded-full` stays, for what is meant to be a
      pill (the switch, dots, progress bars, step numbers) and nothing else. — */
   --radius-*: initial;
+  /* The checkbox's corner (16 px box): a step under inner. */
+  --radius-check: calc(var(--radius) - 6px);
   /* Rows inside a padded surface (the select's options in its 4px padding): concentric with it. */
   --radius-inner: calc(var(--radius) - 4px);
   /* Every control: inputs, buttons (icon buttons too), the select and its list, skeletons. */
@@ -179,7 +181,7 @@
    shrinks so the dialog fits without scrolling (`PairingDialog`). */
 @custom-variant short (@media (max-height: 560px));
 
-/* The one radius the theme's steps derive from (`--radius-inner/control/card`). */
+/* The one radius the theme's steps derive from (`--radius-check/inner/control/card`). */
 :root {
   --radius: 10px;
   /* Dark-only window: WebView2 draws its own parts (autofill and spellcheck menus, native control

@@ -585,6 +585,9 @@ impl Writer {
             self.system.write(&notice(Level::WARN, TARGET, &note));
             return;
         };
+        // Written to now, so the sweeps keep it a while (`log_retention::written_lately`): its
+        // report, if one is coming, reads it after this.
+        let held = session.file.is_some();
         let Some(footer) = close.footer else {
             // The log is off: the file closes without another line.
             return;
@@ -620,12 +623,20 @@ impl Writer {
             None => self.system.write(&last),
         }
         let note = format!(
-            "session log closed: {SESSIONS_DIR}\\{} {fields}{}",
+            "session log closed: {SESSIONS_DIR}\\{} {fields}{}{}",
             session.name,
             if last_written {
                 ""
             } else {
                 " (and its last line, which says so, could not be written to it)"
+            },
+            if held {
+                format!(
+                    " (out of the retention sweeps for {} s: a report may read it)",
+                    log_retention::KEEP_CLOSED_FOR.as_secs()
+                )
+            } else {
+                String::new()
             }
         );
         self.system.write(&notice(level, TARGET, &note));
@@ -650,6 +661,17 @@ impl Writer {
             &open,
             &self.retention,
         );
+        for kept in &swept.held {
+            let note = format!(
+                "log retention: kept {} this time, written within {} s (a report may still read \
+                 it); due bytes={} rule={} ({why})",
+                kept.name,
+                log_retention::KEEP_CLOSED_FOR.as_secs(),
+                kept.bytes,
+                kept.why
+            );
+            self.system.write(&notice(Level::INFO, TARGET, &note));
+        }
         for removed in &swept.removed {
             let note = format!(
                 "log retention: removed {} bytes={} rule={} ({why})",
@@ -1018,6 +1040,53 @@ mod tests {
             "{text}"
         );
         assert_eq!(system_lost.counts().total(), 0);
+    }
+
+    /// A session file over the bytes allowed, closed a moment ago: the sweep its close runs keeps it
+    /// (its report reads it about 30 s later) and says so.
+    #[test]
+    fn a_session_file_just_closed_outlives_the_sweep_a_while() {
+        let dir = TempDir::new("held");
+        let mut settings = settings(&dir.0, QUEUE_LINES, u64::MAX);
+        settings.retention = RetentionRules {
+            session_max_bytes: 1,
+            ..RetentionRules::DEFAULT
+        };
+        let queue = start_writer(settings, LostLines::default()).expect("starts");
+        let lost = LostLines::default();
+        let name = log_retention::session_file_name(LocalTime::now(), "7c1e5a90");
+        assert!(queue.command(Msg::Open(OpenSession {
+            dest: 3,
+            name: name.clone(),
+            header: b"header line\n".to_vec(),
+            about: "session=7c1e5a90".to_string(),
+            lost: lost.clone(),
+        })));
+        queue.line(3, b"a line of the session\n", &lost);
+        assert!(queue.command(Msg::Close(CloseSession {
+            dest: 3,
+            footer: Some(Footer {
+                session_id: "7c1e5a90".to_string(),
+                why: "finished",
+                end_reason: Some("ice_timeout".to_string()),
+                open_for: Duration::from_secs(5),
+            }),
+        })));
+        assert!(queue.command(Msg::Sweep));
+        stop(queue);
+        assert!(dir.0.join(SESSIONS_DIR).join(&name).exists());
+        let text = read(&dir.0.join(SYSTEM_LOG));
+        assert!(
+            text.contains(&format!(
+                "log retention: kept {SESSIONS_DIR}\\{name} this time, written within 300 s"
+            )) && text.contains("rule=over_max_bytes (a session file closed)"),
+            "{text}"
+        );
+        assert!(!text.contains("log retention: removed"), "{text}");
+        assert!(
+            text.contains("(out of the retention sweeps for 300 s: a report may read it)"),
+            "{text}"
+        );
     }
 
     /// The file layer's lines — the transport's `ICE candidate pair in use` line whole, field for

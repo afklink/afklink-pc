@@ -750,6 +750,11 @@ pub(crate) struct LineStats {
     pub(crate) orphans: u64,
     /// Lines whose account folder was masked.
     pub(crate) masked: u64,
+    /// The time bounds admitted none of the piece's lines because the clock was changed (they
+    /// disagree with the lines' times): the lines went through again from this time instead —
+    /// [`AUTO_LOOKBACK_MS`] before the piece's own newest line that names no key, with no upper
+    /// bound (`u64::MAX`: no such line, nothing kept). The counts are of that second pass.
+    pub(crate) fallback_since_ms: Option<u64>,
 }
 
 /// `YYYY-MM-DDTHH:MM:SS[.fraction]Z` at the start of a log line, as Unix ms; `None` for a line
@@ -970,22 +975,19 @@ pub(crate) fn filter_lines(text: &[u8], since_ms: u64, until_ms: u64) -> (Vec<u8
     let mut keep = false;
     let mut seen_head = false;
     for line in text.split_inclusive(|b| *b == b'\n') {
-        let names_key = |line: &[u8]| {
-            line.windows(KEY_LINE_MARK.len())
-                .any(|w| w == KEY_LINE_MARK.as_bytes())
-                || names_a_key(&String::from_utf8_lossy(line))
-        };
         match line_time_ms(line) {
             Some(at) => {
                 seen_head = true;
-                keep = if at < since_ms {
+                // A key line first: whatever its time, it goes, and its time counts for nothing
+                // (not a bound, not a clock changed).
+                keep = if line_names_key(line) {
+                    stats.key_lines += 1;
+                    false
+                } else if at < since_ms {
                     stats.too_old += 1;
                     false
                 } else if at > until_ms {
                     stats.too_new += 1;
-                    false
-                } else if names_key(line) {
-                    stats.key_lines += 1;
                     false
                 } else {
                     true
@@ -996,7 +998,7 @@ pub(crate) fn filter_lines(text: &[u8], since_ms: u64, until_ms: u64) -> (Vec<u8
                 continue;
             }
             // A continuation of a kept line that names a key goes on its own.
-            None if keep && names_key(line) => {
+            None if keep && line_names_key(line) => {
                 stats.key_lines += 1;
                 continue;
             }
@@ -1013,10 +1015,42 @@ pub(crate) fn filter_lines(text: &[u8], since_ms: u64, until_ms: u64) -> (Vec<u8
     (out, stats)
 }
 
+/// Whether a line names a key: by its target ([`KEY_LINE_MARK`]) or its content ([`names_a_key`]).
+fn line_names_key(line: &[u8]) -> bool {
+    line.windows(KEY_LINE_MARK.len())
+        .any(|w| w == KEY_LINE_MARK.as_bytes())
+        || names_a_key(&String::from_utf8_lossy(line))
+}
+
+/// The time of the newest line in `text` that names no key: a piece whose time bounds cannot hold
+/// takes its half hour back from there ([`pack_piece`]), so a key line's time never moves it.
+fn newest_plain_line_ms(text: &[u8]) -> Option<u64> {
+    text.split_inclusive(|b| *b == b'\n')
+        .filter_map(|line| line_time_ms(line).filter(|_| !line_names_key(line)))
+        .max()
+}
+
 /// The time of the last line with one in `file` before byte `end` (read back at most 64 KiB).
 fn last_line_time(file: &mut File, end: u64) -> io::Result<Option<u64>> {
     let tail = read_range(file, end.saturating_sub(64 * 1024), end)?;
     Ok(tail.split(|b| *b == b'\n').rev().find_map(line_time_ms))
+}
+
+/// Whether the last dated line before `end` in `file` is the line a launch rejected behind a hung
+/// instance writes last (`instance_probe::REJECTED_MARK`, under that module's own target): the
+/// lines right before a crash's place are then that launch's, not the crashed run's.
+fn ends_with_rejected_launch(file: &mut File, end: u64) -> io::Result<bool> {
+    let mark = format!(
+        " {}: {}",
+        crate::instance_probe::LOG_TARGET,
+        crate::instance_probe::REJECTED_MARK
+    );
+    let tail = read_range(file, end.saturating_sub(64 * 1024), end)?;
+    Ok(tail
+        .split(|b| *b == b'\n')
+        .rev()
+        .find(|line| line_time_ms(line).is_some())
+        .is_some_and(|line| String::from_utf8_lossy(line).contains(&mark)))
 }
 
 /// The pieces of the logs an automatic report carries, from the files as they are now, and notes
@@ -1059,6 +1093,24 @@ fn tail_pieces(dir: &Path, inputs: &TailInputs) -> (Vec<Piece>, Map<String, Valu
     match anchored {
         Some((end, (n, len))) => {
             let source = system_log_name(n);
+            // A launch rejected behind the hung previous run may have written the last lines
+            // before the place: said, so they are not read as the crashed run's.
+            let rejected = File::open(dir.join(&source))
+                .and_then(|mut file| ends_with_rejected_launch(&mut file, end))
+                .unwrap_or_else(|e| {
+                    tracing::debug!(file = %source, "diagnostics: auto: the line before the crash's place not read: {e}");
+                    false
+                });
+            tracing::debug!(
+                place = end,
+                rejected,
+                "diagnostics: auto: whether a launch rejected behind the previous run wrote the \
+                 last line before its place"
+            );
+            notes.insert(
+                "previous_run_ends_with_rejected_launch".into(),
+                json!(rejected),
+            );
             // Back from the previous run's last line (a crash's time is when it was last seen).
             let last = File::open(dir.join(&source))
                 .and_then(|mut file| last_line_time(&mut file, end))
@@ -1183,9 +1235,15 @@ fn session_file_of(dir: &Path, id: &str) -> Option<(String, u64)> {
     found.into_iter().next().map(|(_, name, len)| (name, len))
 }
 
-/// One piece read as planned, its lines filtered ([`filter_lines`]) and compressed; `Ok(None)` when
-/// nothing of it is left.
-fn pack_piece(dir: &Path, piece: &Piece, until_ms: u64) -> io::Result<Option<(Entry, LineStats)>> {
+/// One piece read as planned, its lines filtered ([`filter_lines`]) and compressed, with what became
+/// of its lines; no entry when nothing of it is left.
+///
+/// Time bounds that cannot hold — the lower above the upper, or lines dated after the packing — and
+/// that leave out every line are a clock changed between the lines and now, not old lines: the
+/// piece's lines go through again on their own clock — the half hour before its newest line that
+/// names no key, nothing newer cut — with the same key and account folder filters and within the
+/// same raw size ([`LineStats::fallback_since_ms`]).
+fn pack_piece(dir: &Path, piece: &Piece, until_ms: u64) -> io::Result<(Option<Entry>, LineStats)> {
     let path = piece
         .source
         .split('/')
@@ -1219,7 +1277,31 @@ fn pack_piece(dir: &Path, piece: &Piece, until_ms: u64) -> io::Result<Option<(En
         }
     };
     let read = raw.len();
-    let (text, stats) = filter_lines(&raw, piece.since_ms, until_ms);
+    let (mut text, mut stats) = filter_lines(&raw, piece.since_ms, until_ms);
+    let bounds_wrong = piece.since_ms > until_ms || stats.too_new > 0;
+    if stats.kept == 0 && bounds_wrong && stats.too_old + stats.too_new > 0 {
+        let newest = newest_plain_line_ms(&raw);
+        let since = newest.map_or(u64::MAX, |at| at.saturating_sub(AUTO_LOOKBACK_MS));
+        let (own, own_stats) = filter_lines(&raw, since, u64::MAX);
+        tracing::debug!(
+            file = %piece.name,
+            since_ms = piece.since_ms,
+            until_ms,
+            too_old = stats.too_old,
+            too_new = stats.too_new,
+            newest_ms = ?newest,
+            kept = own_stats.kept,
+            left_old = own_stats.too_old,
+            key_lines = own_stats.key_lines,
+            "diagnostics: auto: the time bounds admit none of a piece's lines and disagree with \
+             them (the clock was changed); its own last half hour goes in instead"
+        );
+        stats = LineStats {
+            fallback_since_ms: Some(since),
+            ..own_stats
+        };
+        text = own;
+    }
     tracing::debug!(
         file = %piece.name,
         read,
@@ -1231,17 +1313,18 @@ fn pack_piece(dir: &Path, piece: &Piece, until_ms: u64) -> io::Result<Option<(En
         orphans = stats.orphans,
         masked = stats.masked,
         since_ms = piece.since_ms,
+        fallback_since_ms = ?stats.fallback_since_ms,
         "diagnostics: auto: a piece's lines filtered (time bound, key lines, account folder)"
     );
     if text.is_empty() {
-        return Ok(None);
+        return Ok((None, stats));
     }
     let mut entry = Entry::deflate_bytes(&piece.name, &text, modified);
     // Any part of a file but the whole of it is said so (`truncated` in the metadata).
     if entry.raw_len < file_len {
         entry.truncated_from = Some(file_len);
     }
-    Ok(Some((entry, stats)))
+    Ok((Some(entry), stats))
 }
 
 /// Pack an automatic report: `build.json`, `config.json` (the same list and masking as a report the
@@ -1296,9 +1379,23 @@ pub(crate) fn build_tail(inputs: TailInputs) -> io::Result<Package> {
                 piece,
                 inputs.now_unix_ms.saturating_add(FUTURE_SLACK_MS),
             ) {
-                Ok(Some((entry, stats))) => logs.push((entry, piece, stats)),
-                Ok(None) => {
-                    tracing::debug!(file = %piece.name, "diagnostics: auto: nothing of a piece is left, left out")
+                Ok((Some(entry), stats)) => logs.push((entry, piece, stats)),
+                Ok((None, stats)) => {
+                    // `report.json` says why it is not there.
+                    // After a fallback on the piece's own clock its newest plain line is always
+                    // kept: nothing left means key lines only.
+                    let why =
+                        if stats.fallback_since_ms.is_none() && stats.too_old + stats.too_new > 0 {
+                            "no_line_in_time"
+                        } else {
+                            "no_line_left"
+                        };
+                    tracing::debug!(file = %piece.name, why, "diagnostics: auto: nothing of a piece is left, left out");
+                    dropped.push(Dropped {
+                        name: piece.name.clone(),
+                        bytes: 0,
+                        why,
+                    });
                 }
                 Err(e) => {
                     tracing::warn!(file = %piece.name, "diagnostics: auto: a log not read: {e}");
@@ -1416,7 +1513,7 @@ fn tail_report_json(
         .map(|e| json!({ "name": e.name, "bytes": e.raw_len, "compressed": e.deflated.len() }))
         .collect();
     files.extend(logs.iter().map(|(e, piece, stats)| {
-        json!({
+        let mut file = json!({
             "name": e.name,
             "bytes": e.raw_len,
             "compressed": e.deflated.len(),
@@ -1432,7 +1529,14 @@ fn tail_report_json(
                 "orphans": stats.orphans,
                 "user_folder_masked": stats.masked,
             },
-        })
+        });
+        if let Some(since) = stats.fallback_since_ms {
+            file["time_bounds"] = json!("inconsistent");
+            file["fallback"] = json!("own_newest_line");
+            file["fallback_since"] =
+                json!((since != u64::MAX).then(|| utc_timestamp(since / 1000)));
+        }
+        file
     }));
     report.insert("lookback_s".into(), json!(AUTO_LOOKBACK_MS / 1000));
     report.insert("files".into(), Value::Array(files));
@@ -2886,6 +2990,211 @@ mod tests {
         let report: Value =
             serde_json::from_str(&entry_text(&package, "report.json")).expect("json");
         assert_eq!(report["crash_place"], "not_found");
+    }
+
+    /// A crash report from `previous` (where the previous run stopped) and `this_run` after it:
+    /// the package and its `report.json`.
+    fn crash_pack(name: &str, previous: &str, this_run: &str) -> (TempDir, Package, Value) {
+        let dir = TempDir::new(name);
+        let logs = dir.0.join("logs");
+        std::fs::create_dir_all(&logs).expect("logs dir");
+        std::fs::write(logs.join(SYSTEM_LOG), previous).expect("write");
+        let start = LogStart::read(&logs.join(SYSTEM_LOG)).expect("reads");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(logs.join(SYSTEM_LOG))
+            .expect("open");
+        std::io::Write::write_all(&mut file, this_run.as_bytes()).expect("append");
+        drop(file);
+        let mut inputs = tail_inputs(Some(logs), None);
+        inputs.previous_end = Some(start);
+        let package = build_tail(inputs).expect("packs");
+        let report = serde_json::from_str(&entry_text(&package, "report.json")).expect("json");
+        (dir, package, report)
+    }
+
+    /// `report.json`'s entry for the file `name`.
+    fn listed<'a>(report: &'a Value, name: &str) -> &'a Value {
+        report["files"]
+            .as_array()
+            .and_then(|files| files.iter().find(|f| f["name"] == name))
+            .unwrap_or_else(|| unreachable!("{name} is not listed"))
+    }
+
+    /// The clock was changed between the lines and the packing (lines dated days after it): the
+    /// time bounds admit nothing, so the piece's own last half hour goes in — back from its newest
+    /// line that names no key, keys still left out — and `report.json` says why. An empty piece is
+    /// named with why.
+    #[test]
+    fn a_clock_changed_since_the_lines_falls_back_to_their_own_half_hour() {
+        let later = "2026-10-07T14:45:30.561000Z";
+        let lines = format!(
+            "{later} DEBUG afklink_core::agent: previous run line 0\n\
+             {later} DEBUG afklink_core::agent: keys: Escape then Backspace\n\
+             {later} DEBUG afklink_core::agent: previous run line 1\n"
+        );
+        // After a crash: the bounds go back from the last line and end at the packing, days
+        // before it — the lower above the upper.
+        let (_dir, package, report) = crash_pack("auto-clock-crash", &lines, "");
+        let before = entry_text(&package, "system.previous-run.log");
+        assert!(
+            before.contains("previous run line 0\n") && before.contains("previous run line 1\n"),
+            "{before}"
+        );
+        assert!(!before.contains("Escape"), "keys stay out");
+        let file = listed(&report, "system.previous-run.log");
+        assert_eq!(file["time_bounds"], "inconsistent");
+        assert_eq!(file["fallback"], "own_newest_line");
+        assert_eq!(file["fallback_since"], "2026-10-07T14:15:30Z");
+        assert_eq!(file["lines"]["kept"], 2);
+        assert_eq!(file["lines"]["naming_keys"], 1);
+        assert_eq!(
+            report["left_out"],
+            json!([{ "name": "system.this-run.log", "why": "no_line_left" }])
+        );
+        // Not after a crash: every line dated after the packing (the clock set back an hour).
+        let dir = TempDir::new("auto-clock-back");
+        let logs = dir.0.join("logs");
+        std::fs::create_dir_all(&logs).expect("logs dir");
+        std::fs::write(
+            logs.join(SYSTEM_LOG),
+            "2026-09-29T11:15:00.000000Z  INFO a: an hour ahead\n",
+        )
+        .expect("write");
+        let package = build_tail(tail_inputs(Some(logs), None)).expect("packs");
+        assert!(entry_text(&package, SYSTEM_LOG).contains("an hour ahead"));
+        // Only old lines, bounds that hold: nothing goes, and it is said why.
+        let dir = TempDir::new("auto-clock-old");
+        let logs = dir.0.join("logs");
+        std::fs::create_dir_all(&logs).expect("logs dir");
+        std::fs::write(
+            logs.join(SYSTEM_LOG),
+            "2026-09-29T08:15:30.000000Z  INFO a: old\n",
+        )
+        .expect("write");
+        let package = build_tail(tail_inputs(Some(logs), None)).expect("packs");
+        assert_eq!(
+            names(&package),
+            ["report.json", "build.json", "config.json"]
+        );
+        let report: Value =
+            serde_json::from_str(&entry_text(&package, "report.json")).expect("json");
+        assert_eq!(
+            report["left_out"],
+            json!([{ "name": SYSTEM_LOG, "why": "no_line_in_time" }])
+        );
+    }
+
+    /// The fallback keeps the half hour: lines three hours before the piece's newest stay out, a
+    /// key line dated far ahead neither goes nor moves the half hour, and account folders are
+    /// masked. Key lines alone leave nothing, said as such.
+    #[test]
+    fn the_fallback_keeps_the_half_hour_and_the_filters() {
+        let day = "2026-10-07";
+        let lines = format!(
+            "{day}T11:45:00.000000Z DEBUG afklink_core::agent: three hours before\n\
+             {day}T14:40:00.000000Z DEBUG afklink_core::agent: five minutes before\n\
+             {day}T14:45:00.000000Z DEBUG afklink_core::agent: config C:\\Users\\Ivan\\a.json\n\
+             {day}T23:00:00.000000Z DEBUG afklink_core::agent: keys: Escape then Backspace\n"
+        );
+        let (_dir, package, report) = crash_pack("auto-clock-mixed", &lines, "");
+        let before = entry_text(&package, "system.previous-run.log");
+        assert_eq!(
+            before,
+            format!(
+                "{day}T14:40:00.000000Z DEBUG afklink_core::agent: five minutes before\n\
+                 {day}T14:45:00.000000Z DEBUG afklink_core::agent: config C:\\Users\\<user>\\a.json\n"
+            )
+        );
+        let file = listed(&report, "system.previous-run.log");
+        assert_eq!(file["fallback_since"], "2026-10-07T14:15:00Z");
+        assert_eq!(file["lines"]["too_old"], 1);
+        assert_eq!(file["lines"]["naming_keys"], 1);
+        assert_eq!(file["lines"]["user_folder_masked"], 1);
+        // Key lines alone, dated after the packing: nothing goes, and not for its time.
+        let dir = TempDir::new("auto-clock-keys");
+        let logs = dir.0.join("logs");
+        std::fs::create_dir_all(&logs).expect("logs dir");
+        std::fs::write(
+            logs.join(SYSTEM_LOG),
+            "2026-09-29T11:15:00.000000Z  INFO a: keys: Escape then Backspace\n",
+        )
+        .expect("write");
+        let package = build_tail(tail_inputs(Some(logs), None)).expect("packs");
+        let report: Value =
+            serde_json::from_str(&entry_text(&package, "report.json")).expect("json");
+        assert_eq!(
+            report["left_out"],
+            json!([{ "name": SYSTEM_LOG, "why": "no_line_left" }])
+        );
+        // Old lines and a key line dated after the packing: the key line's time is no clock
+        // changed — no fallback, nothing old goes.
+        let dir = TempDir::new("auto-clock-key-ahead");
+        let logs = dir.0.join("logs");
+        std::fs::create_dir_all(&logs).expect("logs dir");
+        std::fs::write(
+            logs.join(SYSTEM_LOG),
+            "2026-09-29T08:15:30.000000Z  INFO a: old\n\
+             2026-09-29T08:16:30.000000Z  INFO a: old too\n\
+             2026-09-29T11:15:00.000000Z  INFO a: keys: Escape then Backspace\n",
+        )
+        .expect("write");
+        let package = build_tail(tail_inputs(Some(logs), None)).expect("packs");
+        assert_eq!(
+            names(&package),
+            ["report.json", "build.json", "config.json"]
+        );
+        let report: Value =
+            serde_json::from_str(&entry_text(&package, "report.json")).expect("json");
+        assert_eq!(
+            report["left_out"],
+            json!([{ "name": SYSTEM_LOG, "why": "no_line_in_time" }])
+        );
+        let (_, stats) = filter_lines(
+            b"2026-09-29T11:15:00.000000Z  INFO a: keys: Escape then Backspace\n",
+            0,
+            NOW_MS,
+        );
+        assert_eq!((stats.key_lines, stats.too_new), (1, 0));
+    }
+
+    /// A launch rejected behind the hung previous run wrote the last lines before the crash's place:
+    /// `report.json` says so, from the probe's own last line only — the mark inside another
+    /// target's line (a name someone chose) is not one.
+    #[test]
+    fn a_rejected_launch_before_the_crash_is_said() {
+        let previous = stamped("previous run line");
+        let mark = crate::instance_probe::REJECTED_MARK;
+        let target = crate::instance_probe::LOG_TARGET;
+        for (what, last, want) in [
+            (
+                "its own line",
+                format!("{RECENT}  INFO {target}: {mark}; this process exits\n"),
+                true,
+            ),
+            (
+                "inside another line",
+                format!(
+                    "{RECENT}  INFO afklink_app_lib::pair_prompt: a pairing request from {mark}\n"
+                ),
+                false,
+            ),
+            ("no mark", String::new(), false),
+        ] {
+            let (_dir, package, report) = crash_pack(
+                "auto-rejected",
+                &format!("{previous}{last}"),
+                &stamped("this run line"),
+            );
+            assert_eq!(
+                report["previous_run_ends_with_rejected_launch"], want,
+                "{what}"
+            );
+            // Nothing else changes: the previous run's tail ends at the place, as before.
+            let before = entry_text(&package, "system.previous-run.log");
+            assert!(before.ends_with(&last), "{what}");
+            assert!(before.contains("previous run line"), "{what}");
+        }
     }
 
     /// Just rotated: the tail goes on into `system.1.log`.

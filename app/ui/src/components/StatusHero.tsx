@@ -56,6 +56,14 @@ import { MiddleEllipsis } from "./ui/middle-ellipsis";
  * the main view scroll in a short window. This PC's name under «Готов к подключению» is cut in the
  * middle when it does not fit, so its end — where «DESKTOP-7K2M9QF» differs from the next PC —
  * stays.
+ *
+ * Under the muted line, while someone is connected or connecting and the PC is not paused, the
+ * action on them: «Прервать сеанс» (`action`, `EndSessionButton`), 12 px under
+ * the line (8 in a short window), centred like it. It comes with the sessions — the same render
+ * that turns the mark from idle to connecting — and goes with them. The hero stays centred, so
+ * while it is there the mark and the caption sit 22 px higher (half its 44 px); in the 340×480
+ * minimum, which has no air to give, the main view scrolls instead (by design). Nothing else
+ * moves: the card under the hero keeps its place wherever the hero has the room.
  */
 export function StatusHero({
   sessions,
@@ -65,6 +73,7 @@ export function StatusHero({
   deviceName,
   liveFor,
   notice,
+  action,
 }: {
   sessions: SessionDto[];
   paused: boolean;
@@ -77,6 +86,8 @@ export function StatusHero({
   liveFor: string | null;
   /** The connection toast, floated in the top air. */
   notice?: ReactNode;
+  /** «Прервать сеанс» under the muted line, while there is someone to end; null otherwise. */
+  action?: ReactNode;
 }) {
   const t = useT();
   const { locale } = useLanguage();
@@ -147,6 +158,8 @@ export function StatusHero({
           )}
         </p>
       </div>
+      {/* Outside the live region: the caption is what changes, the button is not news. */}
+      {action ? <div className="mt-3 flex justify-center short:mt-2">{action}</div> : null}
     </section>
   );
 }

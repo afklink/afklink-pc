@@ -510,6 +510,11 @@ pub enum AgentCommand {
     KillSwitch,
     /// The owner resumed after the kill switch: session requests are accepted again.
     Resume,
+    /// The owner ended every session on this PC without pausing — the window's «Прервать сеанс»,
+    /// the tray's, or the owner's hotkey: every live session and every request still waiting for
+    /// its offer end with `owner_ended`, and new requests are accepted as before. Served offline
+    /// too.
+    EndSessions,
     SetName(String),
     /// The owner asked to connect now: ends the wait for the owner after `replaced`, the slow
     /// retry after another fatal refusal, or an ordinary backoff (`crate::reconnect`). Nothing to do
@@ -550,6 +555,7 @@ impl AgentCommand {
             Self::CancelOwnerRequest => "cancel_owner_request",
             Self::KillSwitch => "kill_switch",
             Self::Resume => "resume",
+            Self::EndSessions => "end_sessions",
             Self::SetName(_) => "set_name",
             Self::Retry => "retry",
             Self::EndForExit { .. } => "end_for_exit",
@@ -2375,6 +2381,9 @@ pub struct Agent {
     /// The connection journal (`crate::journal`): the desktop app's. `None` for the CLI, which
     /// keeps none.
     journal: Option<Arc<crate::journal::Journal>>,
+    /// The owner's hotkeys, held back from every session's input (`crate::owner_hotkeys`): the
+    /// desktop app's. `None` for the CLI, which binds none.
+    owner_hotkeys: Option<Arc<crate::owner_hotkeys::HotkeyGuard>>,
     /// Who the journal has a «Отклонено: ПК на паузе» for in the current pause: one entry per
     /// person per pause, however often their viewer retries. Emptied when a pause starts and when
     /// it ends.
@@ -2725,6 +2734,7 @@ impl Agent {
             game_access,
             helper_launch,
             journal: None,
+            owner_hotkeys: None,
             paused_journaled: std::collections::HashSet::new(),
             reach,
             user_agent: None,
@@ -5087,6 +5097,15 @@ impl Agent {
         self
     }
 
+    /// Hold the owner's hotkeys back from every session's input through `guard`
+    /// (`crate::owner_hotkeys`): the desktop app, which registers them with Windows.
+    #[must_use]
+    pub fn with_owner_hotkeys(mut self, guard: Arc<crate::owner_hotkeys::HotkeyGuard>) -> Self {
+        tracing::debug!("owner hotkeys: viewers' presses of them are held back from every session");
+        self.owner_hotkeys = Some(guard);
+        self
+    }
+
     /// A session's end for the journal, with `reason`, the agent's own: what every `SessionEnded`
     /// carries.
     fn journal_end(&self, session_id: &str, reason: &str) {
@@ -5873,64 +5892,89 @@ impl Agent {
                 continue;
             }
             // Which way this attempt takes: the configured address or the RU entry (`crate::entry`).
-            let attempt = self.entry.next_attempt();
-            let refusal = match self
-                .connect_and_serve(&attempt, &mut commands_rx, &mut sess_ev_rx)
-                .await
-            {
-                Ok(Served::Disconnected(end)) => {
-                    let verdict = match &end {
-                        Some(end) => crate::entry::classify_end(end),
-                        None => crate::entry::Verdict {
-                            weight: crate::entry::Weight::Neutral,
-                            why: "it ended before it was served (a goodbye's hold)".into(),
-                        },
-                    };
-                    self.entry.record(attempt.endpoint, &verdict);
-                    // From the start only after a connection that proved stable; says why.
-                    backoff = reconnect::after_disconnect(backoff, end.as_ref().map(|e| e.lived));
-                    None
-                }
-                Ok(Served::Refused { code, message }) => {
-                    self.entry.record(
-                        attempt.endpoint,
-                        &crate::entry::Verdict {
-                            weight: crate::entry::Weight::Healthy { proven: false },
-                            why: format!(
-                                "the server refused this agent on the live connection ({code}): \
-                                 the path works"
-                            ),
-                        },
-                    );
-                    refusal_of(&code, message, "a live connection")
-                }
-                // Said by `connect_and_serve`, which saw the channel close.
-                Ok(Served::Stopped) => {
-                    self.sessions.ends_as_asked(NOTHING_TO_COMMAND);
-                    return Ok(());
-                }
-                Ok(Served::RelayGone) => {
-                    anyhow::bail!("the signaling relay stopped: nothing can reach the backend")
-                }
-                Err(e) => {
-                    self.entry.record(
-                        attempt.endpoint,
-                        &crate::entry::classify_failure(attempt.endpoint, &e),
-                    );
-                    match e
-                        .chain()
-                        .find_map(|c| c.downcast_ref::<transport::HandshakeRefused>())
-                    {
-                        Some(r) => refusal_of(&r.code, r.message.clone(), r.awaiting),
-                        None => {
-                            tracing::warn!(
-                                endpoint = attempt.endpoint.as_str(),
-                                "signaling session error: {e:#}"
-                            );
-                            None
+            let mut attempt = self.entry.next_attempt();
+            // A round is one attempt, and at most one more: the probe of the RU entry the entry asks
+            // for right after the configured address's name or route failed once more in a long run.
+            // It follows at once, never after the backoff's wait, so a PC whose own network was down
+            // and came back starts the next round on the configured address (`crate::entry`).
+            let refusal = loop {
+                let probe;
+                let refusal = match self
+                    .connect_and_serve(&attempt, &mut commands_rx, &mut sess_ev_rx)
+                    .await
+                {
+                    Ok(Served::Disconnected(end)) => {
+                        let verdict = match &end {
+                            Some(end) => crate::entry::classify_end(end),
+                            None => crate::entry::Verdict {
+                                weight: crate::entry::Weight::Neutral,
+                                why: "it ended before it was served (a goodbye's hold)".into(),
+                            },
+                        };
+                        probe = self.entry.record(attempt.endpoint, &verdict);
+                        // From the start only after a connection that proved stable; says why.
+                        backoff =
+                            reconnect::after_disconnect(backoff, end.as_ref().map(|e| e.lived));
+                        None
+                    }
+                    Ok(Served::Refused { code, message }) => {
+                        probe = self.entry.record(
+                            attempt.endpoint,
+                            &crate::entry::Verdict {
+                                weight: crate::entry::Weight::Healthy { proven: false },
+                                why: format!(
+                                    "the server refused this agent on the live connection ({code}): \
+                                     the path works"
+                                ),
+                            },
+                        );
+                        refusal_of(&code, message, "a live connection")
+                    }
+                    // Said by `connect_and_serve`, which saw the channel close.
+                    Ok(Served::Stopped) => {
+                        self.sessions.ends_as_asked(NOTHING_TO_COMMAND);
+                        return Ok(());
+                    }
+                    Ok(Served::RelayGone) => {
+                        anyhow::bail!("the signaling relay stopped: nothing can reach the backend")
+                    }
+                    Err(e) => {
+                        probe = self.entry.record(
+                            attempt.endpoint,
+                            &crate::entry::classify_failure(attempt.endpoint, &e),
+                        );
+                        match e
+                            .chain()
+                            .find_map(|c| c.downcast_ref::<transport::HandshakeRefused>())
+                        {
+                            Some(r) => refusal_of(&r.code, r.message.clone(), r.awaiting),
+                            None => {
+                                tracing::warn!(
+                                    endpoint = attempt.endpoint.as_str(),
+                                    "signaling session error: {e:#}"
+                                );
+                                None
+                            }
                         }
                     }
+                };
+                let Some(next) = probe else {
+                    break refusal;
+                };
+                if let Some(hold) = self.goodbyes.held() {
+                    tracing::debug!(
+                        reason = hold.reason.as_str(),
+                        "no probe of the RU entry while a goodbye holds the agent"
+                    );
+                    break refusal;
                 }
+                tracing::debug!(
+                    from = attempt.endpoint.as_str(),
+                    to = next.endpoint.as_str(),
+                    "signaling: the next attempt follows at once, in the same round: {}",
+                    next.why
+                );
+                attempt = next;
             };
             let was_connected = {
                 let mut s = lock(&self.state);
@@ -6356,6 +6400,7 @@ impl Agent {
                     Some(
                         cmd @ (AgentCommand::KillSwitch
                         | AgentCommand::Resume
+                        | AgentCommand::EndSessions
                         | AgentCommand::SetName(_)
                         | AgentCommand::Unbind(_)
                         | AgentCommand::MakeOwner(_)
@@ -8099,6 +8144,7 @@ impl Agent {
                 }
             }
             AgentCommand::KillSwitch => self.kill_switch(outgoing),
+            AgentCommand::EndSessions => self.end_sessions(outgoing),
             AgentCommand::Resume => self.resume(),
             AgentCommand::SetName(raw) => self.set_name(&raw, outgoing),
             // Served here only while connected (a wait between attempts takes it itself, in
@@ -8308,30 +8354,10 @@ impl Agent {
         for id in ids {
             self.end_session(&id, true, end_reason::KILL_SWITCH, outgoing);
         }
-        // A request still waiting for its offer would become a session the moment the offer came.
-        let requests: Vec<String> = self.pending.drain().map(|(id, _)| id).collect();
-        for id in &requests {
-            tracing::info!(
-                session = %id,
-                reason = end_reason::KILL_SWITCH,
-                "session request ended by the kill switch before its offer arrived"
-            );
-            self.emit(AgentEvent::SessionEnded {
-                session_id: id.clone(),
-                reason: end_reason::KILL_SWITCH.into(),
-            });
-            send_to_backend(
-                outgoing,
-                AgentToServer::SessionEnd {
-                    session_id: id.clone(),
-                    reason: Some(end_reason::KILL_SWITCH.into()),
-                    detail: None,
-                },
-            );
-        }
+        let requests = self.end_pending_requests(end_reason::KILL_SWITCH, outgoing);
         tracing::info!(
             sessions,
-            requests = requests.len(),
+            requests,
             teardowns_running = ?self.teardowns_running(),
             "connections paused: every session request is refused (paused_on_pc) until the owner \
              resumes (Resume in the window or the tray, `resume` on the CLI) — a restart or an \
@@ -8340,6 +8366,89 @@ impl Agent {
         // After the teardown: the pause has been in force in memory since the first line, and the
         // disk write must not hold the sessions' ends up.
         self.save_pause("the kill switch");
+    }
+
+    /// End every request still waiting for its offer, with `reason`: one would become a session the
+    /// moment its offer came. Its `SessionEnded` goes out and the backend hears the end. How many.
+    fn end_pending_requests(
+        &mut self,
+        reason: &'static str,
+        outgoing: &mpsc::UnboundedSender<AgentToServer>,
+    ) -> usize {
+        let requests: Vec<String> = self.pending.drain().map(|(id, _)| id).collect();
+        for id in &requests {
+            tracing::info!(
+                session = %id,
+                reason,
+                "session request ended on this PC before its offer arrived"
+            );
+            self.emit(AgentEvent::SessionEnded {
+                session_id: id.clone(),
+                reason: reason.into(),
+            });
+            send_to_backend(
+                outgoing,
+                AgentToServer::SessionEnd {
+                    session_id: id.clone(),
+                    reason: Some(reason.into()),
+                    detail: None,
+                },
+            );
+        }
+        requests.len()
+    }
+
+    /// The owner ended every session on this PC without pausing ([`AgentCommand::EndSessions`]):
+    /// the kill switch's ends — the release of every held key and button first, then each live
+    /// session and each request waiting for its offer — with `owner_ended`, and nothing kept: no
+    /// pause, no config write. A guest may connect again at once.
+    ///
+    /// The journal labels these ends «Прерван на ПК» (`journal::ENDED_ON_PC`), as the kill switch's,
+    /// not «Прерван владельцем», which is the bot's button: the entry is closed with that label
+    /// before the session's own end reaches the journal, which then finds it closed.
+    ///
+    /// Served offline too (`wait_offline`): the ends go into the outbox for the next connection.
+    /// Never waits: the release and the teardowns run on threads of their own.
+    fn end_sessions(&mut self, outgoing: &mpsc::UnboundedSender<AgentToServer>) {
+        let paused = lock(&self.state).paused;
+        if self.sessions.is_empty() && self.pending.is_empty() {
+            tracing::info!(
+                paused,
+                "end sessions on this PC: nobody is connected or connecting; nothing to end"
+            );
+            return;
+        }
+        tracing::warn!(
+            live = self.sessions.len(),
+            requests = self.pending.len(),
+            paused,
+            "END SESSIONS on this PC: ending every session and request without pausing; new \
+             connections are accepted"
+        );
+        let earlier = self.teardowns_running();
+        if !earlier.is_empty() {
+            tracing::warn!(
+                jobs = ?earlier,
+                abandoned = crate::offload::abandoned(),
+                "end sessions: teardowns of earlier sessions are still running; the release and the \
+                 ends below are handed off all the same and may wait behind them"
+            );
+        }
+        // As the kill switch: before any teardown can fail with a button still held.
+        self.release_all_detached("end sessions on this PC");
+        let ids: Vec<String> = self.sessions.keys().cloned().collect();
+        let sessions = ids.len();
+        for id in ids {
+            self.journal_end(&id, crate::journal::ENDED_ON_PC);
+            self.end_session(&id, true, end_reason::OWNER_ENDED, outgoing);
+        }
+        let requests = self.end_pending_requests(end_reason::OWNER_ENDED, outgoing);
+        tracing::info!(
+            sessions,
+            requests,
+            teardowns_running = ?self.teardowns_running(),
+            "sessions ended on this PC (owner_ended): access stays open"
+        );
     }
 
     /// Keep the pause in config.json (`Config::paused`) as the state has it now (`why`: the kill
@@ -9433,10 +9542,11 @@ impl Agent {
         // (and on the first session probes and opens the driver), and the reach read takes it too —
         // a lock a session still ending, or a stuck focus watch, may hold. Then the reach baseline,
         // after `begin_session` (the driver probed): what the session's end diffs against.
-        let (injector, scope, guard, reach) = (
+        let (injector, scope, guard, hotkeys, reach) = (
             self.backends.injector.clone(),
             input_scope.clone(),
             own_windows.clone(),
+            self.owner_hotkeys.clone(),
             self.reach.clone(),
         );
         let late_sid = session_id.clone();
@@ -9446,7 +9556,9 @@ impl Agent {
             left(),
             move || {
                 let t0 = Instant::now();
-                let input = InputSession::with_scope(injector, scope).with_own_window_guard(guard);
+                let input = InputSession::with_scope(injector, scope)
+                    .with_own_window_guard(guard)
+                    .with_hotkey_guard(hotkeys);
                 let open_ms = t0.elapsed().as_millis() as u64;
                 let t1 = Instant::now();
                 let reach_start = reach.read();
@@ -11306,7 +11418,8 @@ fn own_window_guard(
 enum Delivered {
     /// Injected, and counted.
     Injected,
-    /// A guest's press, key or text that would reach an AFKLink window: not injected.
+    /// A guest's press, key or text that would reach an AFKLink window, or a viewer's press of the
+    /// owner's hotkey: not injected.
     HeldBack,
     /// The session's gate closed under it: the event task ends.
     SessionEnded,
@@ -11315,8 +11428,9 @@ enum Delivered {
 }
 
 /// The event task's last step for one viewer input event: held back from AFKLink's own windows
-/// (the guard says each stretch; counted here as `held_back`), else injected and counted in
-/// the input line, the session's counters and the relative-move ack, else counted as failed.
+/// (the guard says each stretch; counted here as `held_back`), or a press of the owner's hotkey
+/// held back (said by the session's input, not counted here), else injected and counted in the
+/// input line, the session's counters and the relative-move ack, else counted as failed.
 fn deliver_input(
     input: &InputSession,
     ie: &InputMessage,
@@ -11327,6 +11441,9 @@ fn deliver_input(
 ) -> Delivered {
     if input.held_back(ie) {
         tally.held_back();
+        return Delivered::HeldBack;
+    }
+    if input.hotkey_held_back(ie) {
         return Delivered::HeldBack;
     }
     match input.inject(ie) {
@@ -17643,6 +17760,94 @@ mod tests {
         assert!(rx.try_recv().is_err(), "accepted silently");
     }
 
+    /// «Прервать сеанс» on this PC (window, tray, hotkey) ends every session and every unanswered
+    /// request with `owner_ended` and does NOT pause: nothing is kept in config.json, and the next
+    /// request waits for its offer as usual.
+    #[tokio::test]
+    async fn end_sessions_ends_every_session_and_request_without_pausing() {
+        let (mut agent, tx, mut rx) = harness();
+        let mut events = agent.events.subscribe();
+        lock(&agent.state).bindings.push(BindingInfo {
+            telegram_user_id: 42,
+            username: None,
+            first_name: None,
+            role: None,
+            via: None,
+            parties: Vec::new(),
+        });
+        let peer = live_session(&mut agent, "s1");
+        agent
+            .handle_server_msg(session_request("s2", 42), &tx)
+            .await;
+        assert!(agent.pending.contains_key("s2"));
+
+        agent.handle_command(AgentCommand::EndSessions, &tx).await;
+        assert!(!lock(&agent.state).paused, "no pause");
+        assert!(agent.pause_save.is_none(), "nothing written to config.json");
+        assert!(agent.sessions.is_empty());
+        assert!(agent.pending.is_empty(), "an unanswered request ends too");
+        assert!(peer.close.is_asked());
+        let mut ends = Vec::new();
+        let mut finals = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                AgentToServer::SessionEnd {
+                    session_id, reason, ..
+                } => ends.push((session_id, reason)),
+                AgentToServer::SessionStats {
+                    session_id,
+                    is_final: true,
+                    ..
+                } => finals.push(session_id),
+                _ => {}
+            }
+        }
+        ends.sort();
+        assert_eq!(
+            ends,
+            [
+                ("s1".to_string(), Some("owner_ended".to_string())),
+                ("s2".to_string(), Some("owner_ended".to_string())),
+            ]
+        );
+        assert_eq!(finals, ["s1"], "the live session's final report");
+        let mut seen = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            seen.push(ev);
+        }
+        for id in ["s1", "s2"] {
+            assert!(
+                seen.contains(&AgentEvent::SessionEnded {
+                    session_id: id.into(),
+                    reason: end_reason::OWNER_ENDED.into(),
+                }),
+                "{id}: {seen:?}"
+            );
+        }
+
+        // Not paused: the next request waits for its offer as usual.
+        agent
+            .handle_server_msg(session_request("s3", 42), &tx)
+            .await;
+        assert!(agent.pending.contains_key("s3"));
+        assert!(rx.try_recv().is_err(), "accepted silently");
+
+        // With nobody connected or connecting: nothing to end, nothing sent.
+        agent.pending.clear();
+        agent.handle_command(AgentCommand::EndSessions, &tx).await;
+        assert!(rx.try_recv().is_err(), "nothing to tell the backend");
+        assert!(!lock(&agent.state).paused);
+    }
+
+    /// While paused, «Прервать сеанс» changes nothing: the pause stays.
+    #[tokio::test]
+    async fn end_sessions_on_a_pause_keeps_the_pause() {
+        let (mut agent, tx, _rx) = harness();
+        agent.handle_command(AgentCommand::KillSwitch, &tx).await;
+        agent.handle_command(AgentCommand::EndSessions, &tx).await;
+        assert!(lock(&agent.state).paused, "only «Возобновить» resumes");
+    }
+
     /// The pause is kept in config.json — a restart (or the new version an update starts) is
     /// paused from its first moment and refuses a bound user's request with `paused_on_pc`; only
     /// «Возобновить» takes it out of the file.
@@ -18304,6 +18509,35 @@ mod tests {
             crate::journal::now_ms(),
         ));
         (agent.with_journal(journal.clone()), journal)
+    }
+
+    /// «Прервать сеанс» on this PC: `owner_ended` on the wire, but the journal says «Прерван на ПК»
+    /// (as the kill switch), not «Прерван владельцем», which is the bot's button; the backend's
+    /// echo of the end afterwards changes nothing.
+    #[tokio::test]
+    async fn a_session_ended_on_this_pc_reads_ended_on_the_pc_in_the_journal() {
+        use crate::journal::{Ending as JournalEnding, ENDED_ON_PC};
+        let (agent, tx, mut rx) = harness();
+        let (mut agent, journal) = with_journal(agent);
+        let _peer = journaled_session(&mut agent, "s1", &tx);
+        assert!(journal.last().is_some_and(|v| v.live));
+
+        agent.handle_command(AgentCommand::EndSessions, &tx).await;
+        match after_final(&mut rx, "s1") {
+            AgentToServer::SessionEnd { reason, .. } => {
+                assert_eq!(reason.as_deref(), Some("owner_ended"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let e = journal.last().expect("entry");
+        assert!(!e.live);
+        assert_eq!(e.entry.reason.as_deref(), Some(ENDED_ON_PC));
+        assert_eq!(e.ending, Some(JournalEnding::Pc), "«Прерван на ПК»");
+
+        // The backend's word for the end it was told: the entry keeps its own.
+        journal.session_ended_by_server("s1", "owner_ended", crate::journal::now_ms());
+        let e = journal.last().expect("entry");
+        assert_eq!(e.entry.reason.as_deref(), Some(ENDED_ON_PC));
     }
 
     /// «Отключиться» on the iPhone: the viewer's goodbye can end the peer 0.1 s before the backend
@@ -20594,6 +20828,59 @@ mod tests {
             .expect("and stops cleanly");
     }
 
+    /// «Прервать сеанс» on this PC (the owner's hotkey) is served while offline too: the session
+    /// ends at once, nothing is paused, and its end waits in the outbox for the next connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn end_sessions_is_served_while_offline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (mut agent, control) = test_agent(Some(format!("ws://{addr}/ws/agent")));
+        let peer = live_session(&mut agent, "s1");
+        let mut events = control.subscribe();
+        let mut seen = Vec::new();
+        let running = tokio::spawn(agent.run());
+
+        let ws = accept_agent(&listener).await;
+        wait_for(&mut events, &mut seen, connected).await;
+        replace(ws).await;
+        wait_for(&mut events, &mut seen, refused_with("replaced")).await;
+
+        control
+            .commands
+            .send(AgentCommand::EndSessions)
+            .expect("the agent is running");
+        wait_for(&mut events, &mut seen, ended("s1")).await;
+        assert!(peer.close.is_asked(), "the peer closed");
+        assert!(!lock(&control.state).paused, "no pause");
+        assert!(
+            seen.contains(&AgentEvent::SessionEnded {
+                session_id: "s1".into(),
+                reason: end_reason::OWNER_ENDED.into(),
+            }),
+            "{seen:?}"
+        );
+
+        control
+            .commands
+            .send(AgentCommand::Retry)
+            .expect("the agent is running");
+        let mut ws = accept_agent(&listener).await;
+        assert_eq!(next_frame(&mut ws).await["type"], "session_stats");
+        let held = next_frame(&mut ws).await;
+        assert_eq!(held["type"], "session_end");
+        assert_eq!(held["reason"], "owner_ended");
+
+        drop(control);
+        close_and_drain(ws).await;
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the agent stops once nothing can command it")
+            .expect("the agent task does not panic")
+            .expect("and stops cleanly");
+    }
+
     /// Another fatal code on the handshake: no reconnecting at the usual pace, a retry after the
     /// slow interval, and the refusal cleared once the backend accepts the agent again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -22353,6 +22640,8 @@ mod tests {
     enum Ending {
         EndSession,
         KillSwitch,
+        /// «Прервать сеанс» on this PC ([`AgentCommand::EndSessions`]).
+        EndSessions,
         /// `device_blocked` (`Agent::end_for_block`).
         Blocked,
         /// `replaced` in the CLI (`Agent::stop_after_replaced`), its bounded teardown wait included.
@@ -22365,7 +22654,9 @@ mod tests {
         fn limit(self) -> Duration {
             match self {
                 Self::Replaced => REPLACED_TEARDOWN_WAIT + Duration::from_millis(300),
-                Self::EndSession | Self::KillSwitch | Self::Blocked => Duration::from_millis(200),
+                Self::EndSession | Self::KillSwitch | Self::EndSessions | Self::Blocked => {
+                    Duration::from_millis(200)
+                }
             }
         }
 
@@ -22373,7 +22664,7 @@ mod tests {
         fn releases_of_all(self) -> u32 {
             match self {
                 Self::EndSession => 0,
-                Self::KillSwitch | Self::Blocked | Self::Replaced => 1,
+                Self::KillSwitch | Self::EndSessions | Self::Blocked | Self::Replaced => 1,
             }
         }
     }
@@ -22385,6 +22676,13 @@ mod tests {
                 bounded(
                     "the kill switch",
                     agent.handle_command(AgentCommand::KillSwitch, tx),
+                )
+                .await;
+            }
+            Ending::EndSessions => {
+                bounded(
+                    "ending sessions on this PC",
+                    agent.handle_command(AgentCommand::EndSessions, tx),
                 )
                 .await;
             }
@@ -22453,6 +22751,52 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn no_event_is_injected_after_the_kill_switch_returns() {
         nothing_injected_after_the_end(Ending::KillSwitch).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_event_is_injected_after_end_sessions_returns() {
+        nothing_injected_after_the_end(Ending::EndSessions).await;
+    }
+
+    /// Negative, end to end: with the owner's Ctrl down, a viewer's F3 (the owner's hotkey to end
+    /// every session) and its repeat come through the data channel and the event task's
+    /// `deliver_input`, on a session built by an agent given the hotkey guard: neither key-down
+    /// reaches the injector, and the viewer's next key does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_viewers_owner_hotkey_never_reaches_the_injector() {
+        use crate::owner_hotkeys::tests::{guard_with, FakeKeyboard};
+        let slot = Arc::new(DriverSlot::default());
+        let script = Arc::new(CaptureScript::default());
+        let (agent, _control) = stuck_rig(&slot, &script);
+        let keyboard = Arc::new(FakeKeyboard::default());
+        keyboard
+            .mods
+            .store(crate::owner_hotkeys::MOD_CONTROL, Ordering::SeqCst);
+        let mut agent = agent.with_owner_hotkeys(guard_with(&keyboard));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ends = start_b(&mut agent, &tx).await;
+        for data in [
+            br#"{"t":"k","d":1,"code":"F3"}"#.as_slice(),
+            br#"{"t":"k","d":1,"code":"F3"}"#.as_slice(),
+        ] {
+            bounded(
+                "F3 into the queue",
+                ends.events.send(PeerEvent::InputData(data.to_vec())),
+            )
+            .await
+            .expect("the event task listens");
+        }
+        // The queue keeps its order: once KeyW is tried, both F3 key-downs were judged before it.
+        send_keys(&ends, 1).await;
+        wait_on_thread("the next key to be injected", || {
+            slot.inject_started.load(Ordering::SeqCst) >= 1
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            slot.inject_started.load(Ordering::SeqCst),
+            1,
+            "only KeyW reached the injector"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -22556,6 +22900,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stuck_injection_at_the_kill_switch_lets_only_itself_land() {
         only_the_inflight_event_lands_after_a_stuck_end(Ending::KillSwitch).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stuck_injection_at_end_sessions_lets_only_itself_land() {
+        only_the_inflight_event_lands_after_a_stuck_end(Ending::EndSessions).await;
     }
 
     /// `device_blocked` with the driver stuck: the orchestrator does not wait on it (calling

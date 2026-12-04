@@ -46,7 +46,7 @@ export function Checkbox({
         <input
           type="checkbox"
           className={cn(
-            "peer size-4 shrink-0 appearance-none rounded-[4px] border transition-colors",
+            "peer size-4 shrink-0 appearance-none rounded-check border transition-colors",
             "enabled:border-line-strong enabled:bg-transparent",
             "enabled:checked:border-accent enabled:checked:bg-accent",
             !still &&

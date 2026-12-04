@@ -951,6 +951,79 @@ export const killSwitch = () => invoke<void>("kill_switch");
 /** Accept connections again after the kill switch. */
 export const resumeSessions = () => invoke<void>("resume_sessions");
 
+/**
+ * «Прервать сеанс» (the footer, the tray, the hotkey): end every live session and pending request.
+ * No pause — the guest may connect again; the viewer reads «Сеанс прерван владельцем».
+ */
+export const endSessions = () => invoke<void>("end_sessions");
+
+/* ── Owner hotkeys (system-wide: «Прервать сеанс», «Приостановить доступ») ───── */
+
+export type HotkeyAction = "end_session" | "pause";
+
+/**
+ * What the window sends after a capture: the KeyboardEvent's modifiers and its `code` (the DOM
+ * code, "F3", "KeyQ", "Digit1" — the physical key, whatever the keyboard layout). `win` is
+ * `metaKey`.
+ */
+export interface KeyComboDto {
+  ctrl: boolean;
+  alt: boolean;
+  shift: boolean;
+  win: boolean;
+  code: string;
+}
+
+/**
+ * `ok` — registered; `in_use` — Windows refused RegisterHotKey (another program or Windows holds
+ * it: «Сочетание уже используется»); `off` — no binding.
+ */
+export type HotkeyState = "ok" | "in_use" | "off";
+
+export interface HotkeyDto {
+  /** Display text built by Rust, "Ctrl+Shift+F3"; null — off («Не задано»). */
+  label: string | null;
+  /** The binding is the default one: no «По умолчанию» then. */
+  is_default: boolean;
+  state: HotkeyState;
+}
+
+export interface HotkeysDto {
+  end_session: HotkeyDto;
+  pause: HotkeyDto;
+}
+
+/** `set_hotkey`'s refusals (the command's Err string); the stored binding is unchanged on any. */
+export type SetHotkeyError = "needs_modifier" | "duplicate" | "unknown_key";
+
+const SET_HOTKEY_ERRORS: readonly string[] = ["needs_modifier", "duplicate", "unknown_key"];
+
+/** A `set_hotkey` rejection as one of its codes, or null for anything else (IPC, a newer code). */
+export function setHotkeyError(e: unknown): SetHotkeyError | null {
+  const code = typeof e === "string" ? e : e instanceof Error ? e.message : "";
+  return SET_HOTKEY_ERRORS.includes(code) ? (code as SetHotkeyError) : null;
+}
+
+/** Read when Settings opens and after every change. */
+export const getHotkeys = () => invoke<HotkeysDto>("get_hotkeys");
+
+/** A captured combination, or null to clear it (Backspace: the hotkey is off). */
+export const setHotkey = (action: HotkeyAction, combo: KeyComboDto | null) =>
+  invoke<HotkeysDto>("set_hotkey", { action, combo });
+
+/** «По умолчанию»: Ctrl+F3 / Ctrl+Shift+F3 back. */
+export const resetHotkey = (action: HotkeyAction) => invoke<HotkeysDto>("reset_hotkey", { action });
+
+/**
+ * While the window records a new combination every registration is lifted, so pressing the current
+ * one records it instead of firing; false puts them back. Rust restores them by itself after 60 s
+ * or when the window hides, whichever comes first. `false` answers the hotkeys as Windows took them
+ * back (a recorded combination it refused is `in_use` here, not in `set_hotkey`'s answer); `true`
+ * may answer null.
+ */
+export const hotkeyCapture = (active: boolean) =>
+  invoke<HotkeysDto | null>("hotkey_capture", { active });
+
 export const setName = (name: string) => invoke<void>("set_name", { name });
 
 /** Connect now, while the backend refuses this agent: after `replaced`, the only way back. */

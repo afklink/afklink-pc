@@ -252,6 +252,9 @@ pub struct TrayMenu {
     pub kill: MenuItem<Wry>,
     /// «Возобновить», in its place while the PC is paused; not in the menu otherwise.
     pub resume: MenuItem<Wry>,
+    /// «Прервать сеанс», just above «Приостановить доступ» while someone is in control; not in the
+    /// menu otherwise.
+    pub end_session: MenuItem<Wry>,
 }
 
 /// Start the watcher thread, which keeps the tray icon in step with the taskbar from `initial`
@@ -277,6 +280,8 @@ pub fn spawn_watcher(
         scale_failing: false,
         tray_missing: false,
         action_failing: false,
+        end_shown: false,
+        end_failing: false,
     };
     let spawned = std::thread::Builder::new()
         .name("tray-theme".into())
@@ -291,6 +296,7 @@ pub fn spawn_watcher(
                         // A swap that failed is retried here: while paused the status text does
                         // not change, so no new report would come to retry it.
                         watcher.sync_action("retry");
+                        watcher.sync_end("retry");
                     }
                     Err(RecvTimeoutError::Disconnected) => {
                         tracing::debug!("tray theme watcher stopped: the app dropped its handle");
@@ -329,6 +335,9 @@ struct Watcher {
     scale_failing: bool,
     tray_missing: bool,
     action_failing: bool,
+    /// Whether «Прервать сеанс» is in the menu now; wanted while `live`.
+    end_shown: bool,
+    end_failing: bool,
 }
 
 impl Watcher {
@@ -417,6 +426,11 @@ impl Watcher {
                 if next.live { "live" } else { "idle" }
             );
             self.live = next.live;
+            self.sync_end(if next.live {
+                "someone connected"
+            } else {
+                "nobody connected"
+            });
             self.check(if next.live {
                 "someone connected"
             } else {
@@ -466,6 +480,54 @@ impl Watcher {
         }
     }
 
+    /// Put «Прервать сеанс» in the menu, just above the kill/resume item, while someone is in
+    /// control, and take it out after. Nothing to do when the menu already shows what is wanted; a
+    /// failure is logged once and retried on the timer.
+    fn sync_end(&mut self, reason: &'static str) {
+        let wanted = self.live;
+        if self.end_shown == wanted {
+            return;
+        }
+        let done = if wanted {
+            insert_above(
+                &self.menu.menu,
+                &self.menu.end_session,
+                &[&self.menu.kill, &self.menu.resume],
+            )
+        } else {
+            self.menu
+                .menu
+                .remove(&self.menu.end_session)
+                .map_err(|e| format!("end_session not removed: {e}"))
+        };
+        match done {
+            Ok(()) => {
+                self.end_shown = wanted;
+                tracing::debug!(
+                    reason,
+                    shown = wanted,
+                    "tray menu: «Прервать сеанс» item updated"
+                );
+                if std::mem::take(&mut self.end_failing) {
+                    tracing::debug!(
+                        shown = wanted,
+                        "tray menu: «Прервать сеанс» went through on retry"
+                    );
+                }
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut self.end_failing, true) {
+                    tracing::warn!(
+                        reason,
+                        wants = wanted,
+                        "tray menu: «Прервать сеанс» item not updated: {e}; retried every {} s",
+                        RECHECK.as_secs()
+                    );
+                }
+            }
+        }
+    }
+
     fn check(&mut self, reason: &'static str) {
         let theme = self.theme();
         let next = match self.scale() {
@@ -503,6 +565,25 @@ impl Watcher {
             Err(e) => tracing::warn!(reason, want = %next, "tray icon not swapped: {e}"),
         }
     }
+}
+
+/// Insert `item` just above the first of `anchors` in `menu` (before «Выход» when none is there).
+/// Already in the menu: nothing to do.
+fn insert_above(
+    menu: &Menu<Wry>,
+    item: &MenuItem<Wry>,
+    anchors: &[&MenuItem<Wry>],
+) -> Result<(), String> {
+    let items = menu.items().map_err(|e| format!("menu not read: {e}"))?;
+    if items.iter().any(|i| i.id() == item.id()) {
+        return Ok(());
+    }
+    let position = anchors
+        .iter()
+        .find_map(|a| items.iter().position(|i| i.id() == a.id()))
+        .unwrap_or_else(|| items.len().saturating_sub(1));
+    menu.insert(item, position)
+        .map_err(|e| format!("end_session not inserted at {position}: {e}"))
 }
 
 /// Replace `out` with `into` at the same place in `menu`; the position it went to. A menu that

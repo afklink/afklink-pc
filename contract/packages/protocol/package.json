@@ -9,6 +9,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./quality-profile": "./src/quality-profile.ts",
+    "./viewer-extensions": "./src/viewer-extensions.ts",
     "./schema/*": "./schema/*"
   },
   "scripts": {

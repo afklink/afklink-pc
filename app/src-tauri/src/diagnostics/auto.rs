@@ -3,15 +3,18 @@
 //!
 //! # Triggers (`auto.trigger` in the signed metadata)
 //!
-//! - `crash`: at start, the previous run ended in a crash or a panic ([`crash_fired`]); its tail
-//!   ends where that process stopped writing ([`note_log_at_start`]). Packed at once, so a run that
-//!   dies again half a minute in still reports it.
+//! - `crash`: at start, the previous run ended in a crash or a panic ([`crash_fired`]; not an
+//!   unmarked end that Windows' own restart explains); its tail ends where that process stopped
+//!   writing ([`note_log_at_start`]). Packed at once, so a run that dies again half a minute in
+//!   still reports it.
 //! - `offline`: the link came back after [`limits::AGENT_AUTO_OUTAGE_MS`] or more of awake time
 //!   down ([`Outage`]; not the first connection, not sleep, not a refusal by the server).
 //! - `session_failed`: a session ended on the agent's side with an error reason
-//!   ([`FAILED_REASONS`]); its own file's tail goes in, its id first in `session_ids`.
+//!   ([`FAILED_REASONS`]), with no sleep of the PC in it ([`Auto::session_ended`]); its own file's
+//!   tail goes in, its id first in `session_ids`.
 //! - `stall`: the stall watch logged an error (`stall_watch`); it only posts a note
-//!   ([`stall_seen`], never waits).
+//!   ([`stall_seen`], never waits). One report per hang: its repeats are counted
+//!   ([`Auto::stall_noted`]).
 //!
 //! # Flow
 //!
@@ -91,8 +94,10 @@ pub(crate) const ATTEMPTS_PER_WINDOW: usize = limits::AGENT_AUTO_PER_WINDOW * MA
 pub(crate) const SLEEP_TOLERANCE_MS: u64 = 2_000;
 
 /// The end reasons that make a session `session_failed`: errors on the agent's side. Not
-/// `agent_disconnected` (that is `offline`), and no normal end.
-pub(crate) const FAILED_REASONS: [&str; 8] = [
+/// `agent_disconnected` (that is `offline`), and no normal end. Not `no_session_request` either:
+/// the agent's offer went unanswered, and it cannot tell a viewer that left (its cancel lost on the
+/// way) from a fault — the server saw the attempt and judges it.
+pub(crate) const FAILED_REASONS: [&str; 7] = [
     end_reason::PEER_ERROR,
     end_reason::ICE_TIMEOUT,
     end_reason::ICE_RESTART_FAILED,
@@ -100,8 +105,25 @@ pub(crate) const FAILED_REASONS: [&str; 8] = [
     end_reason::CAPTURE_ERROR,
     end_reason::ENCODER_ERROR,
     end_reason::INTERNAL_ERROR,
-    end_reason::NO_SESSION_REQUEST,
 ];
+
+/// The failures a sleep in the session explains ([`Auto::session_ended`]): its link's. The server
+/// ended the session at the sleep, and the link the agent kept times out after the wake. A capture,
+/// encoder or internal failure after a sleep is still the agent's own.
+pub(crate) const SLEEP_EXPLAINS: [&str; 3] = [
+    end_reason::ICE_TIMEOUT,
+    end_reason::ICE_RESTART_FAILED,
+    end_reason::PEER_ERROR,
+];
+
+/// Sessions timed from their start, at most ([`Auto::session_started`]); past it the oldest is
+/// forgotten, and its end is judged without the sleep in it.
+const SESSIONS_TIMED: usize = 16;
+
+/// Stall notes of one side this close together are one hang ([`Auto::stall_noted`]): the stall
+/// watch says a hang again every `ERROR_EVERY` while it lasts; this is that and a margin.
+pub(crate) const STALL_EPISODE_GAP_MS: u64 =
+    crate::stall_watch::ERROR_EVERY.as_millis() as u64 + 60_000;
 
 /// Triggers merged into one report, at most; more are only counted.
 const MERGED_MAX: usize = 16;
@@ -204,10 +226,25 @@ impl Fired {
 
 /// The `crash` trigger for how the previous run ended (`run_state`'s `last_exit`), if it is one: a
 /// panic or a crash, never a clean exit, an update, Windows' shutdown, or nothing known (`unknown`,
-/// `app_exit`, `update_exit`, `os_shutdown`). `now_ms` stands in for a missing time.
-pub(crate) fn crash_fired(last: AgentLastExit, now_ms: u64) -> Option<Fired> {
+/// `app_exit`, `update_exit`, `os_shutdown`). An unmarked end (`crash`) followed by a Windows start
+/// (`pc_restarted`: `Some(true)`) is the PC going down — power, a reset, a blue screen — not the
+/// app: no report (`agent_started` carries it, counted by the server). A panic is the app's own,
+/// whatever came after. `now_ms` stands in for a missing time.
+pub(crate) fn crash_fired(
+    last: AgentLastExit,
+    pc_restarted: Option<bool>,
+    now_ms: u64,
+) -> Option<Fired> {
     let detail = match last.kind {
         AgentExitKind::Panic => "panic",
+        AgentExitKind::Crash if pc_restarted == Some(true) => {
+            tracing::debug!(
+                at = ?last.at,
+                "diagnostics: auto: the previous run ended unmarked and Windows started since: the \
+                 PC went down, not the app; no crash report"
+            );
+            return None;
+        }
         AgentExitKind::Crash => "crash",
         AgentExitKind::AppExit
         | AgentExitKind::UpdateExit
@@ -686,6 +723,19 @@ pub(crate) struct Auto {
     closed: Option<String>,
     /// Why what waits does not go now, as last said (said once per change).
     waiting: Option<&'static str>,
+    /// The live sessions' starts, oldest first, at most [`SESSIONS_TIMED`]: the sleep in a session
+    /// is what the clocks disagree by between its start and its end.
+    sessions: VecDeque<(String, Clocks)>,
+    /// The last hang the stall watch noted, by side ([`Self::stall_noted`]).
+    stalls: BTreeMap<&'static str, StallEpisode>,
+}
+
+/// One hang of one side, as the stall watch's notes tell it: tick-clock ms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StallEpisode {
+    pub(crate) first_ms: u64,
+    pub(crate) last_ms: u64,
+    pub(crate) notes: u32,
 }
 
 impl Auto {
@@ -703,6 +753,8 @@ impl Auto {
             generation: 0,
             closed: None,
             waiting: None,
+            sessions: VecDeque::new(),
+            stalls: BTreeMap::new(),
         }
     }
 
@@ -852,15 +904,45 @@ impl Auto {
         }
     }
 
-    /// A session ended with `reason`.
+    /// A session started at `at`: its end is judged against the sleep in it.
+    pub(crate) fn session_started(&mut self, session_id: &str, at: Clocks) {
+        self.sessions.retain(|(id, _)| id != session_id);
+        if self.sessions.len() >= SESSIONS_TIMED {
+            if let Some((oldest, _)) = self.sessions.pop_front() {
+                tracing::debug!(
+                    session = %oldest,
+                    timed = SESSIONS_TIMED,
+                    "diagnostics: auto: too many sessions timed; the oldest's end will be judged \
+                     without the sleep in it"
+                );
+            }
+        }
+        self.sessions.push_back((session_id.to_string(), at));
+        tracing::debug!(
+            session = session_id,
+            timed = self.sessions.len(),
+            "diagnostics: auto: a session started; a failure at its end is judged against the \
+             sleep in it"
+        );
+    }
+
+    /// A session ended with `reason` at `at`. A link failure ([`SLEEP_EXPLAINS`]) after the PC slept
+    /// during the session is not reported: Windows' sleep said goodbye to the server, which ended
+    /// the session then, and what the agent ends after the wake is that session's remains.
     pub(crate) fn session_ended(
         &mut self,
         session_id: &str,
         reason: &str,
-        mono: u64,
+        at: Clocks,
         now: u64,
         log_on: bool,
     ) -> Option<Fire> {
+        let started = self
+            .sessions
+            .iter()
+            .position(|(id, _)| id == session_id)
+            .and_then(|i| self.sessions.remove(i))
+            .map(|(_, start)| start);
         if !session_failed(reason) {
             tracing::debug!(
                 session = session_id,
@@ -869,13 +951,115 @@ impl Auto {
             );
             return None;
         }
+        match started {
+            Some(start) => {
+                let ms = at.tick_ms.saturating_sub(start.tick_ms);
+                let awake = at.awake_ms.saturating_sub(start.awake_ms).min(ms);
+                let slept_ms = ms - awake;
+                let slept = slept_ms >= SLEEP_TOLERANCE_MS;
+                if slept && SLEEP_EXPLAINS.contains(&reason) {
+                    tracing::debug!(
+                        session = session_id,
+                        reason,
+                        session_ms = ms,
+                        slept_ms,
+                        sleep_tolerance_ms = SLEEP_TOLERANCE_MS,
+                        "diagnostics: auto: a session's link failed after the PC slept during it; \
+                         the server ended it at the sleep, so no report"
+                    );
+                    return None;
+                }
+                tracing::debug!(
+                    session = session_id,
+                    reason,
+                    session_ms = ms,
+                    slept_ms,
+                    slept,
+                    "diagnostics: auto: a session failed, and no sleep explains it (none in it, or \
+                     not a link failure); a failure on this side"
+                );
+            }
+            None => tracing::debug!(
+                session = session_id,
+                reason,
+                "diagnostics: auto: a session failed whose start was not seen (events missed, or \
+                 too many timed); judged without its sleep"
+            ),
+        }
         let fired = Fired::new(
             Trigger::SessionFailed,
             now,
             reason,
             Some(session_id.to_string()),
         );
-        Some(self.fire(fired, mono, now, log_on))
+        Some(self.fire(fired, at.tick_ms, now, log_on))
+    }
+
+    /// The stall watch noted a hang of `side` (`at_ms`: on the PC's clock; `mono`: the tick clock,
+    /// when the task saw it). It says a hang again every `ERROR_EVERY` while it lasts: a note within
+    /// [`STALL_EPISODE_GAP_MS`] of the side's last one is the same hang — counted, never a second
+    /// report. `None` for such a repeat. A hang is recorded only once a note of it opened a report
+    /// (`stall` its first trigger).
+    pub(crate) fn stall_noted(
+        &mut self,
+        side: &'static str,
+        at_ms: u64,
+        mono: u64,
+        now: u64,
+        log_on: bool,
+    ) -> Option<Fire> {
+        if let Some(episode) = self.stalls.get_mut(side) {
+            let since_last_ms = mono.saturating_sub(episode.last_ms);
+            if since_last_ms <= STALL_EPISODE_GAP_MS {
+                episode.last_ms = mono;
+                episode.notes = episode.notes.saturating_add(1);
+                tracing::debug!(
+                    side,
+                    notes = episode.notes,
+                    since_last_ms,
+                    for_ms = mono.saturating_sub(episode.first_ms),
+                    gap_ms = STALL_EPISODE_GAP_MS,
+                    "diagnostics: auto: the same hang noted again; one report per hang, not another"
+                );
+                return None;
+            }
+            tracing::debug!(
+                side,
+                since_last_ms,
+                last_notes = episode.notes,
+                gap_ms = STALL_EPISODE_GAP_MS,
+                "diagnostics: auto: a stall note long after the side's last one; a new hang"
+            );
+        }
+        let fired = Fired::new(Trigger::Stall, at_ms, &format!("side={side}"), None);
+        let fire = self.fire(fired, mono, now, log_on);
+        // Only a hang with its own stall report is one: a note the log or a limit kept out, or one
+        // merged into another trigger's report, leaves the next note of the same hang free to open
+        // one, once it may.
+        if fire == Fire::Opened {
+            self.stalls.insert(
+                side,
+                StallEpisode {
+                    first_ms: mono,
+                    last_ms: mono,
+                    notes: 1,
+                },
+            );
+        } else {
+            tracing::debug!(
+                side,
+                fire = ?fire,
+                "diagnostics: auto: a stall note without a report; no hang recorded, so its next \
+                 note may report"
+            );
+        }
+        Some(fire)
+    }
+
+    /// The hang last noted for `side`, if any (for the tests).
+    #[cfg(test)]
+    pub(crate) fn stall_episode(&self, side: &str) -> Option<StallEpisode> {
+        self.stalls.get(side).copied()
     }
 
     /// The link to the server is up.
@@ -1518,13 +1702,17 @@ async fn run(
         last_exit = ?last_exit.map(|l| l.kind),
         "diagnostics: auto: automatic reports on"
     );
-    match last_exit.and_then(|last| crash_fired(last, upload::now_ms())) {
+    // Whether Windows started since the previous run's last sign of life: claimed in `setup`
+    // before the reports start (a plain read of a value set once).
+    let pc_restarted = afklink_core::run_state::current().and_then(|state| state.pc_restarted());
+    match last_exit.and_then(|last| crash_fired(last, pc_restarted, upload::now_ms())) {
         Some(fired) => {
             auto.fire(fired, clocks().tick_ms, upload::now_ms(), log_on(&app));
         }
         None => tracing::debug!(
             last_exit = ?last_exit.map(|l| l.kind),
-            "diagnostics: auto: the previous run did not crash; no crash report"
+            ?pc_restarted,
+            "diagnostics: auto: no crash report for how the previous run ended"
         ),
     }
     // The upload on its way, to stop when the log is turned off.
@@ -1596,11 +1784,14 @@ async fn run(
                          outage is not reported as offline"
                     );
                 }
+                Ok(AgentEvent::SessionStarted { session_id, .. }) => {
+                    auto.session_started(&session_id, clocks());
+                }
                 Ok(AgentEvent::SessionEnded { session_id, reason }) => {
                     auto.session_ended(
                         &session_id,
                         &reason,
-                        clocks().tick_ms,
+                        clocks(),
                         upload::now_ms(),
                         log_on(&app),
                     );
@@ -1620,13 +1811,13 @@ async fn run(
                 }
             },
             Some(note) = notes.recv() => {
-                let fired = Fired::new(
-                    Trigger::Stall,
+                auto.stall_noted(
+                    note.side,
                     note.at_ms,
-                    &format!("side={}", note.side),
-                    None,
+                    clocks().tick_ms,
+                    upload::now_ms(),
+                    log_on(&app),
                 );
-                auto.fire(fired, clocks().tick_ms, upload::now_ms(), log_on(&app));
             }
             Some((id, outcome)) = done_rx.recv() => {
                 auto.upload_done(id, &outcome, clocks().tick_ms, upload::now_ms());

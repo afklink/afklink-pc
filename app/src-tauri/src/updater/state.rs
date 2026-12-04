@@ -16,10 +16,15 @@
 //!   update that started it may still be writing `state.json`, and two writers of one file would
 //!   lose one's change.
 //!
-//! Never two writers at once: the old version writes before the watchdog starts, the watchdog writes
-//! once at its end and only then starts the app it restores, and the app does not apply another
-//! update while an attempt is in flight. Every write goes to a temporary file first and is renamed
-//! over the old one, so a reader sees the old file or the new, never half of one.
+//! Between processes: the old version writes `attempt` before the watchdog starts, the watchdog
+//! writes once at its end and only then starts the app it restores, and the app does not apply
+//! another update while an attempt is in flight. Within the app's process several tasks write —
+//! the updater's loop («Повторить», a strike), the health watcher (the verdict, the heartbeat, the
+//! health report), the exit (the clean-quit mark) — so every read-change-write of `state.json` holds
+//! [`state_file_lock`], and of `health.json` [`health_file_lock`]: none overwrites another's change.
+//! Both are held on the thread that does the file work, never across a wait for another thread.
+//! Every write goes to a temporary file first and is renamed over the old one, so a reader sees the
+//! old file or the new, never half of one.
 //!
 //! # Failures and retries ([`UpdateState::retry`])
 //!
@@ -336,6 +341,22 @@ pub(crate) fn clear_health(dir: &Path) -> Result<bool, String> {
     }
 }
 
+/// One read-change-write of `state.json` at a time in this process (the module docs).
+static STATE_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// One read-change-write of `health.json` at a time in this process.
+static HEALTH_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Held over a read-change-write of `state.json`: only file work under it, no wait for another
+/// thread.
+pub(crate) fn state_file_lock() -> std::sync::MutexGuard<'static, ()> {
+    afklink_core::lock(&STATE_FILE_LOCK)
+}
+
+/// Held over a write (or read-change-write) of `health.json`: only file work under it.
+pub(crate) fn health_file_lock() -> std::sync::MutexGuard<'static, ()> {
+    afklink_core::lock(&HEALTH_FILE_LOCK)
+}
+
 fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -347,8 +368,34 @@ fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, Str
         .map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
-/// Write to a fresh temporary name beside `path`, then rename it over `path`.
+/// Write to a fresh temporary name beside `path`, then rename it over `path`. How long it took goes
+/// to the log, at warn from [`SLOW_WRITE`]: a disk that stalls shows here, by file.
 fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let result = write_json(path, value);
+    let took = started.elapsed();
+    let file = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let took_ms = took.as_millis() as u64;
+    if took >= SLOW_WRITE {
+        tracing::warn!(
+            file,
+            took_ms,
+            ok = result.is_ok(),
+            "updates: slow write (the disk stalled?)"
+        );
+    } else {
+        tracing::debug!(file, took_ms, ok = result.is_ok(), "updates: file written");
+    }
+    result
+}
+
+/// A write that takes this long or more is logged at warn ([`save_json`]).
+pub(crate) const SLOW_WRITE: Duration = Duration::from_secs(1);
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| format!("serialize: {e}"))?;
     let dir = path
         .parent()

@@ -326,18 +326,19 @@ export function MaintenanceDialog({
       <div aria-live="polite">
         {outcome === null ? null : <p className={resultClass(outcome)}>{t(RESULTS[outcome])}</p>}
       </div>
-      <div className="mt-4 flex flex-col gap-2">
+      {/* «Отмена», then the action, in one row — as every dialog of the window. */}
+      <div className="mt-4 flex gap-2">
         {outcome === null ? (
           <>
-            <Button variant="primary" disabled={running} onClick={onConfirm}>
-              {t(DRIVER_ACTIONS[action].button)}
-            </Button>
-            <Button variant="ghost" disabled={running} onClick={onClose}>
+            <Button className="flex-1" disabled={running} onClick={onClose}>
               {t("common.cancel")}
+            </Button>
+            <Button variant="primary" className="flex-1" disabled={running} onClick={onConfirm}>
+              {t(DRIVER_ACTIONS[action].button)}
             </Button>
           </>
         ) : (
-          <Button ref={closeRef} onClick={onClose}>
+          <Button ref={closeRef} className="flex-1" onClick={onClose}>
             {t("common.close")}
           </Button>
         )}

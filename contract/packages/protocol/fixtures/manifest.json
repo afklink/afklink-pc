@@ -492,6 +492,10 @@
           "variant": "features_changed"
         },
         {
+          "file": "server-to-viewer/features_changed_granted.json",
+          "variant": "features_changed"
+        },
+        {
           "file": "server-to-viewer/beta_changed.json",
           "variant": "beta_changed"
         },
@@ -877,6 +881,10 @@
           "variant": "own_pc_added"
         },
         {
+          "file": "product-events/beta_referral_late.json",
+          "variant": "beta_referral_late"
+        },
+        {
           "file": "product-events/pass_granted.json",
           "variant": "pass_granted"
         },
@@ -907,6 +915,22 @@
         {
           "file": "product-events/connect_nudge_decided.json",
           "variant": "connect_nudge_decided"
+        },
+        {
+          "file": "product-events/session_rated.json",
+          "variant": "session_rated"
+        },
+        {
+          "file": "product-events/engagement_decided.json",
+          "variant": "engagement_decided"
+        },
+        {
+          "file": "product-events/poll_answered.json",
+          "variant": "poll_answered"
+        },
+        {
+          "file": "product-events/engagement_opt_out.json",
+          "variant": "engagement_opt_out"
         }
       ]
     },
@@ -1092,6 +1116,14 @@
           "variant": null
         },
         {
+          "file": "rest/viewer_rating.json",
+          "variant": null
+        },
+        {
+          "file": "rest/viewer_rating_good.json",
+          "variant": null
+        },
+        {
           "file": "rest/settings_response.json",
           "variant": null
         },
@@ -1141,6 +1173,14 @@
         },
         {
           "file": "rest/bot_login_finish_response.json",
+          "variant": null
+        },
+        {
+          "file": "rest/pult_login_open_request.json",
+          "variant": null
+        },
+        {
+          "file": "rest/pult_login_open_response.json",
           "variant": null
         },
         {

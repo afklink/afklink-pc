@@ -1,5 +1,5 @@
 import { Play, Settings, Unplug } from "lucide-react";
-import { type Ref, useRef, useState } from "react";
+import { type Ref, type RefObject, useRef, useState } from "react";
 
 import { useT } from "../i18n";
 import { killSwitch, resumeSessions } from "../tauri";
@@ -34,6 +34,7 @@ export function KillBar({
   onSettings,
   onChanged,
   settingsRef,
+  killRef,
 }: {
   /** Someone is connected or connecting. */
   live: boolean;
@@ -44,12 +45,18 @@ export function KillBar({
   onChanged: () => void;
   /** The gear, so the window can give it focus back on the way out of settings. */
   settingsRef?: Ref<HTMLButtonElement>;
+  /**
+   * The kill switch (and «Возобновить», the same button), so the hero's «Прервать сеанс» can hand
+   * it focus when it goes with the sessions.
+   */
+  killRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const t = useT();
   const [confirming, setConfirming] = useState(false);
   /** A command (`kill_switch`, `resume_sessions`) in flight: a second press is dropped. */
   const [pending, setPending] = useState(false);
-  const mainRef = useRef<HTMLButtonElement>(null);
+  const ownRef = useRef<HTMLButtonElement>(null);
+  const mainRef = killRef ?? ownRef;
   const cancelRef = useRef<HTMLButtonElement>(null);
 
   // Focus back on the footer's button once the dialog is gone (the dialog gives it back to what

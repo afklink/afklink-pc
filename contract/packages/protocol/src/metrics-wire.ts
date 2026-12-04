@@ -1,7 +1,7 @@
 /**
  * Contract v2 of the telemetry, as zod schemas (docs/metrics.md §4.2, §5, §6 in the umbrella): the
- * builds the agent and the viewer say they are, the agent's summary and the viewer's usage of a
- * session, how an end saw its peer, the agent's events, the viewer's connect attempts and errors.
+ * builds the agent and the viewer say they are, the agent's summary of a session, how an end saw
+ * its peer, the agent's events, the viewer's connect attempts and errors.
  * The vocabularies are in `metrics.ts` (import-free, for the Mini App); the messages that carry these
  * are in `agent-ws.ts` and `viewer-ws.ts`, the session reports in `telemetry.ts`; the product events
  * the server records from all of them in `product-events-wire.ts`.
@@ -31,6 +31,11 @@ import {
   PC_SETTING_KEYS,
   PLACE_HASH_PATTERN,
   PREVIOUS_RECORD_STATES,
+  RATING_ANSWERS,
+  RATING_LIMITS,
+  RATING_PLACES,
+  RATING_REASONS,
+  type RatingAnswer,
   SESSION_EPISODE_KINDS,
   SHORT_ID_PATTERN,
   SIGNALING_STATUSES,
@@ -249,48 +254,6 @@ export const agentSessionSummarySchema = z.object({
   key_mode: z.enum(KEY_MODES).optional(),
 });
 export type AgentSessionSummary = z.infer<typeof agentSessionSummarySchema>;
-
-/* --- the viewer's usage of a session ------------------------------------------------------- */
-
-/** Milliseconds in each input mode (`VIEWER_INPUT_MODES`); a mode never used is left out. */
-export const inputModeMsSchema = z.object({
-  direct: sessionMs.optional(),
-  trackpad: sessionMs.optional(),
-  trackpad_game: sessionMs.optional(),
-  pads: sessionMs.optional(),
-  desktop: sessionMs.optional(),
-  desktop_game: sessionMs.optional(),
-});
-
-/** Milliseconds in each keyboard state (`KEYBOARD_STATES`); a state never entered is left out. */
-export const keyboardMsSchema = z.object({
-  hidden: sessionMs.optional(),
-  typing: sessionMs.optional(),
-  full: sessionMs.optional(),
-});
-
-/**
- * The viewer's usage of a session (`session_stats.stats.usage`), cumulative: counters only — how
- * long in each mode, how many switches and pastes, never what was typed or pasted.
- */
-export const viewerUsageSchema = z.object({
-  /** Milliseconds of picture in each input mode. */
-  input_ms: inputModeMsSchema.optional(),
-  /** Times the input mode changed. */
-  mode_switches: count.optional(),
-  /** Milliseconds in each keyboard state. */
-  keyboard_ms: keyboardMsSchema.optional(),
-  /** «Вставить» pressed (the website's clipboard). */
-  pastes: count.optional(),
-  /** Quality picked by hand (the `q` message). */
-  quality_picks: count.optional(),
-  /** «Повтор» and «Цепочка» runs started. */
-  repeat_runs: count.optional(),
-  chain_runs: count.optional(),
-  /** Milliseconds the picture was on screen with the page visible. */
-  visible_ms: sessionMs.optional(),
-});
-export type ViewerUsage = z.infer<typeof viewerUsageSchema>;
 
 /* --- how an end saw its peer (§5, §7) ------------------------------------------------------ */
 
@@ -638,3 +601,76 @@ export type ClientError = z.infer<typeof clientErrorSchema>;
  */
 export const viewerDownloadRequestSchema = z.object({ version: agentVersionSchema.optional() });
 export type ViewerDownloadRequest = z.infer<typeof viewerDownloadRequestSchema>;
+
+/* --- the session rating -------------------------------------------------------------------- */
+
+/**
+ * What one answer to «Как прошёл сеанс?» says (`session_rated`'s props, and the body below without its
+ * ids and clock):
+ *
+ *   answer            `good`, `bad` or `skipped` (`RATING_ANSWERS`)
+ *   reason            what went wrong (`RATING_REASONS`), only with `bad`; `null` — none picked
+ *   place             where it was asked: the person's own exit or an end card (`RATING_PLACES`)
+ *   visit_visible_ms  milliseconds of picture in the visit — every session of one viewer screen
+ *   visit_sessions    how many sessions the visit had (reconnects make more than one)
+ *   report_id         the receipt of a report sent from the card (`diagnosticsReceiptSchema`), only
+ *                     with `bad`; `null` — none
+ *   ask_n             this device's count of asks, this one included: does the tenth still get answers
+ *
+ * A 👎 is sent at the tap, its reason and its report as later events of the same session; analytics
+ * takes the newest. `reason` and `report_id` with anything but `bad` are refused (`ratingRuleCheck`).
+ */
+export const sessionRatingPropsShape = {
+  answer: z.enum(RATING_ANSWERS),
+  reason: z.enum(RATING_REASONS).nullable(),
+  place: z.enum(RATING_PLACES),
+  visit_visible_ms: z.number().int().nonnegative().max(RATING_LIMITS.visitVisibleMsMax),
+  visit_sessions: z.number().int().min(1).max(RATING_LIMITS.visitSessionsMax),
+  report_id: z.uuid().nullable(),
+  ask_n: z.number().int().min(1).max(RATING_LIMITS.askNMax),
+};
+
+/**
+ * The one rule across fields: a reason and a report belong to a 👎 alone. Shared by the body and the
+ * stored event, so neither takes `good` with a reason.
+ */
+export const ratingRuleCheck = (
+  r: {
+    answer: RatingAnswer;
+    reason?: string | null | undefined;
+    report_id?: string | null | undefined;
+  },
+  ctx: z.RefinementCtx,
+): void => {
+  if (r.answer === "bad") return;
+  if (r.reason != null) {
+    ctx.addIssue({ code: "custom", path: ["reason"], message: "a reason only with answer bad" });
+  }
+  if (r.report_id != null) {
+    ctx.addIssue({ code: "custom", path: ["report_id"], message: "a report only with answer bad" });
+  }
+};
+
+/**
+ * Body of `POST /api/viewer/rating` (`VIEWER_RATING_PATH`): the answer's props, plus the session it is
+ * about (the visit's last), the PC, and the viewer's clock at the tap. `reason` and `report_id` may be
+ * left out (as `null`). Plain, as every body here: a key a newer Mini App adds is dropped, never a
+ * reason to lose the answer; a reason or a report with `good` or `skipped` is `400`. Who rated is the
+ * signed-in viewer, never a field of the body (a `telegram_user_id` in it is dropped like any unknown
+ * key).
+ */
+export const sessionRatingSchema = z
+  .object({
+    session_id: sessionIdSchema,
+    device_id: deviceIdSchema,
+    answer: sessionRatingPropsShape.answer,
+    reason: sessionRatingPropsShape.reason.optional(),
+    place: sessionRatingPropsShape.place,
+    visit_visible_ms: sessionRatingPropsShape.visit_visible_ms,
+    visit_sessions: sessionRatingPropsShape.visit_sessions,
+    report_id: sessionRatingPropsShape.report_id.optional(),
+    ask_n: sessionRatingPropsShape.ask_n,
+    client_time: epochMsSchema,
+  })
+  .superRefine(ratingRuleCheck);
+export type SessionRating = z.infer<typeof sessionRatingSchema>;

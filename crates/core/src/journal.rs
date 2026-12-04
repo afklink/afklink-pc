@@ -71,6 +71,12 @@ pub const KEEP_ENTRIES: usize = 1000;
 /// a `session_end` reason on the wire.
 pub const APP_CLOSED: &str = "app_closed";
 
+/// A session's end reason for a session the owner ended on this PC without pausing — the window's
+/// «Прервать сеанс», the tray's, the owner's hotkey: «Прерван на ПК», as the kill switch. The
+/// journal's own label; on the wire the same end is `owner_ended`, which alone would read
+/// «Прерван владельцем», the bot's button.
+pub const ENDED_ON_PC: &str = "ended_on_pc";
+
 /// A session's end reason for a session whose viewer closed the connection itself — its DTLS or
 /// SCTP said goodbye (`PeerEnd::ViewerClosed` in the transport: «Отключиться», the Mini App's
 /// screen closing) — while the backend's reason for that end has not come
@@ -341,7 +347,7 @@ impl Device {
 pub enum Ending {
     /// The viewer left, or the same person connected again: no label.
     Ordinary,
-    /// The owner pressed «Приостановить доступ».
+    /// The owner pressed «Приостановить доступ», or ended the session on this PC ([`ENDED_ON_PC`]).
     Pc,
     /// The PC's owner pressed «Прервать сеанс» under the bot's message about a guest
     /// (`owner_ended`): «Прерван владельцем» (`app.journalEndOwner`). The
@@ -388,7 +394,7 @@ impl Ending {
             VIEWER_LEFT => Self::Ordinary,
             // A refused request has no video, so it is never a session here; were it one, the
             // owner's pause ended it.
-            r::KILL_SWITCH | r::PAUSED_ON_PC => Self::Pc,
+            r::KILL_SWITCH | r::PAUSED_ON_PC | ENDED_ON_PC => Self::Pc,
             r::UNBOUND => Self::Revoked,
             // An admin blocked the account or this PC (the invite-only beta),
             // and every session of it ended: access taken away,
@@ -2617,6 +2623,11 @@ mod tests {
         );
         assert_eq!(label("viewer_render_reconnect"), None);
         assert_eq!(label("kill_switch"), Some("pc"));
+        assert_eq!(
+            label(ENDED_ON_PC),
+            Some("pc"),
+            "ended on this PC without a pause: «Прерван на ПК», as the kill switch"
+        );
         assert_eq!(label("unbound"), Some("revoked"));
         assert_eq!(
             label("blocked"),
@@ -2637,7 +2648,7 @@ mod tests {
             "the viewer's goodbye is an ordinary end"
         );
         // The journal's own reasons are never the wire's: one in the contract would mean two things.
-        for own in [APP_CLOSED, VIEWER_LEFT] {
+        for own in [APP_CLOSED, VIEWER_LEFT, ENDED_ON_PC] {
             assert!(
                 !reasons.iter().any(|r| r == own),
                 "{own} is a contract reason"

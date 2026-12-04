@@ -21,6 +21,7 @@ import { MaintenanceDialog, useDriverMaintenance } from "./DriverMaintenance";
 import { WindowPicker } from "./GamePicker";
 import { homeAccessLine } from "./TrustedDevices";
 import { Button } from "./ui/button";
+import { Card } from "./ui/card";
 import { MiddleEllipsis } from "./ui/middle-ellipsis";
 import { Switch } from "./ui/switch";
 
@@ -74,7 +75,7 @@ export function HomeCard({
 
   const accessLine = trusted ? homeAccessLine(t, trusted) : null;
   return (
-    <div className="overflow-hidden rounded-card border border-line bg-panel">
+    <Card className="overflow-hidden">
       <DriverRowView
         row={home.driver}
         onOpen={() => onOpen("driver")}
@@ -110,7 +111,7 @@ export function HomeCard({
         buttonRef={(el) => rowRef("journal", el)}
         trailing={<ChevronRight className="size-4" aria-hidden="true" />}
       />
-    </div>
+    </Card>
   );
 }
 

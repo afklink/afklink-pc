@@ -1,6 +1,7 @@
 import { Check, Loader2, type LucideIcon, X } from "lucide-react";
 
 import { cn } from "../lib/utils";
+import { Card } from "./ui/card";
 
 /** The disc a step's number (or its state) sits in. */
 const DISC =
@@ -134,12 +135,7 @@ const CARD_ROW = "flex w-full items-center gap-3 py-2 pr-3 pl-4";
 export function StepsCard({ items, className }: { items: CardStep[]; className?: string }) {
   const anyDone = items.some((s) => s.tone === "done");
   return (
-    <ol
-      className={cn(
-        "flex flex-col overflow-hidden rounded-card border border-line bg-panel text-left",
-        className,
-      )}
-    >
+    <Card as="ol" className={cn("flex flex-col overflow-hidden text-left", className)}>
       {items.map((step, i) => {
         const inside = (
           <>
@@ -177,7 +173,7 @@ export function StepsCard({ items, className }: { items: CardStep[]; className?:
           </li>
         );
       })}
-    </ol>
+    </Card>
   );
 }
 

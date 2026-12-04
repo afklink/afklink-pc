@@ -20,6 +20,7 @@ import { RevokeConfirm } from "./AccessScreen";
 import { SendLogsDialog, useSendLogs } from "./SendLogs";
 import { deviceName, sourceText } from "./TrustedDevices";
 import { Button } from "./ui/button";
+import { Card, Row } from "./ui/card";
 import { Spinner } from "./ui/spinner";
 
 /** How often the open screen re-reads the journal: a new entry, the running session's minutes. */
@@ -94,9 +95,9 @@ export function JournalScreen({
   return (
     <div className="flex animate-fade-in flex-col">
       {live.length > 0 ? (
-        <div className="overflow-hidden rounded-card border border-line bg-panel">
+        <Card className="overflow-hidden">
           {live.map((e) => (
-            <div key={e.id} className="border-t border-line px-4 py-2.5 first:border-t-0">
+            <Row key={e.id} density="person">
               <div className="flex items-center gap-2.5">
                 <span
                   role="img"
@@ -117,9 +118,9 @@ export function JournalScreen({
               <p className="mt-0.5 pl-[18px] font-small text-hint text-faint tabular-nums">
                 {sessionMeta(t, e)}
               </p>
-            </div>
+            </Row>
           ))}
-        </div>
+        </Card>
       ) : null}
 
       {sessions ? null : (
@@ -137,7 +138,7 @@ export function JournalScreen({
             <h2 className="mb-2 px-1 text-body font-semibold text-muted">
               {dayTitle(t, locale, first.at_ms, now)}
             </h2>
-            <ul className="overflow-hidden rounded-card border border-line bg-panel">
+            <Card as="ul" className="overflow-hidden">
               {day.items.map((e) =>
                 e.kind === "session" ? (
                   <SessionItem
@@ -175,9 +176,11 @@ export function JournalScreen({
                 ) : isTrustedKind(e.kind) ? (
                   <TrustedItem key={e.id} entry={e} time={timeText(locale, e.at_ms)} />
                 ) : (
-                  <li
+                  <Row
+                    as="li"
                     key={e.id}
-                    className="flex items-center gap-2.5 border-t border-line px-4 py-2 text-muted first:border-t-0"
+                    density="event"
+                    className="flex items-center gap-2.5 text-muted"
                   >
                     {/* The name gives way, never the event: «Константин Констан… · Доступ
                         отозван», the name whole in its tooltip. */}
@@ -190,10 +193,10 @@ export function JournalScreen({
                     <span className="shrink-0 text-body text-faint tabular-nums">
                       {timeText(locale, e.at_ms)}
                     </span>
-                  </li>
+                  </Row>
                 ),
               )}
-            </ul>
+            </Card>
           </section>
         );
       })}
@@ -315,8 +318,10 @@ function SessionItem({
     </>
   );
   return (
-    <li
-      className={cn("border-t border-line first:border-t-0", open && "bg-white/4")}
+    <Row
+      as="li"
+      density="flush"
+      className={open ? "bg-white/4" : undefined}
       onKeyDown={(e) => {
         if (e.key === "Escape" && confirming) {
           e.stopPropagation();
@@ -358,7 +363,8 @@ function SessionItem({
               {bound ? (
                 <Button
                   size="sm"
-                  className={cn(ACTION, "text-danger")}
+                  variant="danger"
+                  className={ACTION}
                   aria-disabled={(owner && ownerRequestBusy) || undefined}
                   onClick={onRevoke}
                 >
@@ -374,7 +380,7 @@ function SessionItem({
           )}
         </div>
       ) : null}
-    </li>
+    </Row>
   );
 }
 
@@ -396,7 +402,7 @@ function TrustedItem({ entry: e, time }: { entry: JournalEntryDto; time: string 
   const meta = d ? [deviceName(t, d), source].filter((p) => p !== null).join(" · ") : null;
   const party = isPartyKind(e.kind) ? partyParts(t, e.kind, e.party ?? "", e.name) : null;
   return (
-    <li className="border-t border-line px-4 py-2 text-muted first:border-t-0">
+    <Row as="li" density="event" className="text-muted">
       <span className="flex items-start gap-2.5">
         <span className="min-w-0 flex-1 text-body">
           {party !== null ? (
@@ -426,7 +432,7 @@ function TrustedItem({ entry: e, time }: { entry: JournalEntryDto; time: string 
         <span className="shrink-0 text-body text-faint tabular-nums">{time}</span>
       </span>
       {meta ? <span className="mt-0.5 block font-small text-hint text-faint">{meta}</span> : null}
-    </li>
+    </Row>
   );
 }
 

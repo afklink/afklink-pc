@@ -38,6 +38,14 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The exit code of a launch that found the running instance hung.
 pub(crate) const EXIT_HUNG_INSTANCE: i32 = 4;
 
+/// What the last line of a launch that exits here starts with ([`check_or_exit`]): when it is the
+/// last line before a crash's place, the next start's crash report says the lines just before are
+/// this launch's, not the hung process's (`diagnostics::package`).
+pub(crate) const REJECTED_MARK: &str = "instance probe: launch rejected";
+
+/// The target this module's lines carry in the log: only a line with it is taken for the mark.
+pub(crate) const LOG_TARGET: &str = module_path!();
+
 /// What the probe found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Probe {
@@ -222,6 +230,8 @@ pub(crate) fn check_or_exit(flush: impl FnOnce()) {
         }
     };
     if judge(&found, PROBE_TIMEOUT) == Then::Exit {
+        // This launch's last line: a crash report that finds it last before its place says so.
+        tracing::info!("{REJECTED_MARK}; this process exits");
         flush();
         std::process::exit(EXIT_HUNG_INSTANCE);
     }

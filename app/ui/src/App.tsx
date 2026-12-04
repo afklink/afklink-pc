@@ -12,6 +12,7 @@ import { type ReactNode, type RefObject, useCallback, useEffect, useRef, useStat
 import { AccessScreen } from "./components/AccessScreen";
 import { AutostartCard } from "./components/AutostartCard";
 import { ConnectionNotice, REFUSAL_TEXT, refusalOffersRetry } from "./components/ConnectionNotice";
+import { EndSessionButton } from "./components/EndSessionButton";
 import { HomeCard, type HomeRow } from "./components/HomeCard";
 import { JournalScreen } from "./components/JournalScreen";
 import { KillBar } from "./components/KillBar";
@@ -320,16 +321,16 @@ function Screen({
   return (
     <>
       <header className="flex h-14 shrink-0 items-center gap-1 px-3">
-        <button
+        <Button
           ref={backRef}
-          type="button"
+          variant="ghost"
+          size="icon"
           onClick={onBack}
           aria-label={t("common.back")}
           title={t("common.back")}
-          className="rounded-control p-2 text-muted transition-colors hover:bg-white/6 hover:text-ink"
         >
-          <ArrowLeft className="size-4" aria-hidden="true" />
-        </button>
+          <ArrowLeft aria-hidden="true" />
+        </Button>
         <h1 className="truncate text-heading font-semibold text-ink">{title}</h1>
       </header>
       <main className={cn(SCROLLER, "px-5 pt-1 pb-5")}>{children}</main>
@@ -357,6 +358,8 @@ function MainView({
   gearRef: (el: HTMLButtonElement | null) => void;
   rowRef: (row: HomeRow, el: HTMLButtonElement | null) => void;
 }) {
+  // The kill switch: where focus goes when the hero's «Прервать сеанс» leaves with it.
+  const killRef = useRef<HTMLButtonElement>(null);
   return (
     <>
       <main className={cn(SCROLLER, "px-5 pt-4")}>
@@ -367,6 +370,11 @@ function MainView({
           refusal={status.refusal}
           deviceName={status.device_name}
           liveFor={status.live_for}
+          action={
+            status.sessions.length > 0 && !status.paused ? (
+              <EndSessionButton onChanged={onChanged} focusAfter={killRef} />
+            ) : null
+          }
           notice={
             <ConnectionNotice
               offline={status.offline}
@@ -393,6 +401,7 @@ function MainView({
           onSettings={onSettings}
           onChanged={onChanged}
           settingsRef={gearRef}
+          killRef={killRef}
         />
       </footer>
     </>
