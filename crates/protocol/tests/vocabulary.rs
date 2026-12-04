@@ -133,17 +133,14 @@ fn every_reason_the_agent_sends_is_in_the_contract() {
     }
 }
 
-/// The reasons the agent receives and names (`unknown_session`, which it acts on; `owner_ended` and
-/// `blocked`, which its journal classifies) are in the vocabulary too: a rename on the TypeScript
-/// side would otherwise leave the agent comparing against a string nobody sends. None is ever sent.
+/// The reasons the agent receives and names (`unknown_session`, which it acts on; `blocked`, which
+/// its journal classifies) are in the vocabulary too: a rename on the TypeScript side would
+/// otherwise leave the agent comparing against a string nobody sends. None is ever sent.
+/// (`owner_ended` is received and sent both: `every_reason_the_agent_sends_is_in_the_contract`.)
 #[test]
 fn the_reasons_the_agent_receives_by_name_are_in_the_contract() {
     let contract = contract_end_reasons();
-    for r in [
-        end_reason::UNKNOWN_SESSION,
-        end_reason::OWNER_ENDED,
-        end_reason::BLOCKED,
-    ] {
+    for r in [end_reason::UNKNOWN_SESSION, end_reason::BLOCKED] {
         assert!(
             contract.contains(r),
             "{r} is no longer in SESSION_END_REASONS"

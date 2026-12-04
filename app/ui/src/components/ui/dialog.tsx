@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 
 import { useT } from "../../i18n";
 import { cn } from "../../lib/utils";
+import { Button } from "./button";
 
 /** What Tab can land on inside the dialog. */
 const TABBABLE =
@@ -129,23 +130,21 @@ export function Dialog({
             {title}
           </h2>
           {onClose ? (
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="close"
               onClick={() => onClose("✕")}
               aria-label={t("common.close")}
               title={t("common.close")}
               // Looks 28×28 (its hover square), takes presses 32×32 (32 px, the least target with a
-              // mouse): a transparent `::before` 2 px past each side, absolutely placed, so the
-              // header keeps its 28 px and the title its place. It stays inside the panel, which
-              // clips (12 px of its padding to spare on the right, 18 above), and 10 px clear of
-              // the title, however long (the header's 12 px gap).
-              className={cn(
-                "-mr-1.5 shrink-0 rounded-control p-1.5 text-faint transition-colors hover:bg-white/6 hover:text-ink",
-                "relative before:absolute before:-inset-0.5 before:content-['']",
-              )}
+              // mouse): the kit's `close` size, a transparent `::before` 2 px past each side,
+              // absolutely placed, so the header keeps its 28 px and the title its place. It stays
+              // inside the panel, which clips (12 px of its padding to spare on the right, 18
+              // above), and 10 px clear of the title, however long (the header's 12 px gap).
+              className="-mr-1.5 text-faint"
             >
-              <X className="size-4" aria-hidden="true" />
-            </button>
+              <X aria-hidden="true" />
+            </Button>
           ) : null}
         </header>
         {footer === undefined ? (

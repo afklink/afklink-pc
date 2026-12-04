@@ -1726,7 +1726,6 @@ fn send_toast(
     why: &'static str,
     toasted: &mut Option<String>,
 ) {
-    use tauri_plugin_notification::NotificationExt;
     if toasted.as_deref() == Some(request_id) {
         tracing::debug!(%request_id, why, "pairing request toast already shown");
         return;
@@ -1737,9 +1736,9 @@ fn send_toast(
     };
     let title = NativeText::NotifyPairRequestTitle.t(locale);
     let body = NativeText::NotifyPairRequestBody.with_user(locale, &name.text);
-    // `Ok` means handed to Windows, not seen: the plugin shows the toast on a task of its own and
-    // drops that result.
-    match app.notification().builder().title(title).body(body).show() {
+    // `Ok` means handed to Windows, not seen: the toast thread shows it and logs how that went
+    // (`toast`).
+    match crate::toast::show_text(app, title, Some(&body)) {
         Ok(()) => tracing::debug!(
             %request_id,
             name_source = name.source.as_str(),

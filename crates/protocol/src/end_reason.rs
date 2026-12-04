@@ -49,6 +49,13 @@ pub const AGENT_DISCONNECTED: &str = "agent_disconnected";
 /// session is not left to the backend's grace window and `agent_disconnected`.
 pub const AGENT_ENDED: &str = "agent_ended";
 
+/// The PC's owner ended the session without pausing access: «Прервать сеанс» under the bot's
+/// message about a guest connecting (the backend sends it then), or the same on the PC itself —
+/// the window's button, the tray's item or the owner's hotkey (`AgentCommand::EndSessions`). The
+/// guest keeps access and may connect again. The journal tells the two apart: the bot's is
+/// «Прерван владельцем», the PC's «Прерван на ПК» (the journal's own `ended_on_pc`).
+pub const OWNER_ENDED: &str = "owner_ended";
+
 /// Every reason the agent sends. What `tests/vocabulary.rs` holds against the contract; a new
 /// constant above belongs here too.
 pub const AGENT_SENT: &[&str] = &[
@@ -66,6 +73,7 @@ pub const AGENT_SENT: &[&str] = &[
     UNBOUND,
     AGENT_DISCONNECTED,
     AGENT_ENDED,
+    OWNER_ENDED,
     // Device keys (spec §11, `crate::viewer_keys::KeyEndReason`).
     "nonce_stale",
     "key_required",
@@ -82,11 +90,6 @@ pub const AGENT_SENT: &[&str] = &[
 /// session the agent named (its grace window ran out, or the viewer ended it while the agent's
 /// socket was gone).
 pub const UNKNOWN_SESSION: &str = "unknown_session";
-
-/// Received from the backend, never sent by the agent: the PC's owner pressed «Прервать сеанс»
-/// under the bot's message about a guest connecting. The guest keeps
-/// access and may connect again; the journal shows the end as an ordinary one.
-pub const OWNER_ENDED: &str = "owner_ended";
 
 /// Received from the backend, never sent by the agent: an admin blocked the account or this PC
 /// (the invite-only beta), and every session of it ended at once.

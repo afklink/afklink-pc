@@ -525,9 +525,8 @@ impl PeerEnd {
 ///
 /// ## And it also bounds a restart
 ///
-/// An applied restart starts a fresh window of the same length, which ends when its path connects
-/// (while the page is hidden it keeps the open window instead, but never with less than this
-/// left: see [`ICE_GRACE_HIDDEN`], "The rules").
+/// An applied restart always has a deadline, never less than this from the restart, and it ends
+/// when its path connects (the window's exact rule: [`ICE_GRACE_HIDDEN`], "The rules").
 /// Without it a restart that never finds a path could hang forever: str0m holds `Checking` while
 /// an ICE restart has no remote candidates, treating an empty list as "still possible"
 /// (`is-0.11.0/src/agent.rs:2024-2029`), so no `Disconnected` would ever come. The viewer sends its
@@ -565,19 +564,32 @@ pub const ICE_GRACE: Duration = Duration::from_secs(20);
 ///
 /// ## The rules
 ///
-/// A lost path opens a window of the page's length. The page hidden while a window is open
-/// extends it to `ICE_GRACE_HIDDEN` from when *that window* opened — never from now, so being told
-/// late buys nothing. The page visible again while a window is open shrinks it to whichever is
-/// sooner, its deadline or [`ICE_GRACE`] from now: an awake viewer restarts within that, as above.
+/// One window at a time, and one rule for its deadline. The window opens when the path is lost, or
+/// when an ICE restart is applied while none is open, and remembers that moment, `window_since`.
+/// Its deadline is `window_since` plus the page's length: [`ICE_GRACE`] while the page is visible,
+/// `ICE_GRACE_HIDDEN` while it is hidden. On top of that:
 ///
-/// An applied restart while the page is visible opens a fresh window of [`ICE_GRACE`]. While it is
-/// hidden, the restart keeps the open window — when it opened, and so the bound of
-/// `ICE_GRACE_HIDDEN` from then — and only moves its deadline out to [`ICE_GRACE`] from now if it
-/// ends sooner, so the restart always has at least that long; with no window open it opens one of
-/// [`ICE_GRACE`]. A page that restarts is awake whatever we last heard — its `vis hidden: false`
-/// may be riding the very path that is lost — so a restart that never finds a path must not hold
-/// the peer for a fresh eleven minutes. The cost: a page that restarts and then freezes again
-/// before the restart's checks finish keeps only what the open window had left, or [`ICE_GRACE`].
+///   * an applied restart never leaves less than [`ICE_GRACE`] from now: its checks get that long
+///     to find a path. A window that already ends later keeps its deadline, and its opening, so
+///     restarts in a row never renew the hidden page's bound: a restart late in the window, or
+///     past its bound, gets only its own [`ICE_GRACE`] from itself;
+///   * the page hidden extends the deadline to `window_since` plus `ICE_GRACE_HIDDEN` — from the
+///     opening, never from now, so being told late buys nothing. The page visible again shrinks it
+///     to whichever is sooner, the deadline or [`ICE_GRACE`] from now: an awake viewer restarts
+///     within that, as above;
+///   * the path back closes the window.
+///
+/// Only the page's own `vis` changes whether it is hidden. A restart says nothing about it: a
+/// hidden page's browser can restart ICE before we have noticed the loss, or after the path came
+/// back for a moment, and a page woken for a moment can freeze again before its checks finish. So
+/// a restart that finds no window open while the page is hidden opens the hidden page's window,
+/// as the loss would have, and does not cut the session short of what the page was promised.
+///
+/// The cost: a hidden page's restart that never finds a path holds the peer up to eleven minutes
+/// from the window's opening, just as a hidden lost path does, unless the server's grace on the
+/// viewer's socket ends the session first. A page that is really awake ends that early by itself:
+/// its `vis hidden: false` shrinks the window to [`ICE_GRACE`] from then, or arrives on the path
+/// its restart brought back, which has already closed it.
 ///
 /// A window opened before the viewer connected (the agent's checks giving up on the answer's path)
 /// is a visible one: `vis` only rides the data channel, so a page cannot be hidden before it is up.
@@ -610,12 +622,12 @@ impl Graces {
 ///   * ICE `Disconnected` opens a window of [`ICE_GRACE`] — or [`ICE_GRACE_HIDDEN`] while the
 ///     viewer's page is hidden — unless one is already open, which it does not extend: the path has
 ///     been gone since the first report.
-///   * An applied ICE restart replaces whatever window was open with a fresh one of [`ICE_GRACE`]:
-///     the viewer has just shown it is alive and trying, and the restart deserves a full window of
-///     its own. While the page is hidden it keeps the open window (its opening, so the hidden
-///     page's bound, stays) and moves the deadline out to [`ICE_GRACE`] from now if that is later.
+///   * An applied ICE restart with no window open opens one, of the page's length, like a loss.
+///     With one open it keeps it, opening and all, and moves the deadline out to [`ICE_GRACE`]
+///     from now if that is later: the restart's checks always get at least that long.
 ///   * The page hidden while a window is open extends it to [`ICE_GRACE_HIDDEN`] from when the
 ///     window opened; visible again shrinks it to [`ICE_GRACE`] from now, if that is sooner.
+///   * A restart does not change whether the page is hidden: only the control task does.
 ///   * ICE `Connected` or `Completed` after a loss or a restart closes the window: the path is
 ///     back, and the encoder owes the viewer a keyframe on it. The page's state is not the
 ///     window's and stays as the control task last said.
@@ -626,8 +638,8 @@ struct LinkWatch {
     outage_since: Option<Instant>,
     /// When the restart currently in progress was applied, if one is.
     restart_at: Option<Instant>,
-    /// When the window now open was opened: the loss, or the restart that replaced its window.
-    /// What a hidden page's extension counts from.
+    /// When the window now open was opened: the loss, or the restart that found none open. What
+    /// its deadline and a hidden page's extension count from.
     window_since: Option<Instant>,
     /// When the peer is given up on unless the path comes back.
     deadline: Option<Instant>,
@@ -646,6 +658,36 @@ enum HiddenNote {
     Moved { from: Instant, to: Instant },
     /// The deadline stands: already that late (hidden), or already that soon (visible).
     Kept { deadline: Instant },
+}
+
+/// What an applied ICE restart did to the [`LinkWatch`]'s window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestartNote {
+    /// None was open: one opened now, of the page's length.
+    Opened,
+    /// One was open with this much left, at least [`ICE_GRACE`]: its deadline stands.
+    Kept { left: Duration },
+    /// One was open with only this much left: its deadline moved out to [`ICE_GRACE`] from now.
+    Pushed { left: Duration },
+}
+
+impl RestartNote {
+    /// What was left of the window open before the restart, if one was.
+    fn left_before(self) -> Option<Duration> {
+        match self {
+            Self::Opened => None,
+            Self::Kept { left } | Self::Pushed { left } => Some(left),
+        }
+    }
+
+    /// Why the deadline is where it is, for the log.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Opened => "opened",
+            Self::Kept { .. } => "kept",
+            Self::Pushed { .. } => "pushed",
+        }
+    }
 }
 
 /// What an ICE state change meant to the [`LinkWatch`].
@@ -669,8 +711,7 @@ impl LinkWatch {
                     left: deadline.saturating_duration_since(now),
                 },
                 None => {
-                    self.deadline = Some(now + graces.of(self.page_hidden));
-                    self.window_since = Some(now);
+                    self.open_window(now, graces);
                     self.outage_since.get_or_insert(now);
                     LinkNote::Lost
                 }
@@ -692,30 +733,40 @@ impl LinkWatch {
         }
     }
 
-    /// An ICE restart was applied. Returns how much was left of the window it replaced (or, while
-    /// the page is hidden, kept), if one was open.
+    /// An ICE restart was applied. See [`ICE_GRACE_HIDDEN`], "The rules".
     ///
-    /// Visible: a fresh window of [`ICE_GRACE`] from now. Hidden: the open window is kept — its
-    /// opening, and so the hidden page's bound from it, stay — and only pushed out to
-    /// [`ICE_GRACE`] from now if it ends sooner; with none open, one of [`ICE_GRACE`] opens now.
-    /// A restart is a page that is awake, whatever we last heard: its `vis hidden: false` may be
-    /// riding the lost path. So it gets the awake viewer's time to find a path, not a fresh eleven
-    /// minutes.
-    fn on_restart(&mut self, now: Instant, graces: Graces) -> Option<Duration> {
-        let replaced = self
-            .deadline
-            .map(|deadline| deadline.saturating_duration_since(now));
+    /// With no window open, one opens now, of the page's length — the hidden page's eleven
+    /// minutes while it is hidden, as a loss would get. With one open, it is kept, opening and
+    /// all, so restarts in a row never renew the hidden page's bound. Either way the deadline is
+    /// then at least [`ICE_GRACE`] from now: the restart's checks get that long to find a path,
+    /// which is the most a restart late in the window, or past its bound, adds.
+    /// Whether the page is hidden is left as the control task last said: a restart is not a page
+    /// that is awake.
+    fn on_restart(&mut self, now: Instant, graces: Graces) -> RestartNote {
         self.outage_since.get_or_insert(now);
         self.restart_at = Some(now);
-        let fresh = now + graces.visible;
-        match (self.page_hidden, self.deadline) {
-            (true, Some(deadline)) => self.deadline = Some(deadline.max(fresh)),
-            _ => {
-                self.window_since = Some(now);
-                self.deadline = Some(fresh);
-            }
+        let floor = now + graces.visible;
+        let Some(deadline) = self.deadline else {
+            let opened = self.open_window(now, graces);
+            self.deadline = Some(opened.max(floor));
+            return RestartNote::Opened;
+        };
+        let left = deadline.saturating_duration_since(now);
+        if deadline >= floor {
+            RestartNote::Kept { left }
+        } else {
+            self.deadline = Some(floor);
+            RestartNote::Pushed { left }
         }
-        replaced
+    }
+
+    /// Opens the window now, of the page's length: the one place a window opens, for a lost path
+    /// and for a restart that finds none open. Returns its deadline.
+    fn open_window(&mut self, now: Instant, graces: Graces) -> Instant {
+        let deadline = now + graces.of(self.page_hidden);
+        self.window_since = Some(now);
+        self.deadline = Some(deadline);
+        deadline
     }
 
     /// The viewer's page is hidden, or visible again. See [`ICE_GRACE_HIDDEN`], "The rules".
@@ -3828,7 +3879,7 @@ impl PeerLoop {
         if restarted {
             let now = Instant::now();
             let outage_ms = self.link.outage(now).map(|d| d.as_millis() as u64);
-            let replaced = self.link.on_restart(now, self.graces);
+            let window = self.link.on_restart(now, self.graces);
             // str0m flushed every pair and remote candidate: what the path book knew about this
             // generation's pairs, and every remote withdrawn from it, is history.
             self.paths.new_generation(Some(after.ufrag.clone()));
@@ -3853,13 +3904,16 @@ impl PeerLoop {
                 new_ufrag = %after.ufrag,
                 offered_candidates,
                 outage_ms,
-                replaced_window_left_ms = replaced.map(|d| d.as_millis() as u64),
+                window = window.as_str(),
+                open_window_left_ms = window.left_before().map(|d| d.as_millis() as u64),
                 window_left_ms = self
                     .link
                     .deadline()
                     .map(|at| at.saturating_duration_since(now).as_millis() as u64),
                 window_s = self.link.window().map(|d| d.as_secs_f32()),
                 page_hidden = self.link.page_hidden(),
+                grace_visible_s = self.graces.visible.as_secs_f32(),
+                grace_hidden_s = self.graces.hidden.as_secs_f32(),
                 dtls_connected = self.connected,
                 dtls_stalled_ms = self
                     .dtls
@@ -3868,10 +3922,12 @@ impl PeerLoop {
                 dtls_out = self.paths.dtls_summary(Dir::Out, self.start),
                 dtls_in = self.paths.dtls_summary(Dir::In, self.start),
                 "ICE restart applied: new credentials, pairs flushed, media and data channels \
-                 carry on; the restart has window_left_ms to find a path (page_hidden=false: a \
-                 fresh visible grace; page_hidden=true: the open window kept from when it opened \
-                 — the old window's left, replaced_window_left_ms — pushed out to the visible \
-                 grace from now if that is later, or a visible grace if none was open)"
+                 carry on; the restart has window_left_ms to find a path (window=opened: none \
+                 was open, one of the page's length opens now, the hidden page's when \
+                 page_hidden=true; window=kept: the open window, open_window_left_ms of it left, \
+                 already ends at least the visible grace from now and keeps its deadline and \
+                 opening; window=pushed: it ended sooner and moves out to the visible grace from \
+                 now, keeping its opening)"
             );
         } else {
             tracing::info!(
@@ -4238,6 +4294,8 @@ impl PeerLoop {
                 tracing::warn!(
                     grace_s = self.graces.of(self.link.page_hidden()).as_secs_f32(),
                     page_hidden = self.link.page_hidden(),
+                    grace_visible_s = self.graces.visible.as_secs_f32(),
+                    grace_hidden_s = self.graces.hidden.as_secs_f32(),
                     dtls_connected = self.connected,
                     "ICE lost the path: the session stays up for grace_s for the viewer to restart \
                      ICE (the hidden page's window when page_hidden=true); media keeps going to the \
@@ -7129,8 +7187,8 @@ mod tests {
         spawn_host_peer, spawn_peer_on, srflx_candidate, srflx_need, with_mdns_address, Breaker,
         CandidateMix, ChainBreak, EgressMeter, Gate, Graces, HiddenNote, IceTiming, KeyframeAsk,
         LinkNote, LinkWatch, MdnsResolver, MediaSample, PeerControl, PeerEnd, PeerEvent, PeerPath,
-        PeerSignal, Reanchor, RefChain, RemoteCandidate, RouteNote, Shed, SrflxNeed, Tuning,
-        ICE_GRACE, ICE_GRACE_HIDDEN, KEYFRAME_RETRY, PATH_KIND_HOST, PATH_KIND_REFLEXIVE,
+        PeerSignal, Reanchor, RefChain, RemoteCandidate, RestartNote, RouteNote, Shed, SrflxNeed,
+        Tuning, ICE_GRACE, ICE_GRACE_HIDDEN, KEYFRAME_RETRY, PATH_KIND_HOST, PATH_KIND_REFLEXIVE,
         PATH_KIND_RELAY, QUEUE_HARD_LIMIT_MS, QUEUE_RESUME_MS,
     };
 
@@ -7967,7 +8025,7 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_replaces_the_window_and_the_restored_path_closes_it() {
+    fn a_restart_pushes_the_window_out_to_the_grace_and_the_restored_path_closes_it() {
         let t0 = Instant::now();
         let grace = S(20);
         let g = graces(grace);
@@ -7975,14 +8033,18 @@ mod tests {
         w.on_state(IceConnectionState::Connected, t0, g);
         w.on_state(IceConnectionState::Disconnected, t0 + S(1), g);
 
-        // The viewer's restart lands ten seconds into the window: the rest of that window goes,
-        // and the restart gets a whole one of its own.
-        assert_eq!(w.on_restart(t0 + S(11), g), Some(S(10)));
+        // The viewer's restart lands ten seconds into the window: its deadline moves out so the
+        // restart has the whole grace to find a path. The window's opening stays the loss.
+        assert_eq!(
+            w.on_restart(t0 + S(11), g),
+            RestartNote::Pushed { left: S(10) }
+        );
         assert!(
             !w.expired(t0 + S(1) + grace),
-            "the loss's window no longer applies"
+            "the loss's deadline no longer applies"
         );
         assert_eq!(w.deadline(), Some(t0 + S(11) + grace));
+        assert_eq!(w.window_since, Some(t0 + S(1)));
         // The restart's own checks failing does not buy it more time.
         assert_eq!(
             w.on_state(IceConnectionState::Disconnected, t0 + S(15), g),
@@ -8022,7 +8084,7 @@ mod tests {
         let g = graces(grace);
         let mut w = LinkWatch::default();
         w.on_state(IceConnectionState::Connected, t0, g);
-        assert_eq!(w.on_restart(t0 + S(5), g), None);
+        assert_eq!(w.on_restart(t0 + S(5), g), RestartNote::Opened);
         assert_eq!(
             w.on_state(IceConnectionState::Checking, t0 + S(5), g),
             LinkNote::Unchanged
@@ -8091,7 +8153,7 @@ mod tests {
         w.on_state(IceConnectionState::Disconnected, lost, g);
         let woke = lost + S(9 * 60);
         assert!(!w.expired(woke));
-        assert_eq!(w.on_restart(woke, g), Some(S(120)));
+        assert_eq!(w.on_restart(woke, g), RestartNote::Kept { left: S(120) });
         assert_eq!(
             w.deadline(),
             Some(lost + ICE_GRACE_HIDDEN),
@@ -8143,7 +8205,7 @@ mod tests {
         w.on_viewer_hidden(true, t0, g);
         w.on_state(IceConnectionState::Disconnected, lost, g);
         let late = lost + ICE_GRACE_HIDDEN - S(5);
-        assert_eq!(w.on_restart(late, g), Some(S(5)));
+        assert_eq!(w.on_restart(late, g), RestartNote::Pushed { left: S(5) });
         assert_eq!(w.deadline(), Some(late + S(20)));
         assert!(!w.expired(late + S(20) - Duration::from_millis(1)));
         assert!(w.expired(late + S(20)));
@@ -8156,15 +8218,208 @@ mod tests {
                 deadline: late + S(20)
             }
         );
+    }
 
-        // Hidden with no window open (the path still up as far as str0m knows): a visible grace
-        // from the restart, which is also the window's opening.
+    #[test]
+    fn a_hidden_restart_before_the_loss_gets_the_hidden_window() {
+        // The hidden page's browser restarts ICE before str0m has declared the path lost: no
+        // window is open, so the restart opens one of the hidden page's length, as the loss would
+        // have. The loss reported after it does not shorten it, and neither does the control
+        // task's next `hidden=true`.
+        let t0 = Instant::now();
+        let g = graces(S(20));
+        let mut w = LinkWatch::default();
+        w.on_state(IceConnectionState::Connected, t0, g);
+        assert_eq!(w.on_viewer_hidden(true, t0, g), HiddenNote::NoWindow);
+        let restart = t0 + S(26);
+        assert_eq!(w.on_restart(restart, g), RestartNote::Opened);
+        assert_eq!(w.deadline(), Some(restart + ICE_GRACE_HIDDEN));
+        assert_eq!(w.window(), Some(ICE_GRACE_HIDDEN));
+        assert!(w.page_hidden(), "a restart does not wake the page");
+        assert_eq!(
+            w.on_state(IceConnectionState::Disconnected, restart + S(10), g),
+            LinkNote::StillLost {
+                left: ICE_GRACE_HIDDEN - S(10)
+            }
+        );
+        assert_eq!(
+            w.on_viewer_hidden(true, restart + S(15), g),
+            HiddenNote::Same
+        );
+        assert!(
+            !w.expired(restart + S(20)),
+            "kept past the visible grace that used to end it"
+        );
+        assert!(!w.expired(restart + ICE_GRACE_HIDDEN - Duration::from_millis(1)));
+        assert!(w.expired(restart + ICE_GRACE_HIDDEN));
+
+        // Its path back closes it, as any.
         let mut w = LinkWatch::default();
         w.on_state(IceConnectionState::Connected, t0, g);
         w.on_viewer_hidden(true, t0, g);
-        assert_eq!(w.on_restart(t0 + S(60), g), None);
-        assert_eq!(w.deadline(), Some(t0 + S(80)));
+        w.on_restart(restart, g);
+        assert_eq!(
+            w.on_state(IceConnectionState::Connected, restart + S(3), g),
+            LinkNote::Restored {
+                outage: S(3),
+                restarted: true
+            }
+        );
+        assert_eq!(w.deadline(), None);
+    }
+
+    #[test]
+    fn a_hidden_restart_after_the_path_came_back_gets_the_hidden_window() {
+        // Hidden: the path is lost, comes back by itself (closing the window), and then the
+        // browser restarts ICE. The restart finds no window open and opens the hidden page's.
+        let t0 = Instant::now();
+        let g = graces(S(20));
+        let mut w = LinkWatch::default();
+        w.on_state(IceConnectionState::Connected, t0, g);
+        w.on_viewer_hidden(true, t0, g);
+        let lost = t0 + S(30);
+        assert_eq!(
+            w.on_state(IceConnectionState::Disconnected, lost, g),
+            LinkNote::Lost
+        );
+        assert_eq!(
+            w.on_state(IceConnectionState::Connected, lost + S(40), g),
+            LinkNote::Restored {
+                outage: S(40),
+                restarted: false
+            }
+        );
+        assert_eq!(w.deadline(), None);
+        let restart = lost + S(50);
+        assert_eq!(w.on_restart(restart, g), RestartNote::Opened);
+        assert_eq!(w.deadline(), Some(restart + ICE_GRACE_HIDDEN));
+        assert_eq!(w.window_since, Some(restart));
+        assert_eq!(
+            w.on_state(IceConnectionState::Disconnected, restart + S(20), g),
+            LinkNote::StillLost {
+                left: ICE_GRACE_HIDDEN - S(20)
+            }
+        );
+        assert!(!w.expired(restart + S(20)));
+        assert!(!w.expired(restart + ICE_GRACE_HIDDEN - Duration::from_millis(1)));
+        assert!(w.expired(restart + ICE_GRACE_HIDDEN));
+    }
+
+    #[test]
+    fn restarts_in_a_row_while_hidden_add_only_their_own_grace_past_the_bound() {
+        // A hidden page's browser restarting again and again, losses reported in between: the
+        // window's opening never moves, no restart ends it sooner, and none renews the hidden
+        // length — past the bound only by the grace a restart late in it always gets.
+        let t0 = Instant::now();
+        let g = graces(S(20));
+        let mut w = LinkWatch::default();
+        w.on_state(IceConnectionState::Connected, t0, g);
+        w.on_viewer_hidden(true, t0, g);
+        let first = t0 + S(10);
+        assert_eq!(w.on_restart(first, g), RestartNote::Opened);
+        let bound = first + ICE_GRACE_HIDDEN;
+        assert_eq!(w.deadline(), Some(bound));
+
+        let mut last = bound;
+        for at in [15, 40, 100, 300, 500, 640, 655, 665] {
+            let now = first + S(at);
+            assert!(!w.expired(now), "at {at}s: ended early");
+            w.on_state(IceConnectionState::Disconnected, now, g);
+            let note = w.on_restart(now, g);
+            let deadline = w.deadline().expect("a window is open");
+            assert_eq!(w.window_since, Some(first), "at {at}s: the opening moved");
+            assert!(
+                deadline >= last,
+                "at {at}s: shrunk to {deadline:?} ({note:?})"
+            );
+            assert!(
+                deadline >= now + S(20),
+                "at {at}s: less than the grace ({note:?})"
+            );
+            assert_eq!(
+                deadline,
+                bound.max(now + S(20)),
+                "at {at}s: renewed past the bound ({note:?})"
+            );
+            if now + S(20) <= bound {
+                assert_eq!(note, RestartNote::Kept { left: bound - now }, "at {at}s");
+            } else {
+                assert!(
+                    matches!(note, RestartNote::Pushed { .. }),
+                    "at {at}s: {note:?}"
+                );
+            }
+            last = deadline;
+        }
+        // The last restart, 665 s in, has its twenty seconds; then nothing is left.
+        assert!(!w.expired(first + S(685) - Duration::from_millis(1)));
+        assert!(w.expired(first + S(685)));
+    }
+
+    #[test]
+    fn a_visible_restart_still_gets_the_visible_grace() {
+        let t0 = Instant::now();
+        let g = graces(S(20));
+        // None open: twenty seconds from the restart.
+        let mut w = LinkWatch::default();
+        w.on_state(IceConnectionState::Connected, t0, g);
+        assert_eq!(w.on_restart(t0 + S(5), g), RestartNote::Opened);
+        assert_eq!(w.deadline(), Some(t0 + S(25)));
         assert_eq!(w.window(), Some(S(20)));
+        // Another one ten seconds later: twenty from it.
+        assert_eq!(
+            w.on_restart(t0 + S(15), g),
+            RestartNote::Pushed { left: S(10) }
+        );
+        assert_eq!(w.deadline(), Some(t0 + S(35)));
+        assert!(!w.expired(t0 + S(35) - Duration::from_millis(1)));
+        assert!(w.expired(t0 + S(35)));
+    }
+
+    #[test]
+    fn hidden_then_visible_after_a_restart_shrinks_to_the_grace() {
+        // The hidden page's restart opened the hidden window; the page then says it is visible
+        // with the path still gone: twenty seconds from the showing.
+        let t0 = Instant::now();
+        let g = graces(S(20));
+        let mut w = LinkWatch::default();
+        w.on_state(IceConnectionState::Connected, t0, g);
+        w.on_viewer_hidden(true, t0, g);
+        let restart = t0 + S(30);
+        assert_eq!(w.on_restart(restart, g), RestartNote::Opened);
+        let shown = restart + S(45);
+        assert_eq!(
+            w.on_viewer_hidden(false, shown, g),
+            HiddenNote::Moved {
+                from: restart + ICE_GRACE_HIDDEN,
+                to: shown + S(20)
+            }
+        );
+        assert!(!w.expired(shown + S(20) - Duration::from_millis(1)));
+        assert!(w.expired(shown + S(20)));
+
+        // The same after a loss whose window the restart kept.
+        let mut w = LinkWatch::default();
+        w.on_state(IceConnectionState::Connected, t0, g);
+        w.on_viewer_hidden(true, t0, g);
+        let lost = t0 + S(10);
+        w.on_state(IceConnectionState::Disconnected, lost, g);
+        let restart = lost + S(200);
+        assert_eq!(
+            w.on_restart(restart, g),
+            RestartNote::Kept {
+                left: ICE_GRACE_HIDDEN - S(200)
+            }
+        );
+        let shown = restart + S(5);
+        assert_eq!(
+            w.on_viewer_hidden(false, shown, g),
+            HiddenNote::Moved {
+                from: lost + ICE_GRACE_HIDDEN,
+                to: shown + S(20)
+            }
+        );
+        assert!(w.expired(shown + S(20)));
     }
 
     #[test]
@@ -8176,7 +8431,7 @@ mod tests {
         let mut w = LinkWatch::default();
         w.on_state(IceConnectionState::Connected, t0, g);
         let restart = t0 + S(10);
-        assert_eq!(w.on_restart(restart, g), None);
+        assert_eq!(w.on_restart(restart, g), RestartNote::Opened);
         assert_eq!(w.deadline(), Some(restart + S(20)));
         assert_eq!(
             w.on_viewer_hidden(true, restart + S(5), g),

@@ -102,6 +102,9 @@ getrandom = { workspace = true }
 # plus removing the «Remoter» entry a build from before the rename wrote.
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
+# The toasts (`toast`): the notifier `tauri-plugin-notification` uses, at the plugin's version, called
+# on a thread of the app's own — the plugin calls Windows' blocking toast API on Tauri's async runtime.
+notify-rust = "4.18"
 # SystemInformation: msiexec's path (GetSystemDirectoryW). ApplicationInstallationAndServicing:
 # the MSI API (is FakerInput registered with Windows Installer, which version). FileSystem: the
 # FILE_SHARE_READ share mode the unpacked installer and a staged update are held with.
@@ -119,7 +122,9 @@ winreg = "0.55"
 # `RtlGetVersion`, the Windows build the start failure beacon names (`start_failure`; afklink-capture
 # enables the same feature, so nothing more is compiled). WindowsProgramming:
 # `QueryUnbiasedInterruptTime`, which with `GetTickCount64` tells an outage slept through from one
-# the PC was awake for (`diagnostics::auto`).
+# the PC was awake for (`diagnostics::auto`). Diagnostics_Debug, Kernel, Memory and ProcessStatus:
+# the main thread's stack when it hangs — suspend, registers, stack copy, module names
+# (`stall_stack`). Input_KeyboardAndMouse: `RegisterHotKey` for the owner's hotkeys (`hotkeys`).
 windows = { workspace = true, features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",
@@ -129,7 +134,11 @@ windows = { workspace = true, features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_RemoteDesktop",
@@ -141,6 +150,7 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
     "Win32_Storage_FileSystem",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

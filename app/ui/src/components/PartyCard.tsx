@@ -4,13 +4,14 @@ import type { ReactNode } from "react";
 import { useLanguage, useT } from "../i18n";
 import {
   around,
-  type PartyCard as Card,
   delegationLine,
   leaderName,
+  type PartyCard as PartyCardModel,
   waitsForLeader,
 } from "../lib/party";
 import { cn } from "../lib/utils";
 import { Button } from "./ui/button";
+import { Card } from "./ui/card";
 
 /**
  * A party the PC is in, in «Доступ» (party spec §6, process §6): a card of its own under the people,
@@ -36,7 +37,7 @@ export function PartyCard({
   onLeave,
   rows,
 }: {
-  card: Card;
+  card: PartyCardModel;
   /** «Доверенные устройства» is on. */
   mode: boolean;
   locked: boolean;
@@ -54,9 +55,10 @@ export function PartyCard({
   const waits = waitsForLeader(card, mode);
   const shown = rows.length;
   return (
-    <section
+    <Card
+      as="section"
       aria-label={t("app.partyTitle", { party: party.party })}
-      className="mt-4 shrink-0 overflow-hidden rounded-card border border-line bg-panel"
+      className="mt-4 shrink-0 overflow-hidden"
     >
       <button
         type="button"
@@ -112,7 +114,7 @@ export function PartyCard({
           <div className={cn("px-4 pb-3", shown > 0 ? "border-t border-line pt-3" : "pt-3")}>
             <Button
               size="block"
-              className="text-danger"
+              variant="danger"
               aria-haspopup="dialog"
               disabled={locked}
               aria-disabled={locked || undefined}
@@ -124,7 +126,7 @@ export function PartyCard({
           </div>
         </div>
       ) : null}
-    </section>
+    </Card>
   );
 }
 

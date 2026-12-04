@@ -538,3 +538,75 @@ export const TELEMETRY_LIMITS = {
   /** Seconds a process may have run (`agent_crashed.uptime_s`): a year. */
   uptimeSeconds: 31_536_000,
 } as const;
+
+/* --- the session rating -------------------------------------------------------------------- */
+
+/*
+ * «Как прошёл сеанс?» in the viewer (the Mini App and the website): a one-tap
+ * 👍/👎 when the person leaves a session themselves (`exit`) or on an ordinary end card (`end`). The
+ * client alone decides whether to ask (`decideRating` in the Mini App, with `RATING_SKIP_PAUSE_MS`);
+ * the server only bounds what it records (`RATING_LIMITS`). Each answer is a
+ * `session_rated` product event — no table of its own. Codes and numbers only, never a person's words.
+ */
+
+/**
+ * `POST` target of an answer to the rating (`sessionRatingSchema`, `metrics-wire.ts`), signed in as
+ * every viewer route — `Authorization: tma <initData>` from the Mini App, the session cookie from the
+ * website — `fetch` with `keepalive`, so leaving the page does not cancel it. The session must be this
+ * account's on this device, else `404 unknown_session` and nothing is written; past a bound of
+ * `RATING_LIMITS`, `429 rate_limited`; a body not of its shape, `400 bad_message`. `204` when taken.
+ * The server stores `report_id` only when that report is this account's report for this session, else
+ * `null`; the stored event's `at` is the server's receive time, never `client_time`.
+ */
+export const VIEWER_RATING_PATH = "/api/viewer/rating";
+
+/**
+ * The answer (`session_rated.answer`): 👍 `good`, 👎 `bad`, or `skipped` — the question was shown and
+ * left (the end card closed, «К списку», the page hidden) without either.
+ */
+export const RATING_ANSWERS = ["good", "bad", "skipped"] as const;
+export type RatingAnswer = (typeof RATING_ANSWERS)[number];
+
+/**
+ * What went wrong, picked from the menu after 👎 (`session_rated.reason`), a closed list: `lag`
+ * («Задержка»), `picture` («Качество картинки»), `control` («Управление»), `dropped` («Обрывы связи»),
+ * `other` («Другое»). Only with `bad`; a 👎 whose menu was closed without a pick has none (`null`).
+ */
+export const RATING_REASONS = ["lag", "picture", "control", "dropped", "other"] as const;
+export type RatingReason = (typeof RATING_REASONS)[number];
+
+/**
+ * Where the question was asked (`session_rated.place`): `exit` — the person left the session
+ * themselves («Отключиться», «Назад»; the card over the last frame), `end` — the row «Оцени сеанс» on
+ * an ordinary end card, for an end not of the person's making.
+ */
+export const RATING_PLACES = ["exit", "end"] as const;
+export type RatingPlace = (typeof RATING_PLACES)[number];
+
+/**
+ * Bounds of the rating. The first two are the server's: a session takes at most `perSession` events
+ * (👎, then its reason, then its report: three at most for a real one) and an account at most
+ * `perAccountPerDay` a UTC day — only against a loop: the client asks after every session with a
+ * picture, so an active player answers a few dozen a day at most; past either, `429`. The rest bound
+ * the body (`sessionRatingSchema`).
+ */
+export const RATING_LIMITS = {
+  /** `session_rated` events one session takes. */
+  perSession: 4,
+  /** `session_rated` events one account takes in a UTC day. */
+  perAccountPerDay: 300,
+  /** Milliseconds of picture in the visit (`visit_visible_ms`): the same 30 days as a session's. */
+  visitVisibleMsMax: TELEMETRY_LIMITS.sessionMs,
+  /** Sessions in one visit (`visit_sessions`): a visit spans reconnects. */
+  visitSessionsMax: 64,
+  /** This device's count of asks (`ask_n`): years of a question after every session. */
+  askNMax: 100_000,
+} as const;
+
+/**
+ * How often one device is asked (`decideRating`). The card on the person's own exit (`exit`) is asked after every visit with a
+ * picture, of any length; once it is skipped, it is not asked for this long from that skip. An answer
+ * (👍 or 👎) sets no pause. The row on an end card (`end`) is always offered: its skip sets no pause and
+ * this pause does not hide it. The device keeps only the time of its last skipped `exit`.
+ */
+export const RATING_SKIP_PAUSE_MS = 24 * 3_600_000;

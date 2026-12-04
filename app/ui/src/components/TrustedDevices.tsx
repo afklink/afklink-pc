@@ -29,6 +29,7 @@ import {
   trustedError,
 } from "../tauri";
 import { Button } from "./ui/button";
+import { Card, Row } from "./ui/card";
 import { Checkbox } from "./ui/checkbox";
 import { Dialog } from "./ui/dialog";
 import { Switch } from "./ui/switch";
@@ -846,7 +847,7 @@ export function TrustedLayers({
   const needs = modeNeeds(trusted);
   useModeNeedsLog(needs);
   return (
-    <div className={cn("overflow-hidden rounded-card border border-line bg-panel", className)}>
+    <Card className={cn("overflow-hidden", className)}>
       <div className="flex items-start gap-3 px-4 py-3">
         <LayerMark on={on}>
           <KeyRound />
@@ -875,7 +876,7 @@ export function TrustedLayers({
           />
         ) : null}
       </div>
-    </div>
+    </Card>
   );
 }
 
@@ -955,7 +956,8 @@ export function TrustedDamaged({
         {reset ? (
           <Button
             size="sm"
-            className={cn(action, "text-danger")}
+            variant="danger"
+            className={action}
             aria-haspopup="dialog"
             disabled={locked}
             aria-disabled={busy || locked || undefined}
@@ -1087,7 +1089,7 @@ export function PersonDevices({
         const source = deviceSource(t, d, parties);
         const added = dateText(locale, d.added_at, now);
         return (
-          <li key={d.key_id} className="border-t border-line px-3 py-2 first:border-t-0">
+          <Row as="li" key={d.key_id} density="well">
             <p className="truncate text-body text-ink" title={deviceName(t, d)}>
               {deviceName(t, d)}
             </p>
@@ -1133,7 +1135,7 @@ export function PersonDevices({
                 </Button>
               ) : null}
             </div>
-          </li>
+          </Row>
         );
       })}
     </ul>
@@ -2784,10 +2786,7 @@ export function PersonAttempts({
               const allow = attemptAllowOffered(note, full);
               const key = attemptKeyShort(a);
               return (
-                <li
-                  key={a.key_id ?? a.at}
-                  className="border-t border-line px-3 py-2 first:border-t-0"
-                >
+                <Row as="li" key={a.key_id ?? a.at} density="well">
                   <p className="truncate text-body text-ink" title={name}>
                     {name}
                   </p>
@@ -2827,7 +2826,7 @@ export function PersonAttempts({
                       {t("app.trustedAttemptHide")}
                     </Button>
                   </div>
-                </li>
+                </Row>
               );
             })}
           </ul>
@@ -2839,7 +2838,8 @@ export function PersonAttempts({
       {removable && attempts.length > 0 ? (
         <Button
           size="sm"
-          className="w-full text-danger"
+          variant="danger"
+          className="w-full"
           aria-haspopup="dialog"
           disabled={locked}
           aria-disabled={held || undefined}

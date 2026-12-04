@@ -27,6 +27,7 @@
 
 use std::io;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 /// The system log's name.
 pub(crate) const SYSTEM_LOG: &str = "system.log";
@@ -370,11 +371,27 @@ pub(crate) struct Swept {
     pub(crate) failed: Vec<(Removal, String)>,
     /// Folders it could not list, with why (a missing `sessions` folder is not one: nothing to do).
     pub(crate) unlisted: Vec<(String, String)>,
+    /// Session files written lately ([`KEEP_CLOSED_FOR`]) that the rules would have removed: kept
+    /// this time.
+    pub(crate) held: Vec<Removal>,
+}
+
+/// How long after its last write — its close — a session file counts as open to the rules: an
+/// automatic report about the session reads it after its merge window and packing, well within
+/// this.
+pub(crate) const KEEP_CLOSED_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// Whether a file last written at `modified` was written within [`KEEP_CLOSED_FOR`] before `now`
+/// (a time after `now` — a clock set back since — is not).
+pub(crate) fn written_lately(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age < KEEP_CLOSED_FOR)
 }
 
 /// Apply the rules to the logs folder `dir`: the session files, and the old daily files. `open`
-/// names the session files being written (never removed); `now` is the local time, `today_utc` the
-/// UTC day since 1970.
+/// names the session files being written, and a file written lately ([`written_lately`]) counts as
+/// one: never removed, and named in [`Swept::held`] when the rules would have taken it. `now` is the
+/// local time, `today_utc` the UTC day since 1970.
 pub(crate) fn sweep(
     dir: &Path,
     now: LocalTime,
@@ -384,11 +401,35 @@ pub(crate) fn sweep(
 ) -> Swept {
     let mut swept = Swept::default();
     let sessions = dir.join(SESSIONS_DIR);
-    match list_files(&sessions) {
-        Ok(files) => {
-            for removal in sessions_to_remove(&files, now, open, rules) {
+    match list_files_written(&sessions) {
+        Ok(entries) => {
+            let wall = SystemTime::now();
+            let lately: Vec<String> = entries
+                .iter()
+                .filter(|(name, _, modified)| {
+                    !open.contains(name) && modified.is_some_and(|m| written_lately(m, wall))
+                })
+                .map(|(name, _, _)| name.clone())
+                .collect();
+            let files: Vec<(String, u64)> = entries
+                .into_iter()
+                .map(|(name, bytes, _)| (name, bytes))
+                .collect();
+            let kept: Vec<String> = open.iter().chain(&lately).cloned().collect();
+            for removal in sessions_to_remove(&files, now, &kept, rules) {
                 let path = dir.join(&removal.name);
                 remove(&path, removal, &mut swept);
+            }
+            if !lately.is_empty() {
+                let is_lately = |r: &Removal| {
+                    lately
+                        .iter()
+                        .any(|h| r.name.strip_prefix(&format!("{SESSIONS_DIR}\\")) == Some(h))
+                };
+                swept.held = sessions_to_remove(&files, now, open, rules)
+                    .into_iter()
+                    .filter(is_lately)
+                    .collect();
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -420,12 +461,24 @@ fn remove(path: &Path, removal: Removal, swept: &mut Swept) {
 
 /// The plain files in `dir`, with their sizes. An entry that cannot be read is skipped.
 pub(crate) fn list_files(dir: &Path) -> io::Result<Vec<(String, u64)>> {
+    Ok(list_files_written(dir)?
+        .into_iter()
+        .map(|(name, bytes, _)| (name, bytes))
+        .collect())
+}
+
+/// [`list_files`], with when each was last written (`None`: not known).
+fn list_files_written(dir: &Path) -> io::Result<Vec<(String, u64, Option<SystemTime>)>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let Ok(entry) = entry else { continue };
         let Ok(meta) = entry.metadata() else { continue };
         if meta.is_file() {
-            files.push((entry.file_name().to_string_lossy().into_owned(), meta.len()));
+            files.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                meta.len(),
+                meta.modified().ok(),
+            ));
         }
     }
     Ok(files)
@@ -583,6 +636,77 @@ mod tests {
         );
     }
 
+    /// Set `path`'s last write to `at`.
+    fn written_at(path: &Path, at: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(at))
+            .expect("set modified");
+    }
+
+    /// A session file written moments ago (just closed) that alone passes the bytes allowed: it
+    /// counts as open — it stays for the report that reads it and is named as kept, and still
+    /// counts, so an older file makes room. Written longer ago than the hold, it goes.
+    #[test]
+    fn a_file_written_lately_stays_and_is_named() {
+        let dir = std::env::temp_dir().join(format!("afklink-held-{}", uuid::Uuid::new_v4()));
+        let sessions = dir.join(SESSIONS_DIR);
+        std::fs::create_dir_all(&sessions).expect("dir");
+        let today = days_from_civil(2026, 9, 29);
+        let rules = RetentionRules {
+            session_max_bytes: 100,
+            ..RetentionRules::DEFAULT
+        };
+        let older = session_file_name(LocalTime::new(2026, 9, 29, 8, 0, 0), "older000");
+        let big = session_file_name(LocalTime::new(2026, 9, 29, 11, 0, 0), "7c1e5a90");
+        std::fs::write(sessions.join(&older), "x\n").expect("write");
+        std::fs::write(sessions.join(&big), vec![b'x'; 200]).expect("write");
+        let now = SystemTime::now();
+        written_at(&sessions.join(&older), now - Duration::from_secs(3600));
+        let swept = sweep(&dir, NOW, today, &[], &rules);
+        assert_eq!(
+            names(&swept.removed),
+            [(
+                "sessions\\2026-09-29_08-00-00_older000.log",
+                "over_max_bytes"
+            )]
+        );
+        assert_eq!(
+            names(&swept.held),
+            [(
+                "sessions\\2026-09-29_11-00-00_7c1e5a90.log",
+                "over_max_bytes"
+            )]
+        );
+        assert!(sessions.join(&big).exists());
+        // Written longer ago than the hold: the next sweep takes it.
+        written_at(&sessions.join(&big), now - KEEP_CLOSED_FOR);
+        let swept = sweep(&dir, NOW, today, &[], &rules);
+        assert_eq!(
+            names(&swept.removed),
+            [(
+                "sessions\\2026-09-29_11-00-00_7c1e5a90.log",
+                "over_max_bytes"
+            )]
+        );
+        assert!(swept.held.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Written within the hold, and not after now (a clock set back since makes no file new).
+    #[test]
+    fn written_lately_is_within_the_hold_before_now() {
+        let now = SystemTime::now();
+        assert!(written_lately(now, now));
+        assert!(written_lately(
+            now - KEEP_CLOSED_FOR + Duration::from_millis(1),
+            now
+        ));
+        assert!(!written_lately(now - KEEP_CLOSED_FOR, now));
+        assert!(!written_lately(now + Duration::from_secs(1), now));
+    }
+
     /// On disk: what the rules name goes, everything else — the open file, a file not of ours, the
     /// watchdog's and the installer's logs — stays; a folder without `sessions\` is no error.
     #[test]
@@ -603,6 +727,11 @@ mod tests {
         for name in [&old, &open_old, &fresh, &"mine.txt".to_string()] {
             std::fs::write(sessions.join(name), "x\n").expect("write");
         }
+        // Last written long ago, as a file that old was: not one written lately.
+        written_at(
+            &sessions.join(&old),
+            SystemTime::now() - Duration::from_secs(86_400),
+        );
         for name in [
             "afklink-app.2026-09-01.log",
             "afklink-app.2026-09-28.log",

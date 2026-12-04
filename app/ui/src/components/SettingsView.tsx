@@ -16,9 +16,11 @@ import {
 } from "../tauri";
 import { FakerInputSettings } from "./FakerInputSettings";
 import { GameOnlySettings } from "./GameOnlySettings";
+import { HotkeysSettings } from "./HotkeysSettings";
 import { SendLogsButton, SendLogsDialog, type SendLogsModel, useSendLogs } from "./SendLogs";
 import { UpdatesSettings } from "./UpdatesSettings";
 import { Button } from "./ui/button";
+import { Card, Row } from "./ui/card";
 import { Input, Label } from "./ui/input";
 import { MiddleEllipsis } from "./ui/middle-ellipsis";
 import { Select } from "./ui/select";
@@ -77,6 +79,8 @@ const LOG_OPTION_LABELS: readonly (readonly [LogOption, TranslationKey])[] = [
  *
  *   «Этот ПК»      the PC's name as the list of PCs shows it, the language, launch with Windows — what
  *                  an owner sets once;
+ *   «Горячие клавиши»  the two system-wide combinations, «Прервать сеанс» and «Приостановить
+ *                  доступ» (`HotkeysSettings`) — also set once, and about this PC as a whole;
  *   «Только игра»  the viewer sees the chosen game's window and nothing else, and input goes to the
  *                  game only (`GameOnlySettings`);
  *   the FakerInput driver (`FakerInputSettings`) and «Обновления» (`UpdatesSettings`, which also
@@ -137,12 +141,14 @@ export function SettingsView({
         <h2 id={thisPcId} className="mb-2 px-1 text-body font-semibold text-muted">
           {t("app.sectionThisPc")}
         </h2>
-        <div className="rounded-card border border-line bg-panel">
+        <Card>
           <NameField status={status} onRefresh={onRefresh} />
           <LanguageRow />
           <AutostartRow status={status} onRefresh={onRefresh} />
-        </div>
+        </Card>
       </section>
+
+      <HotkeysSettings />
 
       <div ref={gameOnlyRef}>
         <GameOnlySettings home={status.home} />
@@ -266,18 +272,21 @@ function NameField({ status, onRefresh }: { status: StatusDto; onRefresh: () => 
             }
           }}
         />
-        {/* The field's right end: «Сохранить» while edited, a spinner while it goes, then ✓. */}
-        <div className="absolute inset-y-0 right-1 flex items-center">
+        {/*
+          The field's right end: «Сохранить» while edited, a spinner while it goes, then ✓.
+          «Сохранить» is the kit's 32 px `sm` in the 36 px field: 2 px clear of its edge above,
+          below and on the right, so it sits concentric in it. The spinner and ✓ stay 12 px in.
+        */}
+        <div className="absolute inset-y-0 right-0.5 flex items-center">
           {save.kind === "saving" ? (
             <Loader2
-              className="mr-2 size-4 animate-spin text-faint motion-reduce:animate-none"
+              className="mr-2.5 size-4 animate-spin text-faint motion-reduce:animate-none"
               aria-label={t("common.loading")}
             />
           ) : dirty && trimmed !== "" ? (
             <Button
               variant="primary"
               size="sm"
-              className="h-7 px-2.5"
               // Pressed before the field blurs, so the blur's own save does not race this one.
               onMouseDown={(e) => e.preventDefault()}
               onClick={commit}
@@ -285,7 +294,7 @@ function NameField({ status, onRefresh }: { status: StatusDto; onRefresh: () => 
               {t("app.save")}
             </Button>
           ) : save.kind === "saved" ? (
-            <Check className="mr-2 size-4 text-live" aria-label={t("app.nameSaved")} />
+            <Check className="mr-2.5 size-4 text-live" aria-label={t("app.nameSaved")} />
           ) : null}
         </div>
       </div>
@@ -320,7 +329,7 @@ function LanguageRow() {
   ];
 
   return (
-    <Row>
+    <Row density="setting">
       <Label htmlFor={id} id={labelId} className="shrink-0">
         {t("common.language")}
       </Label>
@@ -342,7 +351,7 @@ function AutostartRow({ status, onRefresh }: { status: StatusDto; onRefresh: () 
   const t = useT();
   const id = useId();
   return (
-    <Row>
+    <Row density="setting">
       <Label htmlFor={id} className="cursor-pointer">
         {t("app.autostart")}
       </Label>
@@ -359,15 +368,6 @@ function AutostartRow({ status, onRefresh }: { status: StatusDto; onRefresh: () 
         }}
       />
     </Row>
-  );
-}
-
-/** A setting on one line: its label left, its control right; a hairline above all but the first. */
-function Row({ children }: { children: ReactNode }) {
-  return (
-    <div className="flex min-h-13 items-center justify-between gap-3 border-t border-line px-4 py-2">
-      {children}
-    </div>
   );
 }
 
@@ -395,7 +395,7 @@ function Diagnostics({ deviceId, logging }: { deviceId: string; logging: Logging
   };
 
   return (
-    <section className="rounded-card border border-line bg-panel">
+    <Card as="section">
       <button
         type="button"
         aria-expanded={open}
@@ -445,7 +445,6 @@ function Diagnostics({ deviceId, logging }: { deviceId: string; logging: Logging
               <Button
                 variant="ghost"
                 size="icon"
-                className="size-8 shrink-0"
                 aria-label={t("app.copyId")}
                 title={t("app.copyId")}
                 onClick={() => void copyId()}
@@ -464,7 +463,7 @@ function Diagnostics({ deviceId, logging }: { deviceId: string; logging: Logging
         </div>
       ) : null}
       <SendLogsDialog model={sendLogs} />
-    </section>
+    </Card>
   );
 }
 

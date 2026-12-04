@@ -14,6 +14,7 @@ import {
   type UpdateStatusDto,
 } from "../tauri";
 import { Button } from "./ui/button";
+import { Card, Row } from "./ui/card";
 import { Label } from "./ui/input";
 import { Switch } from "./ui/switch";
 
@@ -166,7 +167,7 @@ export function UpdatesSettings() {
       <h2 id={titleId} className="mb-2 px-1 text-body font-semibold text-muted">
         {t("app.sectionUpdates")}
       </h2>
-      <div className="rounded-card border border-line bg-panel">
+      <Card>
         <div className="px-4 pt-3.5 pb-3.5">
           <div className="flex items-center justify-between gap-3">
             <p className="shrink-0 text-body text-ink">{t("app.version")}</p>
@@ -211,14 +212,14 @@ export function UpdatesSettings() {
           ) : null}
         </div>
         {on ? (
-          <div className="flex min-h-13 items-center justify-between gap-3 border-t border-line px-4 py-2">
+          <Row density="setting">
             <Label htmlFor={autoId} className="cursor-pointer">
               {t("app.updateAuto")}
             </Label>
             <Switch id={autoId} checked={latest.auto} onCheckedChange={setAuto} />
-          </div>
+          </Row>
         ) : null}
-      </div>
+      </Card>
     </section>
   );
 }

@@ -80,28 +80,27 @@ pub(crate) struct DriverToast {
 }
 
 impl DriverToast {
-    /// One look: whether the presses are blocked now, the live sessions, and — asked only when the
-    /// toast is due — where the main window is.
-    pub(crate) fn poll(
-        &mut self,
-        blocked: bool,
-        sessions: &[String],
-        presence: impl FnOnce() -> Presence,
-    ) -> ToastStep {
+    /// One look, first half: whether the presses are blocked now, and the live sessions. The
+    /// sessions the toast is due for, if any — then where the main window is decides
+    /// ([`Self::decide`]); it is asked only then.
+    pub(crate) fn due(&mut self, blocked: bool, sessions: &[String]) -> Option<Vec<String>> {
         self.shown.retain(|s| sessions.contains(s));
         self.held.retain(|s| sessions.contains(s));
         if !blocked {
-            return ToastStep::Nothing;
+            return None;
         }
         let due: Vec<String> = sessions
             .iter()
             .filter(|s| !self.shown.contains(*s))
             .cloned()
             .collect();
-        if due.is_empty() {
-            return ToastStep::Nothing;
-        }
-        match presence() {
+        (!due.is_empty()).then_some(due)
+    }
+
+    /// One look, second half: the toast for `due` ([`Self::due`]), with the main window where
+    /// `presence` says.
+    pub(crate) fn decide(&mut self, due: Vec<String>, presence: Presence) -> ToastStep {
+        match presence {
             Presence::Away(why) => {
                 self.shown.extend(due.iter().cloned());
                 ToastStep::Show { sessions: due, why }
@@ -153,7 +152,31 @@ pub(crate) fn clear_when_installed(control: &AgentControl, highlighted: bool, bl
     ));
 }
 
-/// Where the main window is ([`Presence`]; the module docs say how it is decided).
+/// How long the state watcher waits for the window thread's look ([`window_presence`]).
+const WINDOW_ANSWER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The state watcher's look at the main window, waiting on the window thread.
+static WINDOW_LOOK: crate::main_thread::AskSlot<Presence> = crate::main_thread::AskSlot::new();
+
+/// The main window's [`Presence`], looked at on the window thread — its getters belong there: from
+/// the state watcher's task each would wait for that thread, and a hung window thread would hold a
+/// runtime worker ([`crate::main_thread::ask`]: at most [`WINDOW_ANSWER`], one look at a time). No
+/// answer counts as not on screen, as anything that cannot be read does.
+pub(crate) async fn window_presence<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Presence {
+    let handle = app.clone();
+    crate::main_thread::ask(
+        app,
+        &WINDOW_LOOK,
+        "driver toast: where the main window is",
+        WINDOW_ANSWER,
+        move || main_window_presence(&handle),
+    )
+    .await
+    .unwrap_or(Presence::Away("the window thread did not answer"))
+}
+
+/// Where the main window is ([`Presence`]; the module docs say how it is decided). On the window
+/// thread ([`window_presence`]).
 pub(crate) fn main_window_presence<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Presence {
     use tauri::Manager;
     let Some(w) = app.get_webview_window("main") else {
@@ -375,6 +398,19 @@ mod tests {
     }
 
     const AWAY: Presence = Presence::Away("hidden (in the tray)");
+
+    /// One look of the state watcher: [`DriverToast::due`], then — only when due — `presence`.
+    fn poll(
+        t: &mut DriverToast,
+        blocked: bool,
+        sessions: &[String],
+        presence: impl FnOnce() -> Presence,
+    ) -> ToastStep {
+        match t.due(blocked, sessions) {
+            None => ToastStep::Nothing,
+            Some(due) => t.decide(due, presence()),
+        }
+    }
     const SHOWN: Presence = Presence::OnScreen { visible_pct: 80 };
 
     /// Once a session: blocked again in the same session, no second toast.
@@ -383,23 +419,23 @@ mod tests {
         let mut t = DriverToast::default();
         let live = ids(&["s1"]);
         assert_eq!(
-            t.poll(true, &live, || AWAY),
+            poll(&mut t, true, &live, || AWAY),
             ToastStep::Show {
                 sessions: live.clone(),
                 why: "hidden (in the tray)"
             }
         );
-        assert_eq!(t.poll(true, &live, || AWAY), ToastStep::Nothing);
-        assert_eq!(t.poll(false, &live, || AWAY), ToastStep::Nothing);
+        assert_eq!(poll(&mut t, true, &live, || AWAY), ToastStep::Nothing);
+        assert_eq!(poll(&mut t, false, &live, || AWAY), ToastStep::Nothing);
         assert_eq!(
-            t.poll(true, &live, || AWAY),
+            poll(&mut t, true, &live, || AWAY),
             ToastStep::Nothing,
             "blocked again later in the same session"
         );
         // The next session is told again.
         let next = ids(&["s2"]);
         assert_eq!(
-            t.poll(true, &next, || AWAY),
+            poll(&mut t, true, &next, || AWAY),
             ToastStep::Show {
                 sessions: next,
                 why: "hidden (in the tray)"
@@ -416,9 +452,9 @@ mod tests {
             looked.set(true);
             AWAY
         };
-        assert_eq!(t.poll(false, &ids(&["s1"]), look), ToastStep::Nothing);
+        assert_eq!(poll(&mut t, false, &ids(&["s1"]), look), ToastStep::Nothing);
         assert_eq!(
-            t.poll(true, &[], || {
+            poll(&mut t, true, &[], || {
                 looked.set(true);
                 AWAY
             }),
@@ -434,19 +470,21 @@ mod tests {
         let mut t = DriverToast::default();
         let live = ids(&["s1"]);
         assert_eq!(
-            t.poll(true, &live, || SHOWN),
+            poll(&mut t, true, &live, || SHOWN),
             ToastStep::HeldBack {
                 sessions: live.clone(),
                 visible_pct: 80
             }
         );
         assert_eq!(
-            t.poll(true, &live, || SHOWN),
+            poll(&mut t, true, &live, || SHOWN),
             ToastStep::Nothing,
             "held back once"
         );
         assert_eq!(
-            t.poll(true, &live, || Presence::Away("covered by other windows")),
+            poll(&mut t, true, &live, || Presence::Away(
+                "covered by other windows"
+            )),
             ToastStep::Show {
                 sessions: live,
                 why: "covered by other windows"

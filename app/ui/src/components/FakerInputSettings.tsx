@@ -4,6 +4,7 @@ import { useT } from "../i18n";
 import { type FakerInputAction, type FakerInputStatus, getFakerInputStatus } from "../tauri";
 import { DRIVER_ACTIONS, MaintenanceDialog, useDriverMaintenance } from "./DriverMaintenance";
 import { Button } from "./ui/button";
+import { Card } from "./ui/card";
 
 /** The status line. Kept out of the component to keep its complexity down. */
 function statusKey(
@@ -93,7 +94,7 @@ export function FakerInputSettings() {
         state. The action button names it as its description, so a screen reader
         still hears it before pressing, though it comes last on screen.
       */}
-      <div className="rounded-card border border-line bg-panel px-4 pt-3.5 pb-3">
+      <Card className="px-4 pt-3.5 pb-3">
         <p className="min-h-5 text-body text-ink" aria-live="polite">
           {t(statusKey(checking, probeFailed, device))}
         </p>
@@ -125,7 +126,7 @@ export function FakerInputSettings() {
         <p id={aboutId} className="mt-2 text-balance text-hint text-muted">
           {t("app.fakerInputAbout")}
         </p>
-      </div>
+      </Card>
       <MaintenanceDialog maintenance={maintenance} windows={device?.windows_language} />
     </section>
   );

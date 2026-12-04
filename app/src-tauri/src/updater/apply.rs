@@ -299,19 +299,25 @@ fn prune_previous(dir: &Path, keep: &str) {
 }
 
 fn record_attempt(dirs: &Dirs, attempt: Attempt) -> Result<(), String> {
-    if let Err(e) = state::clear_health(&dirs.updates) {
+    let cleared = {
+        let _health = state::health_file_lock();
+        state::clear_health(&dirs.updates)
+    };
+    if let Err(e) = cleared {
         return Err(format!("stale health.json not removed: {e}"));
     }
     tracing::debug!(?attempt, "update: attempt recorded in state.json");
     update_state(dirs, |s| s.attempt = Some(attempt))
 }
 
-/// Read, change and write `state.json`. An unreadable file is started over (it must not block
-/// updates forever), with a warning.
+/// Read, change and write `state.json`, under [`state::state_file_lock`] (blocking: call it off the
+/// async runtime). An unreadable file is started over (it must not block updates forever), with a
+/// warning.
 pub(crate) fn update_state(
     dirs: &Dirs,
     change: impl FnOnce(&mut state::UpdateState),
 ) -> Result<(), String> {
+    let _one_writer = state::state_file_lock();
     let mut s = state::load_state(&dirs.updates).unwrap_or_else(|e| {
         tracing::warn!("update: {e}; starting state.json over");
         state::UpdateState::default()
@@ -670,6 +676,91 @@ mod tests {
         assert!(!root.join(".AFKLink.exe.failed-1.old").exists());
         assert!(!root.join(".AFKLink.exe.restore-1.tmp").exists());
         assert!(root.join(".Other.exe.failed-1.old").exists(), "not ours");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two writers of `state.json` in one process at once — a strike and the owner's «Повторить» —
+    /// both land: each read-change-write holds the lock.
+    #[test]
+    fn two_writers_at_once_both_land() {
+        for round in 0..50 {
+            let root = scratch("two-writers");
+            let dirs = Dirs {
+                updates: root.join("updates"),
+            };
+            update_state(&dirs, |s| {
+                s.record_failure("0.1.1", "exited", false, 1);
+            })
+            .unwrap();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    update_state(&dirs, |s| {
+                        s.record_failure("0.1.2", "no_health", false, 2);
+                    })
+                    .unwrap();
+                });
+                scope.spawn(|| {
+                    start.wait();
+                    update_state(&dirs, |s| {
+                        s.forget("0.1.1");
+                    })
+                    .unwrap();
+                });
+            });
+            let s = state::load_state(&dirs.updates).unwrap();
+            assert!(
+                s.failures.contains_key("0.1.2"),
+                "round {round}: strike lost"
+            );
+            assert!(
+                !s.failures.contains_key("0.1.1"),
+                "round {round}: forget lost"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// The attempt is written before the exe is touched: when `state.json` cannot be written, the
+    /// update stops before the swap and the running exe is as it was.
+    #[test]
+    fn an_attempt_that_cannot_be_recorded_stops_before_the_swap() {
+        let root = scratch("unrecorded");
+        let dirs = Dirs {
+            updates: root.join("updates"),
+        };
+        // A folder where `state.json` should be: its write (a rename over it) fails.
+        std::fs::create_dir_all(dirs.updates.join(state::STATE_FILE)).unwrap();
+        let exe = root.join("AFKLink.exe");
+        std::fs::write(&exe, b"running 0.1.0").unwrap();
+        let new = b"the new version";
+        let (from, to) = (
+            Version::parse("0.1.0").unwrap(),
+            Version::parse("0.1.1").unwrap(),
+        );
+        let sha = sha256_of(new);
+        let plan = Plan {
+            from: &from,
+            to: &to,
+            bytes: new,
+            sha256: &sha,
+            exe: exe.clone(),
+            dirs: &dirs,
+            hidden: false,
+            timeout: Duration::from_secs(5),
+        };
+        let asked = std::cell::Cell::new(false);
+        let still_clear = || {
+            asked.set(true);
+            Ok(())
+        };
+        match apply(&plan, &still_clear) {
+            Applied::Aborted { before_swap, .. } => assert!(before_swap),
+            other => panic!("expected an abort before the swap, got {other:?}"),
+        }
+        assert!(!asked.get(), "stopped before the last look and the swap");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"running 0.1.0");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

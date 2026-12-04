@@ -29,6 +29,7 @@ pub mod keyframe_window;
 pub mod logging;
 mod offload;
 mod own_windows;
+pub mod owner_hotkeys;
 pub mod owner_request;
 pub mod pairing;
 pub mod paths;

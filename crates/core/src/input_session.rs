@@ -11,6 +11,7 @@ use anyhow::Result;
 
 use crate::game_input::InputScopeSource;
 use crate::own_windows::{Admit, OwnWindowGuard};
+use crate::owner_hotkeys::HotkeyGuard;
 use crate::traits::{InputInjector, InputScope};
 
 /// Transfer a potentially blocking driver operation off a Tokio worker, including gate waits.
@@ -39,6 +40,11 @@ struct State {
     /// Whether a press refused past [`MAX_HELD_KEYS`] has been warned about: once a session, the
     /// rest go to the input tally's failure count.
     cap_warned: bool,
+    /// The key whose key-downs are being held back as the owner's hotkey
+    /// ([`InputSession::hotkey_held_back`]) until its key-up: its repeats are not logged one by one.
+    hotkey_run: Option<String>,
+    /// Key-downs of the owner's hotkeys held back this session, for the log.
+    hotkey_held_count: u64,
 }
 
 /// The session's cap on distinct held keys ([`crate::traits::MAX_HELD_KEYS`], KB-6).
@@ -128,6 +134,9 @@ pub(crate) struct InputSession {
     /// A guest's input stops short of AFKLink's own windows (`crate::own_windows`); `None`:
     /// nothing is held back (the tests' sessions).
     own: Option<Arc<OwnWindowGuard>>,
+    /// The owner's hotkeys are not pressed through this session (`crate::owner_hotkeys`); `None`:
+    /// none are bound in this process (the CLI, the tests' sessions).
+    hotkeys: Option<Arc<HotkeyGuard>>,
 }
 
 impl InputSession {
@@ -158,9 +167,12 @@ impl InputSession {
                 needs_release: false,
                 pressed: Pressed::default(),
                 cap_warned: false,
+                hotkey_run: None,
+                hotkey_held_count: 0,
             }),
             scope,
             own: None,
+            hotkeys: None,
         }
     }
 
@@ -194,6 +206,75 @@ impl InputSession {
                 true
             }
         }
+    }
+
+    /// Hold the owner's hotkeys back from this session's input through `guard`
+    /// ([`Self::hotkey_held_back`]).
+    #[must_use]
+    pub(crate) fn with_hotkey_guard(mut self, guard: Option<Arc<HotkeyGuard>>) -> Self {
+        self.hotkeys = guard;
+        self
+    }
+
+    /// Whether `event` is a viewer's press of one of the owner's hotkeys: the one decision that
+    /// keeps a viewer from ending the owner's sessions or pausing the PC through the agent
+    /// (`crate::owner_hotkeys`). For every viewer's session, in every scope and through either
+    /// injector. The caller then does not inject it.
+    ///
+    /// A key-down — a repeat too — is held back when its key is one a registered combination uses
+    /// and every modifier of that combination is down ([`HotkeyGuard::action_for`]: the system's
+    /// state with this session's own held modifiers; extra ones do not let it through, as a
+    /// lagging read of the system's state would). Key-ups always go: a hotkey fires on its
+    /// key-down, and a key-up of a key not down changes nothing — while a key already down through
+    /// this session (a repeat held back while the owner pressed Ctrl) is released by it.
+    ///
+    /// Text, buttons and moves are not judged: `text` goes by characters, never as F-keys or with
+    /// a modifier this session holds. A refused session judges nothing ([`Self::inject`] refuses
+    /// it). No key is named in the log: the action and a count, once per run of held-back
+    /// key-downs of a key (its repeats at trace, until its key-up).
+    pub(crate) fn hotkey_held_back(&self, event: &InputMessage) -> bool {
+        let Some(guard) = &self.hotkeys else {
+            return false;
+        };
+        let InputMessage::Key { d, code, .. } = event else {
+            return false;
+        };
+        if self.is_refused() || !guard.binds_key(code) {
+            return false;
+        }
+        blocking(|| {
+            let mut state = self.state();
+            if *d == 0 {
+                if state.hotkey_run.as_deref() == Some(code.as_str()) {
+                    state.hotkey_run = None;
+                }
+                return false;
+            }
+            let own =
+                crate::owner_hotkeys::modifiers_of(state.pressed.keys.keys().map(String::as_str));
+            let Some(action) = guard.action_for(code, own) else {
+                tracing::trace!("owner hotkey: a bound key without its modifiers; it goes");
+                return false;
+            };
+            state.hotkey_held_count += 1;
+            if state.hotkey_run.as_deref() == Some(code.as_str()) {
+                tracing::trace!(
+                    action = action.as_str(),
+                    held_back = state.hotkey_held_count,
+                    "owner hotkey: a repeat held back"
+                );
+            } else {
+                state.hotkey_run = Some(code.clone());
+                // The action and a count only: never which key.
+                tracing::debug!(
+                    action = action.as_str(),
+                    held_back = state.hotkey_held_count,
+                    "owner hotkey: a viewer's press of the owner's combination held back, not \
+                     injected"
+                );
+            }
+            true
+        })
     }
 
     /// Release what this session holds — its own presses, as a key-up and a button-up each, through
@@ -537,6 +618,268 @@ mod tests {
         );
         silence.disarm();
         assert!(!silence.release_due(start + Duration::from_secs(3)));
+    }
+
+    /// What reached the injector: each key as `(down, code)`, and `text` as `"text"`.
+    #[derive(Default)]
+    struct KeyRecorder(Mutex<Vec<(u8, String)>>);
+
+    impl InputInjector for KeyRecorder {
+        fn inject(&self, event: &InputMessage) -> Result<()> {
+            let seen = match event {
+                InputMessage::Key { d, code, .. } => (*d, code.clone()),
+                InputMessage::Text { .. } => (0, "text".into()),
+                _ => return Ok(()),
+            };
+            self.0.lock().unwrap().push(seen);
+            Ok(())
+        }
+
+        fn release_all(&self) {}
+    }
+
+    fn key_of(code: &str, d: u8) -> InputMessage {
+        InputMessage::Key {
+            d,
+            code: code.into(),
+            key: None,
+            mods: None,
+            src: None,
+        }
+    }
+
+    /// As the event task delivers: the hotkey guard, then the injector.
+    fn deliver(session: &InputSession, event: &InputMessage) -> bool {
+        if session.hotkey_held_back(event) {
+            return false;
+        }
+        session.inject(event).unwrap()
+    }
+
+    fn hotkey_rig() -> (
+        Arc<KeyRecorder>,
+        InputSession,
+        Arc<crate::owner_hotkeys::tests::FakeKeyboard>,
+        Arc<HotkeyGuard>,
+    ) {
+        let recorder = Arc::new(KeyRecorder::default());
+        let keyboard = Arc::new(crate::owner_hotkeys::tests::FakeKeyboard::default());
+        let guard = crate::owner_hotkeys::tests::guard_with(&keyboard);
+        let session = InputSession::new(recorder.clone()).with_hotkey_guard(Some(guard.clone()));
+        (recorder, session, keyboard, guard)
+    }
+
+    fn hold_mods(keyboard: &crate::owner_hotkeys::tests::FakeKeyboard, mods: u8) {
+        keyboard.mods.store(mods, Ordering::SeqCst);
+    }
+
+    /// Negative: with Ctrl down (the owner's own, or anyone's) a viewer's F3 is the owner's
+    /// «Прервать сеанс»: its key-down does not reach the injector. Its key-up always goes (a
+    /// hotkey fires on the key-down; a key-up of a key not down changes nothing).
+    #[test]
+    fn a_viewers_press_of_the_owners_hotkey_is_not_injected_and_its_key_up_goes() {
+        use crate::owner_hotkeys::MOD_CONTROL;
+        let (recorder, session, keyboard, _) = hotkey_rig();
+        hold_mods(&keyboard, MOD_CONTROL);
+        assert!(!deliver(&session, &key_of("F3", 1)));
+        assert!(deliver(&session, &key_of("F3", 0)), "the key-up goes");
+        hold_mods(&keyboard, 0);
+        // The next F3 alone fires nothing and goes, down and up.
+        assert!(deliver(&session, &key_of("F3", 1)));
+        assert!(deliver(&session, &key_of("F3", 0)));
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            [
+                (0, "F3".to_string()),
+                (1, "F3".to_string()),
+                (0, "F3".to_string())
+            ]
+        );
+    }
+
+    /// Negative: the viewer's own Ctrl, injected a moment before and not yet in the system's state,
+    /// counts all the same.
+    #[test]
+    fn the_viewers_own_ctrl_makes_the_combination_too() {
+        let (recorder, session, _keyboard, _) = hotkey_rig();
+        assert!(deliver(&session, &key_of("ControlLeft", 1)));
+        assert!(!deliver(&session, &key_of("F3", 1)), "Ctrl+F3 held back");
+        assert!(deliver(&session, &key_of("F3", 0)));
+        assert!(deliver(&session, &key_of("ControlLeft", 0)));
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            [
+                (1, "ControlLeft".to_string()),
+                (0, "F3".to_string()),
+                (0, "ControlLeft".to_string())
+            ]
+        );
+    }
+
+    /// A bound key without every modifier of its combination fires nothing: it goes. So does a
+    /// key no combination uses.
+    #[test]
+    fn other_modifiers_and_unbound_keys_go() {
+        use crate::owner_hotkeys::{MOD_ALT, MOD_CONTROL, MOD_SHIFT};
+        let (recorder, session, keyboard, _) = hotkey_rig();
+        hold_mods(&keyboard, MOD_ALT | MOD_SHIFT);
+        assert!(deliver(&session, &key_of("F3", 1)), "no Ctrl: no hotkey");
+        assert!(deliver(&session, &key_of("F3", 0)));
+        hold_mods(&keyboard, MOD_CONTROL);
+        assert!(deliver(&session, &key_of("F4", 1)));
+        assert!(deliver(&session, &key_of("F4", 0)));
+        assert!(deliver(&session, &key_of("KeyW", 1)));
+        assert!(deliver(&session, &key_of("KeyW", 0)));
+        hold_mods(&keyboard, MOD_CONTROL | MOD_SHIFT);
+        assert!(
+            !deliver(&session, &key_of("F3", 1)),
+            "Ctrl+Shift+F3: the pause"
+        );
+        assert_eq!(recorder.0.lock().unwrap().len(), 6);
+    }
+
+    /// Negative (release lag): the viewer lets go of Alt, the system's state still reads it down a
+    /// moment later, and F3 follows — the system sees Ctrl+F3, so it is held back however many
+    /// extra modifiers the lagging read adds. The same with Ctrl+Shift+Alt and the pause.
+    #[test]
+    fn extra_modifiers_from_a_lagging_read_do_not_let_a_hotkey_through() {
+        use crate::owner_hotkeys::{HotkeyAction, MOD_ALT, MOD_CONTROL, MOD_SHIFT};
+        let (recorder, session, keyboard, guard) = hotkey_rig();
+        assert!(deliver(&session, &key_of("ControlLeft", 1)));
+        assert!(deliver(&session, &key_of("AltLeft", 1)));
+        hold_mods(&keyboard, MOD_CONTROL | MOD_ALT);
+        assert!(deliver(&session, &key_of("AltLeft", 0)));
+        assert!(!deliver(&session, &key_of("F3", 1)), "Ctrl+F3 held back");
+        assert!(deliver(&session, &key_of("F3", 0)));
+        assert!(deliver(&session, &key_of("ControlLeft", 0)));
+
+        hold_mods(&keyboard, MOD_CONTROL | MOD_SHIFT | MOD_ALT);
+        assert_eq!(
+            guard.action_for("F3", 0),
+            Some(HotkeyAction::Pause),
+            "the fullest combination down is the one judged"
+        );
+        assert!(!deliver(&session, &key_of("F3", 1)), "the pause held back");
+        assert!(deliver(&session, &key_of("F3", 0)));
+        assert!(
+            recorder
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(d, code)| !(code == "F3" && *d == 1)),
+            "no F3 key-down reached the injector"
+        );
+    }
+
+    /// Negative: right Alt is Ctrl+Alt to Windows (AltGr). As this session's own modifier, with the
+    /// system's state not yet showing it, it makes a Ctrl+Alt combination all the same.
+    #[test]
+    fn right_alt_held_by_the_viewer_makes_a_ctrl_alt_combination() {
+        use crate::owner_hotkeys::tests::register;
+        use crate::owner_hotkeys::HotkeyAction;
+        let (recorder, session, _keyboard, guard) = hotkey_rig();
+        register(&guard, &[(HotkeyAction::EndSession, "Ctrl+Alt+KeyQ")]);
+        assert!(deliver(&session, &key_of("AltRight", 1)));
+        assert!(!deliver(&session, &key_of("KeyQ", 1)), "held back");
+        assert!(deliver(&session, &key_of("KeyQ", 0)));
+        assert!(deliver(&session, &key_of("AltRight", 0)));
+        assert_eq!(recorder.0.lock().unwrap().len(), 3);
+    }
+
+    /// Known residual risk (named in the card): each session counts its own held modifiers only.
+    /// Session A holds Ctrl through the injector; before the system's state shows it, session B's
+    /// F3 is judged with neither — it goes, and Windows may read Ctrl+F3. The window is the
+    /// probe's lag (a few milliseconds), and it needs two viewers acting together.
+    #[test]
+    fn a_modifier_held_by_another_session_is_not_counted_before_the_system_shows_it() {
+        let (recorder, session_a, _keyboard, guard) = hotkey_rig();
+        let session_b = InputSession::new(recorder.clone()).with_hotkey_guard(Some(guard));
+        assert!(deliver(&session_a, &key_of("ControlLeft", 1)));
+        assert!(
+            deliver(&session_b, &key_of("F3", 1)),
+            "today: goes (the residual risk)"
+        );
+        assert!(deliver(&session_b, &key_of("F3", 0)));
+        assert!(deliver(&session_a, &key_of("ControlLeft", 0)));
+    }
+
+    /// Auto-repeat while the modifiers are down is held back key-down by key-down, and the press
+    /// counts as one run for the log until its key-up, which goes.
+    #[test]
+    fn repeats_are_held_back_while_the_modifiers_are_down() {
+        use crate::owner_hotkeys::MOD_CONTROL;
+        let (recorder, session, keyboard, _) = hotkey_rig();
+        hold_mods(&keyboard, MOD_CONTROL);
+        for _ in 0..20 {
+            assert!(!deliver(&session, &key_of("F3", 1)));
+        }
+        assert_eq!(session.state().hotkey_run.as_deref(), Some("F3"), "one run");
+        assert!(deliver(&session, &key_of("F3", 0)));
+        assert_eq!(*recorder.0.lock().unwrap(), [(0, "F3".to_string())]);
+        assert_eq!(session.state().hotkey_held_count, 20);
+        assert_eq!(session.state().hotkey_run, None, "the key-up ends the run");
+    }
+
+    /// The owner rebinds: once the new combination is registered the guard holds it back, and the
+    /// old one goes.
+    #[test]
+    fn a_binding_change_takes_effect_at_once() {
+        use crate::owner_hotkeys::tests::register;
+        use crate::owner_hotkeys::{HotkeyAction, MOD_ALT, MOD_CONTROL};
+        let (recorder, session, keyboard, guard) = hotkey_rig();
+        register(&guard, &[(HotkeyAction::EndSession, "Ctrl+Alt+KeyQ")]);
+        hold_mods(&keyboard, MOD_CONTROL);
+        assert!(deliver(&session, &key_of("F3", 1)), "no longer bound");
+        assert!(deliver(&session, &key_of("F3", 0)));
+        hold_mods(&keyboard, MOD_CONTROL | MOD_ALT);
+        assert!(
+            !deliver(&session, &key_of("KeyQ", 1)),
+            "the new one is held back"
+        );
+        assert!(deliver(&session, &key_of("KeyQ", 0)));
+        guard.set(Vec::new());
+        assert!(
+            deliver(&session, &key_of("KeyQ", 1)),
+            "nothing registered (a capture in Settings): nothing held back"
+        );
+        assert_eq!(recorder.0.lock().unwrap().len(), 4);
+    }
+
+    /// A key already down through the session (pressed before the owner held Ctrl) repeats while
+    /// Ctrl is down: the repeat is held back, but its key-up still goes — no key left stuck.
+    #[test]
+    fn a_key_already_down_is_never_left_stuck() {
+        use crate::owner_hotkeys::MOD_CONTROL;
+        let (recorder, session, keyboard, _) = hotkey_rig();
+        assert!(deliver(&session, &key_of("F3", 1)));
+        hold_mods(&keyboard, MOD_CONTROL);
+        assert!(
+            !deliver(&session, &key_of("F3", 1)),
+            "the repeat is held back"
+        );
+        assert!(deliver(&session, &key_of("F3", 0)), "the key-up goes");
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            [(1, "F3".to_string()), (0, "F3".to_string())]
+        );
+    }
+
+    /// Text is typed by characters and is never judged; without a guard (the CLI) nothing is.
+    #[test]
+    fn text_and_a_session_without_hotkeys_are_not_judged() {
+        use crate::owner_hotkeys::MOD_CONTROL;
+        let (recorder, session, keyboard, _) = hotkey_rig();
+        hold_mods(&keyboard, MOD_CONTROL);
+        let text = InputMessage::Text {
+            text: "F3".into(),
+            game: None,
+        };
+        assert!(deliver(&session, &text));
+        assert_eq!(*recorder.0.lock().unwrap(), [(0, "text".to_string())]);
+
+        let plain = InputSession::new(recorder.clone());
+        assert!(deliver(&plain, &key_of("F3", 1)));
     }
 
     #[derive(Default)]
