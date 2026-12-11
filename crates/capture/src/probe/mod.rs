@@ -33,9 +33,11 @@
 
 use serde::Serialize;
 
+mod bring_forward;
 mod cursor_capture;
 mod focus;
 mod game_watch;
+mod second_monitor;
 mod win;
 mod window_capture;
 

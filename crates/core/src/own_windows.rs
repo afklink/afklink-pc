@@ -9,8 +9,9 @@
 //!
 //! - a key going down, text and a combo: not while the foreground window is one of ours;
 //! - a mouse button going down and the wheel: not onto a window of ours, judged at the pixel the
-//!   press lands on and by its top-level window ([`WindowTarget::UnderPress`]) whichever window has
-//!   the front (a click on a window behind brings it forward and lands on it all the same);
+//!   press lands on ([`WindowTarget::UnderPress`]) or the cursor the wheel acts at
+//!   ([`WindowTarget::UnderCursor`]) and by its top-level window, whichever window has the front (a
+//!   click on a window behind brings it forward and lands on it all the same);
 //! - while one of ours has the front, not a press onto a window that never takes the front
 //!   (`WS_EX_NOACTIVATE` on its top-level window: the on-screen keyboard and its kin), which types
 //!   into whatever has it (ours);
@@ -434,12 +435,12 @@ impl OwnWindowGuard {
                 if kind == Kind::Key {
                     let on = injector.mouse_keys_on();
                     mouse_keys = Some(on);
-                    if on == Some(true) {
-                        let under =
-                            self.ours(injector.window_owner(WindowTarget::UnderPress), scope);
-                        if under == Some(true) {
-                            return (Lands::Ours(Why::MouseKeysOverOurs), mouse_keys);
-                        }
+                    // Mouse Keys acts where the cursor is.
+                    if on == Some(true)
+                        && self.ours(injector.window_owner(WindowTarget::UnderCursor), scope)
+                            == Some(true)
+                    {
+                        return (Lands::Ours(Why::MouseKeysOverOurs), mouse_keys);
                     }
                 }
                 let lands = match front {
@@ -449,8 +450,14 @@ impl OwnWindowGuard {
                 (lands, mouse_keys)
             }
             Kind::Press | Kind::Wheel => {
-                let Some(under) = injector.window_owner(WindowTarget::UnderPress) else {
-                    return (Lands::Unreadable(WindowTarget::UnderPress), None);
+                // Each where it acts: a press at its pixel, the wheel where the cursor is.
+                let target = if kind == Kind::Press {
+                    WindowTarget::UnderPress
+                } else {
+                    WindowTarget::UnderCursor
+                };
+                let Some(under) = injector.window_owner(target) else {
+                    return (Lands::Unreadable(target), None);
                 };
                 if self.ours(Some(under), scope) == Some(true) {
                     return (Lands::Ours(Why::OursUnderPress), None);
@@ -703,6 +710,9 @@ pub(crate) mod tests {
     pub(crate) struct Desk {
         foreground: StdMutex<Option<u32>>,
         under: StdMutex<Option<WindowOwner>>,
+        /// The window under the cursor, where the wheel and Mouse Keys act: the one under the press
+        /// ([`Self::place`]) unless a test puts a press on its way elsewhere.
+        under_cursor: StdMutex<Option<WindowOwner>>,
         /// The top-level window placed in front and under the press (0: none of note).
         hwnd: StdMutex<usize>,
         mouse_keys: StdMutex<Option<bool>>,
@@ -715,11 +725,13 @@ pub(crate) mod tests {
         pub(crate) fn place(&self, foreground: Option<u32>, under: Option<u32>) {
             *self.foreground.lock().unwrap() = foreground;
             let hwnd = *self.hwnd.lock().unwrap();
-            *self.under.lock().unwrap() = under.map(|pid| WindowOwner {
+            let under = under.map(|pid| WindowOwner {
                 pid,
                 no_activate: false,
                 hwnd,
             });
+            *self.under.lock().unwrap() = under;
+            *self.under_cursor.lock().unwrap() = under;
         }
 
         /// Our window `hwnd` in front and under the press.
@@ -761,6 +773,7 @@ pub(crate) mod tests {
                     })
                 }
                 WindowTarget::UnderPress => *self.under.lock().unwrap(),
+                WindowTarget::UnderCursor => *self.under_cursor.lock().unwrap(),
             }
         }
         fn mouse_keys_on(&self) -> Option<bool> {
@@ -949,6 +962,38 @@ pub(crate) mod tests {
         // The pointer elsewhere: the key goes.
         desk.place(Some(OTHER), Some(OTHER));
         assert_eq!(guard.admit(&key(1), &desk, now), Admit::Pass);
+    }
+
+    /// A press on its way to another pixel (a HID placement pending on another monitor) is judged
+    /// where it will land; the wheel and Mouse Keys where the cursor is, which they act at.
+    #[test]
+    fn a_press_is_judged_at_its_pixel_the_wheel_and_mouse_keys_at_the_cursor() {
+        let desk = Desk::default();
+        let now = Instant::now();
+        let wheel = InputMessage::Wheel {
+            dx: 0.0,
+            dy: 100.0,
+            mode: None,
+            game: None,
+        };
+        desk.mouse_keys(Some(true));
+        for (pixel, cursor) in [(OTHER, OURS), (OURS, OTHER)] {
+            desk.place(Some(OTHER), Some(pixel));
+            *desk.under_cursor.lock().unwrap() = Some(WindowOwner {
+                pid: cursor,
+                no_activate: false,
+                hwnd: 0,
+            });
+            for (event, at) in [
+                (down(), pixel),
+                (wheel.clone(), cursor),
+                (key_of("Numpad5", 1), cursor),
+            ] {
+                let guard = OwnWindowGuard::for_process(OURS, role(ViewerRole::Guest), "s1");
+                let held = guard.admit(&event, &desk, now) != Admit::Pass;
+                assert_eq!(held, at == OURS, "{event:?} at {pixel}, cursor at {cursor}");
+            }
+        }
     }
 
     /// The owner's sessions are untouched — nothing is even read — and the role is read for every

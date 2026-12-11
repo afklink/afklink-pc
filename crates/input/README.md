@@ -169,6 +169,27 @@ Settings (DPI, EPP, speed) are read at session start and at most once a second o
 re-anchors and rebuilds the gain. The heartbeat's `rel_exact: true` tells the viewer that `r` now
 means exactly this fraction of the screen.
 
+**Pointer precision off during sessions** (`afklink_core::pointer_precision`, its Windows side in
+`src/pointer_precision.rs`). One hold per process, with a counter of the sessions' shares: each
+session's input takes one when it opens (before the injector's session begins, so the planner's
+first settings read already sees the result) and drops it as its teardown begins, right after its
+refusal and before anything that may wait on the driver (`afklink_core::input_session`, the gate's
+close; a drop on any other exit). When a share is taken and the hold has not switched yet, the rule
+is applied: the stored setting (`HKCU\Control Panel\Mouse`: `MouseSpeed`, `MouseThreshold1`,
+`MouseThreshold2`) is read, and with acceleration on the marker (`pointer-precision-held` in the
+data directory) is written and EPP switched off with `SPI_SETMOUSE [0,0,0]`, `fWinIni = 0`. Stored
+without acceleration, the take does nothing; a later take applies the rule again (after a failure,
+or after the owner turned acceleration on). The last share's end gives back the value stored at that
+moment (one registry read, one `SPI_SETMOUSE`) and only then deletes the marker. The registry is
+never written, nothing is broadcast. At the desktop app's start-up, past its single-instance lock, a
+marker left by a process that did not end cleanly has the stored value applied. While the hold has
+EPP off, acceleration the planner's settings read finds on (a game) is switched off again by one
+`SPI_SETMOUSE` (the planner reads the settings at most once a second) — no registry read, no file. A
+failed call is one `warn`; the session goes on with the setting as it is, the planner's curve
+learning (above) still covering it, and a marker left by a failed switch or give-back is repaired at
+the next start. `info`: switched off (with the stored value), given back (with the value applied),
+switched off again; `debug`: nothing to do, each share's end.
+
 An `m` is not the planner's to decide — it is always one absolute move — but it is told of every
 one, on either path (`CursorSync::absolute`), and keeps its books as for a point move: it looks at
 the cursor, puts the move in flight and forgets exact mode's aim. So an `r` after an `m` (the owner
@@ -410,6 +431,96 @@ blip, not a known-bad surface. Ctrl+Alt+Delete and Win+L are blocked on the HID 
 HID keyboard would otherwise trigger the SAS or lock). The HID path never reads or hooks local
 keyboard/mouse input, and implements no elevation, policy change or protected-process workaround;
 only the owner's visible installer workflow requests ordinary UAC.
+
+## Another monitor than the primary (places)
+
+When a session's active place is a monitor other than the primary (`afklink_core::places`), every
+event comes with `InputScope::Monitor` — its number and rectangle on the virtual desktop, physical
+pixels — read where the event was admitted, in the same look as the switch's gate
+(`PlacesCell::input_target`), so no event is mapped with the rectangle of a place it was not sent
+for. Game-only mode wins: its scope is the game's whatever the places say. On the primary, with places
+off, and in game scope every path is exactly as before in the desktop app (per-monitor aware); the
+DPI-unaware command-line agent now reads the cursor and the screen in physical pixels there too, so
+on a scaled primary its moves aim at physical pixels rather than at the coarser scaled grid.
+
+- **Coordinates.** `m`, `r.x/y` and `r.dx/dy` are fractions of that monitor; the planner's screen is
+  its rectangle (`CursorSync::set_monitor`, set per event): a target is `left + floor(x · width)` of
+  it, clamped to it — a fraction outside 0..1 never leaves it — the exact mode's aim stays on it, and
+  the camera's counts are its size. The pointer settings' scale is that monitor's (`GetDpiForMonitor`
+  at its centre).
+- **`SendInput`.** An absolute move (`m`, a point move) is `MOUSEEVENTF_ABSOLUTE |
+  MOUSEEVENTF_VIRTUALDESK` over the whole virtual desktop, read, built and sent in one
+  per-monitor-v2 scope of the sending thread (`imp::send_desktop_pixel`): Windows reads the
+  coordinates in the sending thread's view, and a DPI-unaware thread's view of a desktop with mixed
+  scales is not the physical one (measured: rows at 5/6 of their place). The coordinate is one the
+  measured reading `floor(d · size / 65536)` maps onto the pixel and no other plausible reading
+  (`DESKTOP_READINGS`) maps off the monitor — the pixel's centre alone landed on the neighbour at a
+  monitor's first column (`desktop_pixel_abs`, beside the primary's helper, which is unchanged). A
+  pixel on no monitor is not sent (`warn`, throttled).
+- **HID.** The absolute report covers the primary only (measured), so an `m` or a point move is
+  relative reports closed on the real cursor: the first step at once, and a button right after it
+  waits at the head of the queue (never on the caller's thread) while the worker looks every 0.5 ms
+  and sends a correction once the last step showed.
+  - The router owns the pending placement (its pixel, its steps, when it began); each look asks the
+    planner (`CursorSync::place`), which keeps nothing of it. Every step is computed from where the
+    cursor is seen: a closed loop that assumes only a monotonic pointer curve.
+  - From off the monitor a step aims at its middle half, the ray cut so that a gain up to 4 times
+    the model's (acceleration on a monitor of another scale) does not overshoot the far side; beside
+    a corner of it, it first moves along the edge on its own monitor: Windows holds the cursor a few
+    pixels around the corners where monitors meet, and a step crossing there does not move at all
+    (measured: stuck one pixel short of the corner). It is never zero counts on an axis the cursor
+    is still outside on.
+  - On the monitor a step aims at the pixel: with EPP off at the gain the last step showed on the
+    monitor (a step that crossed from another teaches nothing; one that stopped on the border no
+    less than the model's), with EPP on at the gain learned per report size; whole counts cut so
+    they stay on the monitor at the most that measurement can be, at a learned gain with 10 %
+    room, or at 4 times the model's before either. An axis within the tolerance gets no count; one
+    farther whose counts rounded or were cut to nothing gets one count when one count by the
+    pointer settings stays on the monitor (the last count).
+  - It is there once the cursor is on the monitor within a pixel (or half a count's travel at the
+    speed in force) of the target — or as near as whole counts get without leaving the monitor:
+    less than one count's travel by the settings short of an edge pixel. After 12 steps or 80 ms
+    without that, the press is refused (`warn`, throttled) and the cursor left where it is — a
+    release always goes.
+  - A later move of any kind (another `m`, a point, exact or camera move, one by `SendInput`) or a
+    change of monitor ends a pending placement. While one is pending the pixel a press would land
+    on is its target (the guard of AFKLink's own windows judges a press there; the wheel and Mouse
+    Keys where the cursor is, or where a step still on its way lands it); a press the driver may not send then is refused, not sent by
+    `SendInput` short of the pixel.
+- **The monitor gone.** Before a move, a press or a wheel lands there, the backend checks that a
+  monitor still has that rectangle (`MonitorFromPoint` at its centre, in physical pixels); if not —
+  unplugged or re-arranged before the places noticed — it is refused (`warn`, throttled);
+  releases, keys and text pass. A placement onto a monitor gone since cannot converge: refused.
+- **Physical pixels.** The cursor (the sample, the planner's look, the HID router's ordering wait
+  and activation click), the screen, the scale, the window under a press or under the cursor and
+  the virtual desktop are read in a per-monitor-v2 thread scope (`src/physical.rs`), so the
+  DPI-unaware CLI and the per-monitor-aware desktop app agree with the monitor list at any scale
+  and origin. Reads whose value is only a fraction's size (the camera's counts on the primary) are
+  as before.
+- **A change of target.** The session releases everything held (the switch; game-only mode's own
+  release) and the router's queue goes with it, the planner forgets what was in flight and its aim
+  and reads the scale again, and the router forgets the move a button would wait for. One `info`
+  line says each change of where input maps — the monitor's number and rectangle, and the path
+  (`input target: …`) — at most one a second (two sessions on different monitors take turns), with
+  the count of the rest.
+
+**Two sessions on different monitors.** There is one cursor, one planner and one router, so the
+screen is set with each event, as admitted for its session. Taking turns, each session's presses
+land on its own monitor. Two sessions with full access share the cursor all the same: a press of
+one waiting for a placement, or queued behind text, while the other's event changes the screen
+may land where the other left the cursor (an accepted limit; one input owner per cursor would
+close it).
+
+Live checks (ignored, `src/fakerinput/monitor_live.rs`; a second monitor needed, the cursor restored, nothing
+clicked; each writes `target\input-live-<name>.txt` with a `verdict:` line):
+
+```powershell
+cargo test -p afklink-input --lib monitor_live -- --ignored --nocapture --test-threads=1
+```
+
+`live_hid_placement_grid_in_session` and `live_exact_mode_accuracy_in_session` run the grid and the
+touchpad moves under the product's pointer-precision hold (its marker under `target\`), as a session
+sees them; the forms without the suffix run with the PC's setting as it is.
 
 ## «Only the game window» (`src/game_guard.rs`)
 

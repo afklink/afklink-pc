@@ -741,16 +741,29 @@ impl Signal {
         Self::create_named(SIGNAL_NAME)
     }
 
-    /// [`Signal::create`] under another name: the tests' own, so they never touch the real one.
+    /// [`Signal::create`] under another name: the tests' own, so they never touch the real signal.
     fn create_named(name: &str) -> Result<(Self, bool), String> {
-        // SAFETY: a named event with the default security (this account and SYSTEM).
-        let handle = unsafe { CreateEventW(None, true, false, &HSTRING::from(name)) }
-            .map_err(|e| e.to_string())?;
-        let existed =
-            std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS.0 as i32);
-        let signal = Self(handle);
+        let (signal, existed) = Self::made(name)?;
         signal.set(false)?;
         Ok((signal, existed))
+    }
+
+    /// An event that says its word by existing, as long as this handle lives — the name of the
+    /// game's window the helper is asked to bring forward (`afklink_game_helper::front_name`), a
+    /// launch asked for (`launch_name`) — never set or reset; and whether the name already existed.
+    pub(crate) fn hold(name: &str) -> Result<(Self, bool), String> {
+        Self::made(name)
+    }
+
+    /// A named event with the default security (this account and SYSTEM), and whether its name
+    /// already existed — read right after the call, before anything else can change the last error.
+    fn made(name: &str) -> Result<(Self, bool), String> {
+        let name = HSTRING::from(name);
+        // SAFETY: a named event with the default security.
+        let made = unsafe { CreateEventW(None, true, false, &name) };
+        let existed =
+            std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS.0 as i32);
+        Ok((Self(made.map_err(|e| e.to_string())?), existed))
     }
 
     pub(crate) fn set(&self, on: bool) -> Result<(), String> {

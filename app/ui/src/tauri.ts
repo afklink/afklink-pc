@@ -515,6 +515,8 @@ export interface HomeDto {
   steps: HomeSteps;
   /** The «Журнал» row's entry — a session going on first — or null: «Пока пусто». */
   journal_last: JournalEntryDto | null;
+  /** `home::HomePlaces`: absent where places are not served — the one gate of the list's UI. */
+  places?: { more_games: number };
 }
 
 /**
@@ -1258,7 +1260,46 @@ export interface GameOnlyDto {
   for_guests: boolean;
   game: GameDto | null;
   helper: GameHelperDto;
+  /** `game_only::GameEntryDto`s; absent where places are not served. */
+  games?: GameEntryDto[];
 }
+
+/** `game_only::WindowSlotDto`. */
+export interface GameWindowSlotDto {
+  id: string;
+  name: string | null;
+}
+
+/** `game_only::GameEntryDto`, its helper's part (`GameLaunchDto`) flattened in. */
+export interface GameEntryDto {
+  id: string;
+  name: string | null;
+  exe_path: string;
+  exe_name: string;
+  rule: "none" | "launch";
+  windows: GameWindowSlotDto[];
+  launch_exe: string | null;
+  launch_name: string | null;
+  found_launch: string | null;
+  failed_launch: boolean;
+}
+
+/** `afklink_core::config::GameEdit` as the window may send it, tagged by `kind`. */
+export type GameEdit =
+  | { kind: "program"; exe_path: string; window_class: string }
+  | { kind: "name"; name: string | null }
+  | { kind: "add_window" }
+  | { kind: "remove_window"; window: string }
+  | { kind: "name_window"; window: string; name: string | null }
+  | { kind: "remove" };
+
+/** `game_only::add_game`; rejects with `in_list:<id>` or `refused`. */
+export const addGame = (exePath: string, windowClass: string) =>
+  invoke<GameOnlyDto>("add_game", { exePath, windowClass });
+
+/** `game_only::edit_game`; rejects as `addGame`. */
+export const editGame = (game: string, edit: GameEdit) =>
+  invoke<GameOnlyDto>("edit_game", { game, edit });
 
 /** A window the picker offers (`game_only::GameWindowDto`); the title is shown, not bound on. */
 export interface GameWindowDto {
@@ -1279,9 +1320,11 @@ export const getGameOnly = () => invoke<GameOnlyDto>("get_game_only");
  * The game helper's switch: on runs its setup through Windows' confirmation when the installation
  * does not match (none when it does); off stops it at once, then asks Windows to remove it. Rejects
  * with `not_found` or `failed`; the owner declining Windows' prompt resolves, with nothing changed.
+ * `game`: the list's game whose rule it is (its page); without it, game 1 — the single-game section
+ * sends none, so its call is what it always was.
  */
-export const setGameHelper = (enabled: boolean) =>
-  invoke<GameOnlyDto>("set_game_helper", { enabled });
+export const setGameHelper = (enabled: boolean, game?: string) =>
+  invoke<GameOnlyDto>("set_game_helper", game === undefined ? { enabled } : { enabled, game });
 
 /**
  * «Обновить» by «Нужно обновление» (`outdated`), in Settings and on the main view: this build's game
@@ -1302,9 +1345,10 @@ export const applyFoundLaunch = () => invoke<GameOnlyDto>("apply_found_launch");
 
 /**
  * Windows' Open dialog (an `.exe`, in the game's folder) for the helper's launch exe, then its setup
- * — which also turns the helper on when it is off. Rejects as `setGameHelper`.
+ * — which also turns the helper on when it is off. Rejects as `setGameHelper`; `game` as there.
  */
-export const chooseGameLaunch = () => invoke<GameOnlyDto>("choose_game_launch");
+export const chooseGameLaunch = (game?: string) =>
+  invoke<GameOnlyDto>("choose_game_launch", game === undefined ? undefined : { game });
 
 /** Applies at once — live sessions too — and is saved; answers with the state in force. */
 export const setGameOnly = (enabled: boolean, from: ChangeOrigin = "settings") =>

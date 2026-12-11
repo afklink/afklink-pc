@@ -1741,3 +1741,627 @@ fn an_activation_click_needs_nothing_held_and_the_desktop() {
     assert!(result.is_err_and(|e| e.contains("may not drive")));
     assert!(mouse_line(&h).is_empty());
 }
+
+// ── Another monitor than the primary ────────────────────────────────────────────────────────────
+
+/// The second monitor of the measured layout on the primary's left: 2560×1440 at 125 %, x = −2560.
+fn left_monitor() -> crate::cursor_sync::Space {
+    crate::cursor_sync::Space {
+        left: -2560,
+        top: 0,
+        width: 2560,
+        height: 1440,
+    }
+}
+
+/// An `m` onto pixel `p` of the left monitor (monitor-relative), aimed at its centre.
+fn m_on_left(p: (i32, i32)) -> InputMessage {
+    InputMessage::Move {
+        x: (f64::from(p.0) + 0.5) / 2560.0,
+        y: (f64::from(p.1) + 0.5) / 1440.0,
+    }
+}
+
+/// On another monitor the absolute report cannot reach, so an `m` goes as relative reports, and a
+/// tap's press waits — in the queue, never on the caller's thread — until the closed loop has the
+/// cursor on the pixel: the button's report comes only after the cursor shows it. No absolute report
+/// is written at all.
+#[test]
+fn on_another_monitor_a_tap_waits_for_the_placement_to_converge() {
+    let log = logged(tracing::Level::DEBUG, || {
+        let mut h = fake::Harness::new();
+        h.plan_moves_on(144, left_monitor(), 120);
+        h.at(16);
+        let target = (-2560 + 700, 900);
+        h.inject(m_on_left((700, 900))).unwrap();
+        assert!(reports_with_id(&h, 4).is_empty(), "no absolute report");
+        assert!(!reports_with_id(&h, 3).is_empty(), "a relative step");
+        h.button(0, true).unwrap();
+        h.button(0, false).unwrap();
+        let before = reports_with_id(&h, 3);
+        assert!(
+            before.iter().all(|r| r[3] == 0),
+            "no button before the placement is confirmed"
+        );
+        h.run();
+        // Where the cursor was when the press went: on the pixel, within the tolerance.
+        let pressed_at = h.world().press_positions.first().copied();
+        let (x, y) = pressed_at.expect("the press went");
+        assert!(
+            (x - target.0).abs() <= 1 && (y - target.1).abs() <= 1,
+            "pressed at {x},{y}, not {target:?}"
+        );
+        assert!(mouse_line(&h).iter().any(|(_, w)| w == "b1"));
+        assert!(mouse_line(&h).iter().any(|(_, w)| w == "b0"));
+        assert!(h.rt.unseen.is_none() && h.rt.order_wait_since.is_none());
+    });
+    assert!(
+        !log.contains("did not converge"),
+        "converged without a warning: {log}"
+    );
+}
+
+/// A placement whose reports Windows drops (a deaf device): the press is refused after the
+/// placement's bounds — at most so many steps, within its time — with one warning, and the release
+/// after it still goes; nothing spins.
+#[test]
+fn on_another_monitor_a_placement_that_does_not_converge_refuses_the_press() {
+    let log = logged(tracing::Level::DEBUG, || {
+        let mut h = fake::Harness::new();
+        h.plan_moves_on(144, left_monitor(), 120);
+        h.world().cursor.as_mut().unwrap().sim.deaf = true;
+        h.at(16);
+        h.inject(m_on_left((1200, 300))).unwrap();
+        h.button(0, true).unwrap();
+        let ended = h.run();
+        assert!(
+            ended <= 16 + 81,
+            "the wait ends within its bound: {ended} ms"
+        );
+        assert!(
+            reports_with_id(&h, 3).iter().all(|r| r[3] == 0),
+            "no button went down"
+        );
+        assert!(
+            reports_with_id(&h, 3).len() <= PLACE_MAX_STEPS as usize,
+            "{} steps",
+            reports_with_id(&h, 3).len()
+        );
+        assert!(!h.rt.state.holds_button(0));
+        // The viewer's release: nothing held, it goes by SendInput (idempotent) — never stranded.
+        h.button(0, false).unwrap();
+        h.run();
+    });
+    // One warning — or none here when another test's took the throttle's slot (it is shared).
+    let warned: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("did not converge"))
+        .collect();
+    assert!(warned.len() <= 1, "{log}");
+    assert!(warned
+        .iter()
+        .all(|l| l.contains("WARN") && l.contains("the press is refused")));
+    assert!(!log.contains("the button goes"), "{log}");
+}
+
+/// The target changes in the middle of a session — the primary, the left monitor, the primary again:
+/// the `m`'s path flips with it (report 4 on the primary, relative placement on the other
+/// monitor), and the move a button would have waited for is forgotten at the change, so nothing is
+/// judged against the other screen's pixel.
+#[test]
+fn the_path_of_m_flips_with_the_monitor_and_the_wait_is_forgotten() {
+    let mut h = fake::Harness::new();
+    h.plan_moves(144);
+    h.world()
+        .cursor
+        .as_mut()
+        .unwrap()
+        .sim
+        .monitors
+        .push((left_monitor(), 120));
+    h.at(16);
+    h.inject(m_at((2600, 400))).unwrap();
+    assert_eq!(reports_with_id(&h, 4).len(), 1, "report 4 on the primary");
+    assert!(h.rt.unseen.is_some());
+    h.set_monitor(Some(left_monitor()));
+    assert!(h.rt.unseen.is_none(), "forgotten at the change");
+    h.at(40);
+    let relative_before = reports_with_id(&h, 3).len();
+    h.inject(m_on_left((100, 100))).unwrap();
+    assert_eq!(
+        reports_with_id(&h, 4).len(),
+        1,
+        "no report 4 on the other monitor"
+    );
+    assert!(reports_with_id(&h, 3).len() > relative_before);
+    assert!(h.rt.unseen.and_then(|u| u.place).is_some());
+    h.set_monitor(None);
+    assert!(h.rt.unseen.is_none());
+    h.at(80);
+    h.inject(m_at((100, 100))).unwrap();
+    assert_eq!(reports_with_id(&h, 4).len(), 2, "report 4 again");
+}
+
+/// The camera on another monitor: its counts are the fraction times that monitor's size (the
+/// picture's), not the primary's.
+#[test]
+fn on_another_monitor_the_cameras_counts_are_its_size() {
+    let mut h = fake::Harness::new();
+    h.plan_moves_on(144, left_monitor(), 120);
+    h.world().cursor.as_mut().unwrap().sim.showing = false;
+    h.at(16);
+    h.inject(InputMessage::Rel {
+        dx: 0.1,
+        dy: -0.1,
+        s: None,
+        x: None,
+        y: None,
+    })
+    .unwrap();
+    let r = reports_with_id(&h, 3);
+    let last = r.last().unwrap();
+    let x = i16::from_le_bytes([last[4], last[5]]);
+    let y = i16::from_le_bytes([last[6], last[7]]);
+    assert_eq!((x, y), (256, -144));
+}
+
+/// A press after an `m` onto another monitor lands where the planner said it would when it came
+/// (what AFKLink's own-window guard judged), or not at all — whatever came between: (a) the press a
+/// while after the `m`, past the 40 ms a send counts as in flight; (b) an exact move after the
+/// `m`; (c) a second `m` onto where the first was going; (d) a camera move after the `m`.
+#[test]
+fn a_press_on_another_monitor_lands_where_the_guard_judged_it_or_not_at_all() {
+    let target = (-2560 + 700, 900);
+    let hand = InputMessage::Rel {
+        dx: 40.0 / 2560.0,
+        dy: 0.0,
+        s: None,
+        x: None,
+        y: None,
+    };
+    for case in ['a', 'b', 'c', 'd'] {
+        let mut h = fake::Harness::new();
+        h.plan_moves_on(144, left_monitor(), 120);
+        h.at(16);
+        h.inject(m_on_left((700, 900))).unwrap();
+        match case {
+            'a' => h.at(16 + 60),
+            'b' => {
+                h.at(30);
+                h.inject(hand.clone()).unwrap();
+            }
+            'c' => {
+                h.at(20);
+                h.inject(m_on_left((700, 900))).unwrap();
+            }
+            _ => {
+                // A camera move (the cursor hidden): the placement ends; the press goes where the
+                // camera left the cursor, once that shows.
+                h.world().cursor.as_mut().unwrap().sim.showing = false;
+                h.at(30);
+                h.inject(hand.clone()).unwrap();
+                h.at(40);
+                h.world().cursor.as_mut().unwrap().sim.showing = true;
+                assert!(
+                    !h.rt.placement_pending(),
+                    "the camera move ended the placement"
+                );
+            }
+        }
+        let judged = h.press_target().unwrap();
+        let _ = h.button(0, true);
+        h.run();
+        let pressed = h.world().press_positions.first().copied();
+        if let Some(p) = pressed {
+            assert!(
+                (p.0 - judged.0).abs() <= 1 && (p.1 - judged.1).abs() <= 1,
+                "case {case}: judged at {judged:?}, pressed at {p:?}"
+            );
+        }
+        if case == 'a' {
+            assert_eq!(judged, target, "case a: the placement's pixel");
+            assert!(pressed.is_some(), "case a: it goes there");
+        }
+        let _ = h.button(0, false);
+        h.run();
+    }
+}
+
+/// A press the driver may not send now (an unknown desktop) while a placement is on its way: not
+/// by `SendInput` where the cursor is, short of the pixel — refused, and the placement ends.
+#[test]
+fn a_press_that_cannot_wait_for_a_placement_is_refused() {
+    let mut h = fake::Harness::new();
+    h.plan_moves_on(144, left_monitor(), 120);
+    h.at(16);
+    h.inject(m_on_left((1500, 300))).unwrap();
+    h.world().target = Target::Unknown;
+    // Past the router's cache of where HID may go.
+    h.at(16 + TARGET_CACHE_TTL.as_millis() as u64 + 1);
+    assert!(h.button(0, true).is_err());
+    h.run();
+    assert!(h.world().press_positions.is_empty());
+    assert_eq!(
+        h.world()
+            .count(|o| matches!(o, fake::Out::SendInput(InputMessage::Down { .. }))),
+        0
+    );
+    assert!(h.rt.unseen.is_none());
+}
+
+/// A move that goes by `SendInput` while a placement is on its way (the driver may not drive the
+/// desktop now) ends it: no later press is taken back to the placement's pixel.
+#[test]
+fn a_move_by_sendinput_ends_a_pending_placement() {
+    let rel = InputMessage::Rel {
+        dx: 0.01,
+        dy: 0.0,
+        s: None,
+        x: None,
+        y: None,
+    };
+    for event in [rel, m_on_left((100, 100))] {
+        let mut h = fake::Harness::new();
+        h.plan_moves_on(144, left_monitor(), 120);
+        h.at(16);
+        h.inject(m_on_left((1500, 300))).unwrap();
+        assert!(h.rt.placement_pending());
+        h.world().target = Target::Unknown;
+        h.at(16 + TARGET_CACHE_TTL.as_millis() as u64 + 1);
+        h.inject(event.clone()).unwrap();
+        assert!(!h.rt.placement_pending(), "{event:?}");
+        assert_ne!(h.press_target(), Some((-2560 + 1500, 300)), "{event:?}");
+    }
+}
+
+/// Every way an `m` on another monitor ends without a new placement clears the pending one: an `m`
+/// onto where the cursor already is, and an `m` with the cursor unreadable.
+#[test]
+fn an_m_that_places_nothing_clears_the_pending_placement() {
+    let mut h = fake::Harness::new();
+    h.plan_moves_on(144, left_monitor(), 120);
+    h.at(16);
+    h.inject(m_on_left((700, 900))).unwrap();
+    assert!(h.rt.placement_pending());
+    // The cursor is put on the pixel (the PC's own mouse) once the step showed: the same `m` again
+    // plans nothing.
+    h.at(80);
+    let _ = h.cursor_at(); // the step has shown
+    h.world()
+        .cursor
+        .as_mut()
+        .unwrap()
+        .sim
+        .warp(-2560 + 700, 900);
+    h.at(140);
+    h.inject(m_on_left((700, 900))).unwrap();
+    assert!(!h.rt.placement_pending(), "already there: nothing pending");
+    h.inject(m_on_left((100, 100))).unwrap();
+    assert!(h.rt.placement_pending());
+    h.world().cursor.as_mut().unwrap().sim.unreadable = true;
+    h.at(200);
+    assert!(h.inject(m_on_left((900, 900))).is_err());
+    assert!(!h.rt.placement_pending(), "an unreadable cursor ends it");
+}
+
+/// The monitor goes away while the cursor is on its way (unplugged: Windows keeps the cursor on the
+/// monitors left): the placement cannot converge, and the press waiting for it is refused.
+#[test]
+fn a_press_after_a_placement_onto_a_vanished_monitor_is_refused() {
+    let mut h = fake::Harness::new();
+    h.plan_moves_on(144, left_monitor(), 120);
+    h.at(16);
+    h.inject(m_on_left((700, 900))).unwrap();
+    h.button(0, true).unwrap();
+    h.world().cursor.as_mut().unwrap().sim.monitors.clear();
+    h.run();
+    assert!(h.world().press_positions.is_empty());
+    h.button(0, false).unwrap();
+    h.run();
+    assert!(!h.rt.state.holds_button(0));
+}
+
+/// The monitor is gone before the session's places saw it. On the `SendInput` path an `m` onto it
+/// is refused, and so is the `d` after it — not pressed where Windows left the cursor; on HID in
+/// exact mode a `d` with no fresh `m` before it is refused the same way (the check is made for
+/// every event, before either path). Releases, keys and text pass; a monitor still there with its
+/// rectangle refuses nothing.
+#[test]
+fn input_onto_a_gone_monitor_is_refused_whatever_came_before() {
+    let m = left_monitor();
+    let gone = || None;
+    let moved = || {
+        Some(crate::cursor_sync::Space {
+            left: -1920,
+            width: 1920,
+            ..left_monitor()
+        })
+    };
+    let rel = InputMessage::Rel {
+        dx: 0.01,
+        dy: 0.0,
+        s: Some(1),
+        x: None,
+        y: None,
+    };
+    // SendInput: `m`, then `d`. HID exact mode: a hand's move, or a `d` alone.
+    for seq in [
+        vec![m_on_left((700, 900)), InputMessage::Down { b: 0 }],
+        vec![rel.clone(), InputMessage::Down { b: 0 }],
+        vec![InputMessage::Down { b: 2 }],
+        vec![game_scroll(-120.0)],
+    ] {
+        for event in &seq {
+            assert!(refused_off_monitor(event, m, gone), "{event:?}: unplugged");
+            assert!(
+                refused_off_monitor(event, m, moved),
+                "{event:?}: re-arranged"
+            );
+            assert!(
+                !refused_off_monitor(event, m, || Some(m)),
+                "{event:?}: still there"
+            );
+        }
+    }
+    let key = InputMessage::Key {
+        d: 1,
+        code: "KeyA".into(),
+        key: None,
+        mods: None,
+        src: None,
+    };
+    let text = InputMessage::Text {
+        text: "a".into(),
+        game: None,
+    };
+    for event in [InputMessage::Up { b: 0 }, key, text] {
+        assert!(!refused_off_monitor(&event, m, gone), "{event:?}");
+    }
+}
+
+/// The wheel and Mouse Keys act where the cursor is when they go. Right after an `m` onto another
+/// monitor, with its first step on the way, that is where the step lands, not where the cursor
+/// still is: the guard of AFKLink's own windows judges them there (`WindowTarget::UnderCursor`),
+/// from on the monitor and from off it (the step entering it).
+#[test]
+fn the_cursor_target_during_a_placements_first_step_is_where_it_lands() {
+    for start in [Some((-2560 + 300, 200)), None] {
+        let mut h = fake::Harness::new();
+        h.plan_moves_on(144, left_monitor(), 120);
+        if let Some((x, y)) = start {
+            h.world().cursor.as_mut().unwrap().sim.warp(x, y);
+        }
+        h.at(16);
+        let before = h.cursor_at();
+        h.inject(m_on_left((1500, 700))).unwrap();
+        assert!(h.rt.placement_pending(), "{start:?}");
+        let judged = h.cursor_target().unwrap();
+        h.at(16 + 20);
+        let _ = h.cursor_at(); // what was sent has shown
+        let applied = h.world().cursor.as_ref().unwrap().sim.applied.clone();
+        let step = applied.first().expect("the first step went").1;
+        let landed = (
+            (f64::from(before.0) + step.0).round() as i32,
+            (f64::from(before.1) + step.1).round() as i32,
+        );
+        assert_ne!(judged, before, "{start:?}: not where the cursor was");
+        assert!(
+            (judged.0 - landed.0).abs() <= 2 && (judged.1 - landed.1).abs() <= 2,
+            "{start:?}: judged at {judged:?}, the step landed at {landed:?} (from {before:?})"
+        );
+    }
+}
+
+fn right_monitor() -> crate::cursor_sync::Space {
+    crate::cursor_sync::Space {
+        left: 3600,
+        top: 0,
+        width: 2560,
+        height: 1440,
+    }
+}
+
+/// A harness with the left and the right monitor beside the primary, the picture on the left one.
+fn two_monitors() -> fake::Harness {
+    let mut h = fake::Harness::new();
+    h.plan_moves_on(144, left_monitor(), 120);
+    h.world()
+        .cursor
+        .as_mut()
+        .unwrap()
+        .sim
+        .monitors
+        .push((right_monitor(), 96));
+    h
+}
+
+/// Two sessions on different monitors taking turns (one cursor, one router: the screen is set with
+/// each event), each `m` and click running to its end before the other session's turn: each press
+/// lands on its own session's monitor.
+#[test]
+fn two_sessions_taking_turns_each_press_on_their_own_monitor() {
+    let mut h = two_monitors();
+    let mut t = 16;
+    for turn in 0..6 {
+        let mine = if turn % 2 == 0 {
+            left_monitor()
+        } else {
+            right_monitor()
+        };
+        h.at(t);
+        h.set_monitor(Some(mine));
+        h.inject(InputMessage::Move { x: 0.3, y: 0.6 }).unwrap();
+        h.button(0, true).unwrap();
+        let end = h.run();
+        h.at(end + 40);
+        h.button(0, false).unwrap();
+        t = h.run() + 20;
+        let p = *h.world().press_positions.last().unwrap();
+        assert!(
+            mine.contains(p.0, p.1),
+            "turn {turn}: {p:?} not on {mine:?}"
+        );
+        assert_eq!(
+            h.world().press_positions.len(),
+            turn + 1,
+            "turn {turn} pressed"
+        );
+    }
+}
+
+/// A second `m` onto the pixel the first is still on its way to (touch jitter), or the next pixel,
+/// with a press right after and a gain twice what the model says: the press waits for the cursor
+/// to be seen there — within the tolerance, or refused; never where the open-loop step landed.
+#[test]
+fn a_second_m_onto_the_same_pixel_keeps_the_press_waiting() {
+    for second in [(700, 900), (701, 900)] {
+        let mut h = fake::Harness::new();
+        h.plan_moves_on(144, left_monitor(), 120);
+        h.world().cursor.as_mut().unwrap().sim.extra_gain = 2.0;
+        h.at(16);
+        h.inject(m_on_left((700, 900))).unwrap();
+        h.inject(m_on_left(second)).unwrap();
+        assert!(h.rt.placement_pending(), "{second:?}: still pending");
+        h.button(0, true).unwrap();
+        h.run();
+        let target = (-2560 + second.0, second.1);
+        if let Some(p) = h.world().press_positions.first().copied() {
+            assert!(
+                (p.0 - target.0).abs() <= 1 && (p.1 - target.1).abs() <= 1,
+                "{second:?}: pressed at {p:?}"
+            );
+        }
+        let _ = h.button(0, false);
+        h.run();
+    }
+}
+
+/// A drag on another monitor: the button held is in every relative report that moves it.
+#[test]
+fn a_drag_on_another_monitor_holds_the_button_in_every_move() {
+    let mut h = fake::Harness::new();
+    h.plan_moves_on(144, left_monitor(), 120);
+    h.at(16);
+    h.inject(m_on_left((700, 900))).unwrap();
+    h.button(0, true).unwrap();
+    h.run();
+    assert_eq!(h.world().press_positions.len(), 1);
+    let before = reports_with_id(&h, 3).len();
+    let mut t = h.run() + 16;
+    for _ in 0..10 {
+        h.at(t);
+        h.inject(InputMessage::Rel {
+            dx: 25.0 / 2560.0,
+            dy: 10.0 / 1440.0,
+            s: None,
+            x: Some((700.0 + 0.5) / 2560.0),
+            y: Some((900.0 + 0.5) / 1440.0),
+        })
+        .unwrap();
+        t += 16;
+    }
+    h.run();
+    let moves = &reports_with_id(&h, 3)[before..];
+    assert!(!moves.is_empty());
+    assert!(
+        moves.iter().all(|r| r[3] & 1 == 1),
+        "the button in every move"
+    );
+    h.button(0, false).unwrap();
+    h.run();
+}
+
+/// A stream of `m`s with a press waiting behind one: the press goes after the placement it waits
+/// for, the `m`s after it in order — and a key's release is held up by no more than the waits in
+/// front of it, each bounded.
+#[test]
+fn an_m_stream_with_a_waiting_press_keeps_its_order_and_bounds_a_key_release() {
+    let mut h = fake::Harness::new();
+    h.plan_moves_on(144, left_monitor(), 120);
+    h.world().cursor.as_mut().unwrap().sim.deaf = true;
+    h.at(16);
+    h.key("KeyA", true).unwrap();
+    for i in 0..4 {
+        h.inject(m_on_left((300 + 100 * i, 400))).unwrap();
+        let _ = h.button(0, true);
+        let _ = h.button(0, false);
+    }
+    h.key("KeyA", false).unwrap();
+    let end = h.run();
+    // Each of the four presses waited at most the placement's bound; the release went after them.
+    let released = h
+        .world()
+        .keyboard_reports()
+        .iter()
+        .filter(|(_, _, keys)| keys.is_empty())
+        .map(|(at, _, _)| *at)
+        .max()
+        .unwrap_or(end);
+    assert!(
+        released <= 16 + 4 * (PLACE_MAX_WAIT.as_millis() as u64 + 2),
+        "the key went up at {released} ms"
+    );
+    assert!(
+        h.world().press_positions.is_empty(),
+        "none placed: none pressed"
+    );
+}
+
+/// A press long after an `m` on another monitor (past the placement's 80 ms of steps): a look
+/// decides — the cursor on the pixel, it goes there (where the guard judged); not, it is refused,
+/// and nothing is left for the next press. A right-click after a pause with no `m` before it goes
+/// the same way.
+#[test]
+fn a_press_after_the_placements_bound_is_a_look_only() {
+    for (button, pause) in [(0u8, 100u64), (1, 2_000)] {
+        let mut h = fake::Harness::new();
+        h.plan_moves_on(144, left_monitor(), 120);
+        let target = (-2560 + 700, 900);
+        // Near the pixel already: the first step brings it there.
+        h.world()
+            .cursor
+            .as_mut()
+            .unwrap()
+            .sim
+            .warp(target.0 + 5, target.1);
+        h.at(16);
+        h.inject(m_on_left((700, 900))).unwrap();
+        h.at(16 + pause);
+        let judged = h.press_target();
+        h.button(button, true).unwrap();
+        h.run();
+        let p = h.world().press_positions.first().copied();
+        assert_eq!(judged, Some(target), "button {button}");
+        let p = p.expect("it goes");
+        assert!(
+            (p.0 - target.0).abs() <= 1 && (p.1 - target.1).abs() <= 1,
+            "{p:?}"
+        );
+        h.button(button, false).unwrap();
+        h.run();
+        assert!(!h.rt.placement_pending());
+        // The next press, with nothing before it: no wait, no refusal.
+        h.button(button, true).unwrap();
+        h.run();
+        assert_eq!(h.world().press_positions.len(), 2);
+        h.button(button, false).unwrap();
+        h.run();
+    }
+    // Not there within the bound (one step from far away, nothing drove the rest): refused, and
+    // the next press goes where the cursor is.
+    let mut h = fake::Harness::new();
+    h.plan_moves_on(144, left_monitor(), 120);
+    h.at(16);
+    h.inject(m_on_left((700, 900))).unwrap();
+    h.at(200);
+    let _ = h.button(0, true);
+    h.run();
+    assert!(h.world().press_positions.is_empty(), "refused");
+    h.button(0, false).unwrap();
+    h.run();
+    h.button(0, true).unwrap();
+    h.run();
+    assert_eq!(h.world().press_positions.len(), 1, "the next one goes");
+    h.button(0, false).unwrap();
+    h.run();
+}

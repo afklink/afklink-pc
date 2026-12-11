@@ -467,6 +467,7 @@ pub async fn cursor_report_task(
     stop: Arc<AtomicBool>,
     ack: Arc<RelAck>,
     scope: Option<Arc<InputScopeSource>>,
+    places: Option<Arc<crate::places::PlacesCell>>,
     sid: String,
 ) {
     if !injector.moves_pointer() && crate::input_session::blocking(|| injector.cursor()).is_none() {
@@ -579,6 +580,9 @@ pub async fn cursor_report_task(
             &sid,
         );
         let sample = to_scope(sample, &space);
+        // On another monitor than the primary (`crate::places`): the position relative to that
+        // monitor, hidden while the cursor is off it. The game's client area takes precedence.
+        let sample = on_active_place(sample, &space, places.as_deref());
         let Some((report, visibility)) = reporter.decide(now, sample, applied) else {
             continue;
         };
@@ -624,6 +628,43 @@ pub async fn cursor_report_task(
                 break;
             }
         }
+    }
+}
+
+/// `sample` in the space the viewer's picture is in: the game's client area as `to_scope` made it,
+/// never moved again; on the desktop, the active monitor's when it is not the primary
+/// ([`on_monitor`]). The session's places are not even asked in game scope, whatever they last
+/// decided.
+pub(crate) fn on_active_place(
+    sample: CursorSample,
+    space: &InputScope,
+    places: Option<&crate::places::PlacesCell>,
+) -> CursorSample {
+    match space {
+        InputScope::Desktop => match places.and_then(crate::places::PlacesCell::active_rect) {
+            Some(rect) => on_monitor(sample, rect),
+            None => sample,
+        },
+        _ => sample,
+    }
+}
+
+/// `sample`, read relative to the primary monitor's top-left (the virtual desktop's origin), as the
+/// monitor `(x, y, w, h)` of the same virtual desktop sees it: relative to its top-left, its size the
+/// screen's — so a cursor off it is outside `0..w` / `0..h` and reported hidden.
+///
+/// Both are physical pixels of one virtual desktop: the monitor list reads its rectangles in a
+/// per-monitor-v2 DPI context, and the injector reads the cursor in one too ([`CursorSample`]), so
+/// the DPI-unaware command-line build and the per-monitor-aware desktop app report the same position
+/// on a monitor scaled to 125 % or 150 %, whatever its origin.
+pub(crate) fn on_monitor(sample: CursorSample, rect: (i32, i32, u32, u32)) -> CursorSample {
+    let (x, y, w, h) = rect;
+    CursorSample {
+        x: sample.x.saturating_sub(x),
+        y: sample.y.saturating_sub(y),
+        width: i32::try_from(w).unwrap_or(0),
+        height: i32::try_from(h).unwrap_or(0),
+        ..sample
     }
 }
 
@@ -719,6 +760,129 @@ mod tests {
         let (cp, vis) = r.decide(t0, sample(100, 100), None).unwrap();
         assert!(!cp.hidden);
         assert!(vis.unwrap().contains("visible"));
+    }
+
+    /// On a monitor left of the primary (origin negative): the cursor on it is reported relative to
+    /// it, and a cursor on the primary is off it — hidden. The primary's own reports are untouched.
+    #[test]
+    fn a_report_on_another_monitor_is_relative_to_it_and_hidden_off_it() {
+        let left = (-1920, 312, 1920, 1080);
+        let on_left = on_monitor(sample(-960, 852), left);
+        assert_eq!((on_left.x, on_left.y), (960, 540));
+        assert_eq!((on_left.width, on_left.height), (1920, 1080));
+        assert!(on_left.on_screen());
+        let mut r = CursorReporter::new();
+        let t0 = Instant::now();
+        let (cp, _) = r.decide(t0, on_left, None).unwrap();
+        assert!(!cp.hidden);
+        assert!((cp.x - 0.5).abs() < 1e-9 && (cp.y - 0.5).abs() < 1e-9);
+
+        let on_primary = on_monitor(sample(100, 100), left);
+        assert!(
+            !on_primary.on_screen(),
+            "the cursor is on the primary, not on the chosen one"
+        );
+        let mut r = CursorReporter::new();
+        let (cp, vis) = r.decide(t0, on_primary, None).unwrap();
+        assert!(cp.hidden);
+        assert!(vis.is_some());
+    }
+
+    /// In game scope the report is the game's client area and places never move it — not even while
+    /// the session's places, not looked at again since «Только игра» came on, still hold another
+    /// monitor as active. On the desktop, it is relative to the active monitor.
+    #[test]
+    fn a_report_in_game_scope_is_never_moved_by_places() {
+        use crate::game::{CaptureMode, CaptureModeCell, GameBinding};
+        use crate::places::{MonitorFacts, PlacesCell, Selected};
+        const LEFT: &str = "7d31c0a2bb00bb00bb00bb00bb00bb00";
+        const PRIMARY: &str = "1a90f3e5aa00aa00aa00aa00aa00aa00";
+        let modes = Arc::new(CaptureModeCell::new(CaptureMode::Monitor));
+        let places = PlacesCell::new("s1", true, modes.clone());
+        let m = |id: &str, number, x, primary| MonitorFacts {
+            id: id.into(),
+            id_stable: true,
+            number,
+            x,
+            y: 0,
+            w: 1920,
+            h: 1080,
+            primary,
+        };
+        let t0 = Instant::now();
+        places.set_list(
+            Ok(vec![m(LEFT, 2, -1920, false), m(PRIMARY, 1, 0, true)]),
+            t0,
+        );
+        assert_eq!(places.select(LEFT, 1, t0), Selected::Accepted);
+        let gen = places.generation();
+        places.first_frame(gen, t0);
+        places.keyframe_encoded(gen, true, t0);
+        let on_left = sample(-960, 540);
+        let desktop = on_active_place(on_left, &InputScope::Desktop, Some(&places));
+        assert_eq!(
+            (desktop.x, desktop.y),
+            (960, 540),
+            "relative to the active monitor"
+        );
+
+        modes.set(
+            CaptureMode::GameWindow {
+                binding: Some(GameBinding::new("C:\\Games\\game.exe", "GameWindow")),
+            },
+            "test: «Только игра» on",
+        );
+        let game = InputScope::Game(crate::traits::GameScope {
+            state: afklink_protocol::GameWindowState::Minimized,
+            window: None,
+        });
+        let in_game = sample(300, 200);
+        assert_eq!(on_active_place(in_game, &game, Some(&places)), in_game);
+        // Even on the desktop scope a stale capability gives no rectangle in game mode.
+        assert_eq!(
+            on_active_place(on_left, &InputScope::Desktop, Some(&places)),
+            on_left
+        );
+    }
+
+    /// Mixed scales, physical pixels on both sides: a primary of 3600×2400 at 150 % and a second
+    /// monitor of 2560×1440 at 125 % left of it (x = −2560) or above it (y = −1440). A cursor read in
+    /// physical pixels lands where it is on the second monitor — corners, centre, the pixel off each
+    /// edge — and the fraction the viewer gets is the one of its picture. (What a DPI-unaware read
+    /// would have given, the position divided by 1.5, falls on the wrong pixel or off the monitor.)
+    #[test]
+    fn a_report_on_a_scaled_monitor_with_a_negative_origin_is_exact_in_physical_pixels() {
+        for rect in [(-2560, 0, 2560, 1440), (0, -1440, 2560, 1440)] {
+            let (x0, y0, w, h) = rect;
+            let (wi, hi) = (w as i32, h as i32);
+            for (px, py) in [
+                (0, 0),
+                (wi - 1, 0),
+                (0, hi - 1),
+                (wi - 1, hi - 1),
+                (1280, 720),
+            ] {
+                let on = on_monitor(sample(x0 + px, y0 + py), rect);
+                assert_eq!((on.x, on.y), (px, py), "{rect:?}");
+                assert!(on.on_screen(), "{rect:?} {px},{py}");
+                let (fx, fy) = on.normalized().expect("size known");
+                assert!((fx - f64::from(px) / f64::from(wi)).abs() < 1e-12);
+                assert!((fy - f64::from(py) / f64::from(hi)).abs() < 1e-12);
+            }
+            for (px, py) in [(-1, 0), (wi, 0), (0, -1), (0, hi)] {
+                let off = on_monitor(sample(x0 + px, y0 + py), rect);
+                assert!(!off.on_screen(), "{rect:?} {px},{py} is off it");
+            }
+            // The scaled read of a point in its middle misses it (or the monitor altogether).
+            let unaware = on_monitor(sample((x0 + 1280) * 2 / 3, (y0 + 720) * 2 / 3), rect);
+            assert_ne!((unaware.x, unaware.y), (1280, 720));
+        }
+        // The primary's own reports are untouched: no rectangle, no rebase.
+        let primary = sample(1800, 1200);
+        assert_eq!(
+            on_active_place(primary, &InputScope::Desktop, None),
+            primary
+        );
     }
 
     #[test]

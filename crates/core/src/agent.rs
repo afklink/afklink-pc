@@ -49,9 +49,17 @@ pub type GameCapturerFactory =
 
 /// Injected platform implementations. Factories are called per-session so a new
 /// capturer/encoder is created for each connection.
+/// Makes a monitor capturer for the monitor a session chose; see [`Backends::make_capturer`].
+pub type MonitorCapturerFactory =
+    Box<dyn Fn(&crate::places::MonitorChoice) -> Result<Box<dyn Capturer>> + Send + Sync>;
+
 pub struct Backends {
-    /// The primary monitor. Never called for a session in game mode (`crate::game::SessionCapture`).
-    pub make_capturer: Box<dyn Fn() -> Result<Box<dyn Capturer>> + Send + Sync>,
+    /// A monitor: the primary, or the one the session chose (`crate::places`). Never called for a
+    /// session in game mode (`crate::game::SessionCapture`).
+    pub make_capturer: MonitorCapturerFactory,
+    /// Reads this PC's monitor list for the sessions' places (`crate::places`); blocking, called
+    /// only on a thread of its own. `None` where there is no monitor list (a corpus capture, tests).
+    pub list_monitors: Option<crate::places::MonitorLister>,
     /// The bound game's window only, black frames when it cannot be shown (`crate::game`): the
     /// capturer of a session in game mode, at its start and at every restart.
     pub make_game_capturer: GameCapturerFactory,
@@ -818,6 +826,11 @@ pub enum PauseKept {
     NotSaved(String),
 }
 
+/// What the desktop app judges of a change of the game list ([`AgentControl::add_game`]): the
+/// list before and after it; `Err` refuses it.
+pub type ListCheck<'a> =
+    &'a dyn Fn(&Config, &Config) -> std::result::Result<(), crate::config::Refused>;
+
 /// Handle held by the UI: shared state + a command channel.
 #[derive(Clone)]
 pub struct AgentControl {
@@ -1067,17 +1080,31 @@ impl AgentControl {
         self.goodbyes.held().map(|h| h.reason)
     }
 
-    /// The game helper launched the bound game itself and waits for its window (`launching`), or no
-    /// longer (`crate::game::HelperLaunch`); `why` is what the desktop app read from the helper.
+    /// The game helper launched the bound game itself and waits for its window (`Pending`), or no
+    /// longer (`None`), or does not get it to start (`Failed`: places only) —
+    /// `crate::game::HelperLaunch`; `why` is what the desktop app read from the helper.
     /// Heartbeats say `game.launching` while the window is absent or starting. Only the desktop app
-    /// calls this. True when it changed.
-    pub fn set_game_launching(&self, launching: bool, why: &str) -> bool {
-        self.helper_launch.set(launching, why)
+    /// calls this, per `position` of the game in the settings' list (0: the first). True when it
+    /// changed.
+    pub fn set_game_launching(
+        &self,
+        position: usize,
+        launch: crate::game::GameLaunch,
+        why: &str,
+    ) -> bool {
+        self.helper_launch.set_at(position, launch, why)
     }
 
-    /// What [`Self::set_game_launching`] last put in force.
-    pub fn game_launching(&self) -> bool {
-        self.helper_launch.is_launching()
+    /// What [`Self::set_game_launching`] last put in force for `position`.
+    pub fn game_launching(&self, position: usize) -> crate::game::GameLaunch {
+        self.helper_launch.at(position)
+    }
+
+    /// Whether the PC can launch the game at `position` of the settings' list now — places say
+    /// its `rule` is `launch` only then (`crate::game::HelperLaunch::set_launchable`). Only the
+    /// desktop app calls this, and only while places are served. True when it changed.
+    pub fn set_game_launchable(&self, position: usize, can: bool, why: &str) -> bool {
+        self.helper_launch.set_launchable(position, can, why)
     }
 
     /// Receive every [`AgentEvent`] from now on.
@@ -1088,7 +1115,7 @@ impl AgentControl {
     /// «Only the game window» as config.json has it: on or off, and the bound game.
     pub fn game_only(&self) -> (bool, Option<crate::game::GameBinding>) {
         let c = lock(&self.config);
-        (c.game_only, c.game.clone())
+        (c.game_only, c.game().cloned())
     }
 
     /// Turn «only the game window» on or off: in force for live sessions at once, and saved.
@@ -1170,35 +1197,69 @@ impl AgentControl {
     /// and the one learned from its parent process (`Config::game_launch_learned`).
     pub fn set_game_binding(&self, binding: Option<crate::game::GameBinding>) -> Result<()> {
         self.change_game(|c| {
-            if c.game == binding {
-                return None;
-            }
             let why = if binding.is_some() {
                 "the owner bound a game"
             } else {
                 "the owner cleared the game"
             };
-            let same_exe = matches!(
-                (&c.game, &binding),
-                (Some(old), Some(new)) if old.exe_matches(&new.exe_path)
-            );
-            if !same_exe {
-                if let Some(launch) = c.game_launch_exe.take() {
-                    tracing::info!(
-                        launch = %launch,
-                        "the launch exe chosen for the last game is forgotten: another game"
-                    );
-                }
-                if let Some(learned) = c.game_launch_learned.take() {
-                    tracing::info!(
-                        learned = %learned,
-                        "the launch exe learned for the last game is forgotten: another game"
-                    );
-                }
-            }
-            c.game = binding;
-            Some(why)
+            // The first game of the list (`Config::set_game`), the single-game keys with it.
+            c.set_game(binding).then_some(why)
         })
+    }
+
+    /// Add a game to the list (`Config::add_game`), in force and saved as [`Self::set_game_binding`];
+    /// its id, or why not. `accept` judges the list before and after the change, before anything
+    /// is in force: what the caller knows of the list that the config does not.
+    pub fn add_game(
+        &self,
+        binding: crate::game::GameBinding,
+        accept: ListCheck<'_>,
+    ) -> std::result::Result<String, crate::config::Refused> {
+        self.change_list("a game added", |c| c.add_game(binding), |_| true, accept)
+    }
+
+    /// Change the game with id `game` (`Config::edit_game`), as [`Self::add_game`]; whether
+    /// anything changed, or why not.
+    pub fn edit_game(
+        &self,
+        game: &str,
+        edit: crate::config::GameEdit,
+        accept: ListCheck<'_>,
+    ) -> std::result::Result<bool, crate::config::Refused> {
+        let what = edit.what();
+        self.change_list(
+            what,
+            |c| c.edit_game(game, edit),
+            |&changed| changed,
+            accept,
+        )
+    }
+
+    /// `change` of the game list, made on a copy and judged by `accept`, through
+    /// [`Self::change_game`] when `changed` says it changed anything; a refusal said at debug, and
+    /// nothing in force or saved. A failed save is logged there: the change is in force for this
+    /// run.
+    fn change_list<T>(
+        &self,
+        what: &'static str,
+        change: impl FnOnce(&mut Config) -> std::result::Result<T, crate::config::Refused>,
+        changed: fn(&T) -> bool,
+        accept: ListCheck<'_>,
+    ) -> std::result::Result<T, crate::config::Refused> {
+        let mut out = Err(crate::config::Refused::Other("not tried"));
+        let _ = self.change_game(|c| {
+            let mut next = c.clone();
+            out = change(&mut next).and_then(|t| accept(c, &next).map(|()| t));
+            let made = out.as_ref().is_ok_and(changed);
+            if made {
+                *c = next;
+            }
+            made.then_some(what)
+        });
+        if let Err(why) = &out {
+            tracing::debug!(?why, "game list: {what}: refused");
+        }
+        out
     }
 
     /// Apply `change` to config.json's game fields, decide every live session again with the result
@@ -1209,7 +1270,7 @@ impl AgentControl {
             tracing::debug!(
                 game_only = c.game_only,
                 for_guests = c.game_only_for_guests,
-                game = %c.game.as_ref().map_or("-", crate::game::GameBinding::shown_name),
+                game = %c.game().map_or("-", crate::game::GameBinding::shown_name),
                 "game-only setting unchanged"
             );
             return Ok(());
@@ -1217,19 +1278,26 @@ impl AgentControl {
         tracing::info!(
             game_only = c.game_only,
             for_guests = c.game_only_for_guests,
-            game = %c.game.as_ref().map_or("-", crate::game::GameBinding::shown_name),
-            exe = %c.game.as_ref().map_or("-", |g| g.exe_path.as_str()),
-            class = %c.game.as_ref().map_or("-", |g| g.window_class.as_str()),
+            game = %c.game().map_or("-", crate::game::GameBinding::shown_name),
+            exe = %c.game().map_or("-", |g| g.exe_path.as_str()),
+            class = %c.game().map_or("-", |g| g.window_class.as_str()),
             "game-only setting changed: {why}"
         );
         // Before the save: what the owner asked for is in force whether or not the disk takes it.
-        self.game_access
-            .set_policy(crate::game_access::GamePolicy::from_config(&c), why);
+        self.take_game_policy(&c, why);
         c.save().inspect_err(|e| {
             tracing::warn!(
                 "game-only setting not saved to config.json: {e:#}; in force until exit"
             );
         })
+    }
+
+    /// Put `config`'s game settings in force for the sessions (`crate::game_access::GameAccess::
+    /// set_policy`; `why`: what changed them) — the call every change of them makes. `config` is
+    /// [`Self::config`], held by the caller (the order: the config, then the game access).
+    pub fn take_game_policy(&self, config: &Config, why: &str) -> bool {
+        self.game_access
+            .set_policy(crate::game_access::GamePolicy::from_config(config), why)
     }
 
     /// The input driver is installed — the desktop app read it so (`why`): the window's
@@ -1324,6 +1392,9 @@ struct Session {
     /// How far the peer got and over which pair (`transport::PeerPath`): the path half of the
     /// session's `session_end.detail` when the agent ends it.
     path: Arc<transport::PeerPathCell>,
+    /// The session's places (`crate::places`), for the tests that look into a live session's.
+    #[cfg(test)]
+    places: Arc<crate::places::PlacesCell>,
 }
 
 /// The orchestrator's live sessions, by id. Whatever is still in it when it is dropped was never
@@ -2378,6 +2449,12 @@ pub struct Agent {
     /// The game helper's launch, for every session's heartbeat; see
     /// [`AgentControl::set_game_launching`].
     helper_launch: Arc<crate::game::HelperLaunch>,
+    /// Which window fills which slot of the game list, for the whole PC (`crate::game`); refreshed
+    /// only where places are on: by each session's places task with [`Self::window_source`].
+    window_table: Arc<crate::game::WindowTable>,
+    /// The window list for the table's refresh; `None` until a binary gives it
+    /// ([`Agent::with_window_source`]): no refresh.
+    window_source: Option<crate::game::WindowSourceFactory>,
     /// The connection journal (`crate::journal`): the desktop app's. `None` for the CLI, which
     /// keeps none.
     journal: Option<Arc<crate::journal::Journal>>,
@@ -2447,6 +2524,9 @@ pub struct Agent {
     /// How long a session's start waits for its blocking steps together — the encoder, the
     /// capture's start, the input's opening (`crate::offload::START_LIMIT`; shorter in tests).
     setup_limit: Duration,
+    /// Whether sessions are served places (`crate::places::PLACES_ENABLED`; a test turns it on to
+    /// drive the whole session with them).
+    places_enabled: bool,
     /// A new session's start is refused at once when this many jobs are stuck on the input
     /// driver or past their error bound ([`START_REFUSE_STUCK`]; changed in tests).
     start_refuse_stuck: usize,
@@ -2755,6 +2835,9 @@ impl Agent {
             pause_save: None,
             teardowns: Teardowns::default(),
             setup_limit: crate::offload::START_LIMIT,
+            places_enabled: crate::places::PLACES_ENABLED,
+            window_table: Arc::new(crate::game::WindowTable::new()),
+            window_source: None,
             // The counts it is compared with are process-wide, and the tests run in one process,
             // some with jobs stuck on purpose: there it is off unless a test sets it.
             start_refuse_stuck: if cfg!(test) {
@@ -4813,6 +4896,14 @@ impl Agent {
     #[cfg(test)]
     fn with_jitter(mut self, jitter: reconnect::Jitter) -> Self {
         self.jitter = jitter;
+        self
+    }
+
+    /// The window list the PC-wide window table is refreshed with where places are on
+    /// (`crate::game::WindowTable`); read on a blocking thread, never with places off.
+    #[must_use]
+    pub fn with_window_source(mut self, source: crate::game::WindowSourceFactory) -> Self {
+        self.window_source = Some(source);
         self
     }
 
@@ -9308,10 +9399,43 @@ impl Agent {
         let capture_mode = self
             .game_access
             .open_pinned(&session_id, viewer, &bindings, pin);
+        // The session's places (`crate::places`): a session that sees the whole screen starts on the
+        // primary, a game session on its game places, never a monitor (rules 1 and 4). The
+        // viewer's role is read for the line that says a viewer other than the owner moved to
+        // another monitor.
+        let places =
+            crate::places::PlacesCell::new(&session_id, self.places_enabled, capture_mode.clone())
+                .with_role(
+                    self.game_access
+                        .role_cell(&session_id)
+                        .unwrap_or_else(|| Arc::new(crate::game_access::RoleCell::not_owner())),
+                );
+        // Where places are on, the game places too: the PC-wide window table, and the game helper
+        // acting for the session once it is armed on a game slot.
+        let places = Arc::new(if self.places_enabled {
+            // Weak: the access keeps the session's cell (`set_places`) until the session ends.
+            let access = Arc::downgrade(&self.game_access);
+            places.with_games(crate::places::GamesSource {
+                table: self.window_table.clone(),
+                policy: Arc::new(move || {
+                    access
+                        .upgrade()
+                        .map(|a| a.policy().games)
+                        .unwrap_or_default()
+                }),
+                launch: self.helper_launch.clone(),
+            })
+        } else {
+            places
+        });
+        if places.enabled() {
+            self.game_access.set_places(&session_id, places.clone());
+        }
         let session_capture = crate::game::SessionCapture::new(
             self.backends.clone(),
             capture_mode.clone(),
             game_status.clone(),
+            places.clone(),
         );
         tracing::debug!(
             session = %session_id,
@@ -9530,10 +9654,12 @@ impl Agent {
 
         let stop = Arc::new(AtomicBool::new(false));
         // Where this session's input may go, event by event: the desktop, or while game-only applies
-        // to this session, the game's window alone (`crate::game_input`).
+        // to this session — or its place is a game's window — that window alone
+        // (`crate::game_input`).
         let input_scope = Arc::new(crate::game_input::InputScopeSource::new(
             capture_mode.clone(),
             game_status.clone(),
+            places.clone(),
         ));
         // A guest's presses, keys and text stop short of AFKLink's own windows: by the viewer's
         // role as decided for this session, kept current by every change of the roles.
@@ -9750,7 +9876,54 @@ impl Agent {
             session_id.clone(),
             summary.clone(),
             crate::secure_desktop::view(),
+            places.clone(),
         ));
+
+        // The session's places: the monitor list read every few seconds off the runtime while the
+        // session could have places, the switch's deadline, and the `pl` messages sent in order. Not
+        // started where places are off: nothing of places runs there.
+        if places.enabled() {
+            // The window table is refreshed by the same read, on its blocking thread, before the
+            // monitors: the games as the policy has them now.
+            let lister = match (
+                self.backends.list_monitors.clone(),
+                self.window_source.clone(),
+            ) {
+                (Some(monitors), Some(source)) => {
+                    let (table, access) = (self.window_table.clone(), self.game_access.clone());
+                    // One source for the task: its path cache and first-read lines last. Its lock
+                    // is its own, held across the read on the task's blocking thread only.
+                    let source = Mutex::new(source());
+                    Some(Arc::new(move || {
+                        // One read of the game list: the table and the session's offer from it.
+                        let games = access.policy().games;
+                        table.refresh(|| games.clone(), &mut **lock(&source));
+                        Ok(crate::places::Listed {
+                            monitors: monitors().map_err(|e| format!("{e:#}")),
+                            games,
+                        })
+                    }) as crate::places::PlacesLister)
+                }
+                (monitors, _) => monitors.map(|monitors| {
+                    Arc::new(move || monitors().map(crate::places::Listed::from))
+                        as crate::places::PlacesLister
+                }),
+            };
+            // The PC's other windows for `wl` (rule 8): a source of the task's own, enumerated only
+            // while the cell asks (a screen session's query or picks).
+            let windows = self.window_source.clone().map(|source| {
+                let source = Mutex::new(source());
+                Arc::new(move || lock(&source).other_windows()) as crate::places::WindowsLister
+            });
+            tokio::spawn(crate::places::places_task(
+                places.clone(),
+                lister,
+                windows,
+                peer.control_tx.clone(),
+                stop.clone(),
+                session_id.clone(),
+            ));
+        }
 
         // Cursor reports: where the PC's cursor is, for the viewer's trackpad marker, with the
         // highest numbered relative move the event task below has handed to the injector — held
@@ -9763,6 +9936,7 @@ impl Agent {
             stop.clone(),
             rel_ack.clone(),
             Some(input_scope.clone()),
+            Some(places.clone()),
             session_id.clone(),
         ));
 
@@ -9837,6 +10011,9 @@ impl Agent {
             // where its `vv` report arrives. See `afklink_transport::ViewerPlayout`.
             let playout_tx = peer.control_tx.clone();
             let sid = session_id.clone();
+            // The session's places: the viewer's `pls` and `plq`, the gate on input during a switch,
+            // and the list once `input` opens (`crate::places`).
+            let places = places.clone();
             // Device keys: the `ks` for the viewer once its `input` channel opens (spec §3.7).
             let mut ks = self.keyed.get(&session_id).and_then(|k| k.ks.clone());
             let ks_tx = peer.control_tx.clone();
@@ -9902,12 +10079,22 @@ impl Agent {
                         tracing::debug!(session = %sid, "input silence expired: releasing held input");
                         input.release_all();
                     }
-                    let ev = match tokio::time::timeout(
-                        silence.remaining(Instant::now()),
-                        events.recv(),
-                    )
-                    .await
-                    {
+                    // The active place changes, or a select that waited is carried out
+                    // (`crate::places`): everything held is released, as on a select accepted here.
+                    if places.take_release() {
+                        tracing::debug!(session = %sid, "places: a switch began; releasing held input");
+                        silence.disarm();
+                        input.release_all();
+                    }
+                    let next = tokio::select! {
+                        got = tokio::time::timeout(
+                            silence.remaining(Instant::now()),
+                            events.recv(),
+                        ) => got,
+                        // Checked at the top of the loop.
+                        () = places.release_wanted().notified() => continue,
+                    };
+                    let ev = match next {
                         Ok(Some(ev)) => ev,
                         // Channel closed without the peer's own last word: it is gone all the same.
                         Ok(None) => {
@@ -9937,8 +10124,29 @@ impl Agent {
                             if let Ok(s) = std::str::from_utf8(&bytes) {
                                 let parsed = InputMessage::parse(s);
                                 let now = Instant::now();
+                                // One gate: the backlog's drain, then a switch of monitors in
+                                // progress (`crate::places`, rule 6b). The same read says where
+                                // the message is mapped (the active monitor when it is not the
+                                // primary), so it is never mapped with a place it was not sent for.
+                                let mut admitted = crate::places::InputTarget::Desktop;
                                 let admit = match &parsed {
-                                    Ok(m) => drain.admit(now, m, &sid),
+                                    Ok(m) => match drain.admit(now, m, &sid) {
+                                        crate::input_drain::Admit::Pass => {
+                                            match places.input_target(m) {
+                                                crate::places::InputTarget::Discard => {
+                                                    crate::input_drain::Admit::Switching
+                                                }
+                                                // The place it was admitted for goes on
+                                                // with it: the monitor's rectangle, or a
+                                                // game's window (never the desktop).
+                                                target => {
+                                                    admitted = target;
+                                                    crate::input_drain::Admit::Pass
+                                                }
+                                            }
+                                        }
+                                        admit => admit,
+                                    },
                                     Err(_) => crate::input_drain::Admit::Pass,
                                 };
                                 match parsed {
@@ -9953,6 +10161,37 @@ impl Agent {
                                             rel_ack.note(s);
                                         }
                                         tally.drained();
+                                    }
+                                    // A switch of monitors is in progress: input that would inject
+                                    // is discarded until its answer (counted there, one line per
+                                    // switch). A numbered move is acknowledged as one dropped, so
+                                    // the viewer's marker lets go of it. No evidence of anything.
+                                    Ok(ie) if admit == crate::input_drain::Admit::Switching => {
+                                        tally.rhythm.note(now);
+                                        if let InputMessage::Rel { s: Some(s), .. } = ie {
+                                            rel_ack.note(s);
+                                        }
+                                    }
+                                    // The viewer chose a place (`crate::places`; each one said at
+                                    // trace there, counted in the input line). Accepted, every
+                                    // input held is released here, through the session's input —
+                                    // the gate is already closed, so nothing lands after it.
+                                    Ok(InputMessage::PlaceSelect { id, s }) => {
+                                        tally.places();
+                                        if places.select(&id, s, now)
+                                            == crate::places::Selected::Accepted
+                                        {
+                                            silence.disarm();
+                                            input.release_all();
+                                        }
+                                    }
+                                    Ok(InputMessage::PlacesQuery) => {
+                                        tally.places();
+                                        places.query();
+                                    }
+                                    Ok(InputMessage::WindowListQuery { s }) => {
+                                        tally.places();
+                                        places.window_query(s, now);
                                     }
                                     // Not an input event: the viewer is saying how much a pixel
                                     // is worth. Handled here rather than passed to the injector,
@@ -10117,7 +10356,8 @@ impl Agent {
                                         // As it arrived, before an injection that may block.
                                         tally.rhythm.note(Instant::now());
                                         match deliver_input(
-                                            &input, &ie, &mut tally, &counters, &rel_ack, &sid,
+                                            &input, &ie, admitted, &mut tally, &counters, &rel_ack,
+                                            &sid,
                                         ) {
                                             Delivered::SessionEnded => {
                                                 break transport::PeerEnd::Closed
@@ -10149,23 +10389,28 @@ impl Agent {
                                 tally.malformed(&sid, bytes.len(), "not UTF-8");
                             }
                         }
-                        PeerEvent::InputChannelOpen => match ks.take() {
-                            Some(message) => {
-                                match ks_tx.try_send(PeerControl::SendReliable(vec![message])) {
-                                    Ok(()) => {
-                                        tracing::debug!(session = %sid, "device keys: ks sent on the input channel")
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(session = %sid, "device keys: ks not sent: {e}")
+                        PeerEvent::InputChannelOpen => {
+                            match ks.take() {
+                                Some(message) => {
+                                    match ks_tx.try_send(PeerControl::SendReliable(vec![message])) {
+                                        Ok(()) => {
+                                            tracing::debug!(session = %sid, "device keys: ks sent on the input channel")
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(session = %sid, "device keys: ks not sent: {e}")
+                                        }
                                     }
                                 }
+                                None => {
+                                    tracing::trace!(session = %sid, "input channel open; no ks for this session")
+                                }
                             }
-                            None => {
-                                tracing::trace!(session = %sid, "input channel open; no ks for this session")
-                            }
-                        },
+                            // The places list goes once now, when this session has places.
+                            places.input_opened();
+                        }
                         PeerEvent::InputChannelClosed => {
                             tracing::debug!(session = %sid, "input channel closed: releasing held input");
+                            places.input_closed();
                             input.release_all();
                         }
                         // Trace: the peer logs every viewer keyframe request (throttled) and every
@@ -10439,6 +10684,8 @@ impl Agent {
                 reach_start,
                 capture_mode,
                 path: peer.path,
+                #[cfg(test)]
+                places,
             },
         );
     }
@@ -10878,6 +11125,7 @@ async fn heartbeat_task(
     sid: String,
     summary: Arc<crate::summary::SessionSummary>,
     mut secure: crate::secure_desktop::View,
+    places: Arc<crate::places::PlacesCell>,
 ) {
     use crate::pipeline::{cause_str, BusyVerdict};
     use afklink_protocol::{AgentDataMessage, GameHeartbeat, PipelineCause, PipelineState};
@@ -10897,8 +11145,10 @@ async fn heartbeat_task(
         (bool, bool),
         bool,
         Option<afklink_protocol::SecureDesktopKind>,
+        Option<u32>,
     );
     let mut last: Option<Summary> = None;
+    let mut last_ps: Option<afklink_protocol::PlaceStates> = None;
     let mut stuck = false;
     let mut fatal_sent = false;
     // A fatal verdict is acted on only once the same stuck call has been seen fatal for a whole
@@ -10917,6 +11167,8 @@ async fn heartbeat_task(
             () = bg.changed().notified() => {}
             // And the PC's input leaving the ordinary desktop or coming back (`crate::secure_desktop`).
             () = secure.changed() => {}
+            // And the session's places: served or withdrawn, a new revision, another active place.
+            () = places.beat().notified() => {}
         }
         if stop.load(Ordering::SeqCst) {
             tracing::debug!(sent = seq, "heartbeat stopped: the session is ending");
@@ -10935,9 +11187,14 @@ async fn heartbeat_task(
         // «Only the game window»: the window's state and picture size; absent outside the mode. With
         // the window absent or starting, whether the game helper launched it and waits for it — the
         // viewer's «Игра запускается» rather than «Игра не запущена».
-        hb.game = game
-            .heartbeat()
-            .map(|g| g.with_launching(launch.is_launching()));
+        // With game places, the state of each offered slot that is not open (`ps`), each by its
+        // own game's launch, and the launch on the active slot — so the legacy `game.launching`
+        // follows the active slot's game; without places, the first game's.
+        let states = places.states(&launch.launches());
+        let launching = states
+            .as_ref()
+            .map_or_else(|| launch.is_launching(), |(_, on_slot)| *on_slot);
+        hb.game = game.heartbeat().map(|g| g.with_launching(launching));
         // «Нужен драйвер на ПК» on the phone: the driver missing where it could be installed, and
         // the viewer's presses dropped by an administrator's window for want of it.
         // Off the worker (`block_in_place`): the read takes the input driver's slot lock, which the
@@ -10950,6 +11207,20 @@ async fn heartbeat_task(
         // The pipeline's own fields stay as they are — `ok` and `still` — and the viewer shows its
         // status over the frozen picture (`crate::secure_desktop`).
         hb.secure_desktop = secure.take();
+        // The session's places (`crate::places`): the revision while this viewer is served them —
+        // decided afresh now, so a guest put in game-only mode loses them in this very heartbeat
+        // (rules 1 and 2). Absent otherwise, as from an agent before places.
+        let placed = places.heartbeat();
+        hb.pl = placed;
+        hb.ps = placed
+            .and(states.map(|(ps, _)| ps))
+            .filter(|ps| !ps.is_empty());
+        // Why the active window place gets no input, from the same status as the legacy `game`.
+        hb.input_held = placed.and_then(|_| places.input_held(hb.game.as_ref(), &game));
+        if hb.ps != last_ps {
+            tracing::debug!(ps = ?hb.ps, "heartbeat: the places' states changed");
+            last_ps.clone_from(&hb.ps);
+        }
         // The same reading for the session's summary: the driver it had, the presses blocked.
         summary.note_reach(&input);
         seq += 1;
@@ -11022,9 +11293,10 @@ async fn heartbeat_task(
             (hb.no_driver, hb.input_blocked),
             hb.bg_hold,
             hb.secure_desktop,
+            placed,
         );
         let opt = |v: Option<u64>| v.map_or_else(|| "-".to_string(), |v| v.to_string());
-        if last != Some(summary) {
+        if last.as_ref() != Some(&summary) {
             last = Some(summary);
             tracing::debug!(
                 seq = hb.seq,
@@ -11051,6 +11323,7 @@ async fn heartbeat_task(
                 secure_desktop = hb
                     .secure_desktop
                     .map_or("-", afklink_protocol::SecureDesktopKind::as_str),
+                pl = ?hb.pl,
                 "heartbeat changed"
             );
         } else {
@@ -11371,6 +11644,8 @@ struct InputTally {
     held_back: u64,
     /// Input dropped as part of a backlog the network released at once (`crate::input_drain`).
     drained: u64,
+    /// The viewer's `pls` and `plq` (`crate::places`, each one said at trace there).
+    places: u64,
     first_failure_logged: bool,
     first_malformed_logged: bool,
     first_oversized_logged: bool,
@@ -11434,6 +11709,7 @@ enum Delivered {
 fn deliver_input(
     input: &InputSession,
     ie: &InputMessage,
+    admitted: crate::places::InputTarget,
     tally: &mut InputTally,
     counters: &SessionCounters,
     rel_ack: &crate::cursor_report::RelAck,
@@ -11446,7 +11722,7 @@ fn deliver_input(
     if input.hotkey_held_back(ie) {
         return Delivered::HeldBack;
     }
-    match input.inject(ie) {
+    match input.inject_to(ie, admitted) {
         Ok(true) => {
             tally.note_injected(ie);
             counters.input.count(ie);
@@ -11619,6 +11895,12 @@ impl InputTally {
         self.drained += 1;
     }
 
+    /// A `pls` or a `plq`: counted here, said at trace by the session's places.
+    fn places(&mut self) {
+        self.touch();
+        self.places += 1;
+    }
+
     /// Write the window's line if it is due. Called on every turn of the event loop, which turns
     /// at least every `afklink_protocol::INPUT_SILENCE_RELEASE_MS`.
     fn flush_if_due(&mut self, now: Instant, sid: &str) {
@@ -11645,6 +11927,7 @@ impl InputTally {
             + self.text_too_long
             + self.held_back
             + self.drained
+            + self.places
             > 0
         {
             let k = self.kinds;
@@ -11666,6 +11949,7 @@ impl InputTally {
                 text_too_long = self.text_too_long,
                 held_back = self.held_back,
                 drained = self.drained,
+                places = self.places,
                 burst_50ms,
                 gap_max_ms,
                 "input"
@@ -11679,6 +11963,7 @@ impl InputTally {
         self.text_too_long = 0;
         self.held_back = 0;
         self.drained = 0;
+        self.places = 0;
     }
 }
 
@@ -13752,6 +14037,8 @@ fn encode_loop(
         match result {
             Ok(Some(ef)) => {
                 sup.encode_ok(Instant::now(), true);
+                // A switch of monitors answers once its new capture's keyframe is here.
+                sup.place_frame_encoded(Instant::now(), Some(ef.is_keyframe));
                 count += 1;
                 counters.frames_encoded.fetch_add(1, Ordering::Relaxed);
                 counters
@@ -13883,6 +14170,7 @@ fn encode_loop(
             // frames the viewer does not see, so it is counted rather than ignored.
             Ok(None) => {
                 sup.encode_ok(Instant::now(), false);
+                sup.place_frame_encoded(Instant::now(), None);
                 counters
                     .frames_skipped_encoder
                     .fetch_add(1, Ordering::Relaxed);
@@ -14319,7 +14607,8 @@ mod tests {
         let identity =
             Identity::load_or_create_at(base.join("identity.json")).expect("test identity");
         let backends = Backends {
-            make_capturer: Box::new(|| Err(anyhow::anyhow!("no capturer in test"))),
+            make_capturer: Box::new(|_| Err(anyhow::anyhow!("no capturer in test"))),
+            list_monitors: None,
             make_game_capturer: Box::new(|_| Err(anyhow::anyhow!("no game capturer in test"))),
             make_encoder: Box::new(|| Err(anyhow::anyhow!("no encoder in test"))),
             injector: Arc::new(NoopInjector),
@@ -15631,7 +15920,15 @@ mod tests {
 
         desk.place(Some(7), Some(7));
         assert_eq!(
-            deliver_input(&input, &key(1), &mut tally, &counters, &rel_ack, "s"),
+            deliver_input(
+                &input,
+                &key(1),
+                crate::places::InputTarget::Desktop,
+                &mut tally,
+                &counters,
+                &rel_ack,
+                "s"
+            ),
             Delivered::Injected
         );
         assert_eq!((tally.injected, tally.held_back), (1, 0));
@@ -15639,7 +15936,15 @@ mod tests {
         desk.place(Some(me), Some(me));
         for e in [key(1), InputMessage::Down { b: 0 }] {
             assert_eq!(
-                deliver_input(&input, &e, &mut tally, &counters, &rel_ack, "s"),
+                deliver_input(
+                    &input,
+                    &e,
+                    crate::places::InputTarget::Desktop,
+                    &mut tally,
+                    &counters,
+                    &rel_ack,
+                    "s"
+                ),
                 Delivered::HeldBack,
                 "{e:?}"
             );
@@ -15658,6 +15963,7 @@ mod tests {
             deliver_input(
                 &input,
                 &InputMessage::Move { x: 0.5, y: 0.5 },
+                crate::places::InputTarget::Desktop,
                 &mut tally,
                 &counters,
                 &rel_ack,
@@ -15669,9 +15975,135 @@ mod tests {
         input.close();
         desk.place(Some(7), Some(7));
         assert_eq!(
-            deliver_input(&input, &key(1), &mut tally, &counters, &rel_ack, "s"),
+            deliver_input(
+                &input,
+                &key(1),
+                crate::places::InputTarget::Desktop,
+                &mut tally,
+                &counters,
+                &rel_ack,
+                "s"
+            ),
             Delivered::SessionEnded
         );
+    }
+
+    /// A screen session on a picked window whose kind turns to game: an event delivered through
+    /// the event task's last step after the change — before the capture takes the game kind, the
+    /// gate open or not — is handed over in a scope without the picked window.
+    #[test]
+    fn input_after_a_change_to_game_never_reaches_the_picked_window() {
+        use crate::game::{
+            CaptureGeometry, CaptureMode, CaptureModeCell, GameStatus, OtherWindow, OtherWindows,
+        };
+        use crate::places::{InputTarget, MonitorFacts, PlacesCell, Selected};
+        use crate::traits::{InputInjector, InputScope};
+        #[derive(Default)]
+        struct Scopes(Mutex<Vec<InputScope>>);
+        impl InputInjector for Scopes {
+            fn inject(&self, _: &InputMessage) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn inject_scoped(&self, _: &InputMessage, scope: &InputScope) -> anyhow::Result<()> {
+                lock(&self.0).push(*scope);
+                Ok(())
+            }
+            fn release_all(&self) {}
+        }
+        let modes = Arc::new(CaptureModeCell::new(CaptureMode::Monitor));
+        let places = Arc::new(PlacesCell::new("s", true, modes.clone()));
+        let status = Arc::new(GameStatus::new());
+        let scope = Arc::new(crate::game_input::InputScopeSource::new(
+            modes.clone(),
+            status.clone(),
+            places.clone(),
+        ));
+        let injector = Arc::new(Scopes::default());
+        let input = InputSession::with_scope(injector.clone(), scope);
+        let t0 = Instant::now();
+        let carry_out = |at: Instant| {
+            let gen = places.generation();
+            places.first_frame(gen, at);
+            places.keyframe_encoded(gen, true, at);
+        };
+        let primary = MonitorFacts {
+            id: "1a90f3e5aa00aa00aa00aa00aa00aa00".into(),
+            id_stable: true,
+            number: 1,
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+            primary: true,
+        };
+        places.set_list(Ok(vec![primary]), t0);
+        carry_out(t0);
+        places.input_opened();
+        let window = OtherWindow {
+            hwnd: 0x500,
+            pid: 50,
+            title: "a".into(),
+            exe_name: "notepad.exe".into(),
+            w: 800,
+            h: 600,
+            minimized: false,
+        };
+        places.window_query(1, t0);
+        places.set_windows(
+            Ok(OtherWindows {
+                listed: vec![window],
+                alive: vec![(0x500, 50)],
+            }),
+            t0,
+        );
+        let token = places.take_window_lists()[0].list[0].id.clone();
+        assert_eq!(places.select(&token, 1, t0), Selected::Accepted);
+        status.set_state(afklink_protocol::GameWindowState::Shown);
+        assert!(status.show_window(0x500, 50, crate::game::WindowOf::Pick));
+        status.set_geometry(CaptureGeometry {
+            hwnd: 0x500,
+            client: crate::game::ScreenRect {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            },
+            source: (800, 600),
+        });
+        carry_out(t0 + Duration::from_millis(10));
+        let (mut tally, counters) = (InputTally::default(), SessionCounters::default());
+        let rel_ack = crate::cursor_report::RelAck::new();
+        let key = InputMessage::Key {
+            d: 1,
+            code: "KeyW".into(),
+            key: None,
+            mods: None,
+            src: None,
+        };
+        let mut deliver =
+            |admitted| deliver_input(&input, &key, admitted, &mut tally, &counters, &rel_ack, "s");
+        assert_eq!(deliver(InputTarget::Window), Delivered::Injected);
+        let picked = |s: &InputScope| s.game_window().map(|w| w.hwnd) == Some(0x500);
+        assert!(picked(&lock(&injector.0)[0]), "on the pick: its window");
+
+        modes.set(
+            CaptureMode::GameWindow { binding: None },
+            "test: «Только игра» on",
+        );
+        // The cell's own verdict, then the hold's ordering: the gate open again after its switch
+        // failed, the capture not yet replaced.
+        let switch_failed = t0 + crate::places::SWITCH_WITHIN + Duration::from_millis(50);
+        for at in [t0 + Duration::from_millis(20), switch_failed] {
+            places.tick(at);
+            for admitted in [places.input_target(&key), InputTarget::Window] {
+                if admitted != InputTarget::Discard {
+                    deliver(admitted);
+                }
+            }
+        }
+        let handed = lock(&injector.0).clone();
+        assert!(handed.len() > 1, "{handed:?}");
+        assert!(!handed[1..].iter().any(picked), "{handed:?}");
     }
 
     /// Who is gone and who is new between two lists, by id — a rename or a new role is neither.
@@ -16119,6 +16551,8 @@ mod tests {
         viewer_kf: Arc<crate::keyframe_window::ViewerAsks>,
         /// The NACKs the peer counts live (`Peer::nacks_received`), as the transport moves them.
         nacks: Arc<AtomicU64>,
+        /// The session's places (off unless the rig was made with them on).
+        places: Arc<crate::places::PlacesCell>,
     }
 
     fn loop_rig_with(
@@ -16127,11 +16561,23 @@ mod tests {
         backends: Arc<Backends>,
         mode: crate::game::CaptureMode,
     ) -> (LoopRig, LoopExtras) {
+        loop_rig_places(capture, encode, backends, mode, false)
+    }
+
+    /// [`loop_rig_with`], with the session's places on (`places_on`) or off.
+    fn loop_rig_places(
+        capture: Arc<Mutex<crate::pipeline::fakes::CaptureWorld>>,
+        encode: Arc<Mutex<crate::pipeline::fakes::EncoderWorld>>,
+        backends: Arc<Backends>,
+        mode: crate::game::CaptureMode,
+        places_on: bool,
+    ) -> (LoopRig, LoopExtras) {
         let target = Arc::new(crate::quality::QualityTarget::default());
         // A budget, so the frame dropper has a rate to hold and five-byte frames never trip it.
         target.set_target_kbps(4_000);
         let (frame_tx, frame_rx) = std::sync::mpsc::channel();
-        let (source, modes, game) = crate::pipeline::fakes::session_capture(backends.clone(), mode);
+        let (source, modes, game, places) =
+            crate::pipeline::fakes::session_capture_with_places(backends.clone(), mode, places_on);
         let mut first = source.make().expect("capturer");
         first
             .start(frame_tx.clone(), target.clone())
@@ -16194,6 +16640,7 @@ mod tests {
                 pending_kf,
                 viewer_kf,
                 nacks,
+                places,
             },
         )
     }
@@ -16244,6 +16691,97 @@ mod tests {
         ) {
             self.health.state()
         }
+    }
+
+    /// A `kf` while a switch of monitors is in progress makes no keyframe of the old monitor, through
+    /// the real encode loop: the old capture's frames are refused from the acceptance, the flag waits,
+    /// and the first frame the peer gets after the select is the new monitor's, a keyframe.
+    #[test]
+    fn a_keyframe_asked_during_a_switch_is_never_one_of_the_old_monitor() {
+        use crate::pipeline::fakes::{fake_backends, test_frame, CaptureWorld, EncoderWorld};
+        use crate::places::{MonitorChoice, MonitorFacts, Selected};
+        const LEFT: &str = "7d31c0a2bb00bb00bb00bb00bb00bb00";
+        let capture = Arc::new(Mutex::new(CaptureWorld::default()));
+        let encode = Arc::new(Mutex::new(EncoderWorld::default()));
+        let backends = fake_backends(&capture, &encode);
+        let (mut r, x) = loop_rig_places(
+            capture,
+            encode,
+            backends,
+            crate::game::CaptureMode::Monitor,
+            true,
+        );
+        let m = |id: &str, number, xpos, primary| MonitorFacts {
+            id: id.into(),
+            id_stable: true,
+            number,
+            x: xpos,
+            y: 0,
+            w: 1920,
+            h: 1080,
+            primary,
+        };
+        x.places.set_list(
+            Ok(vec![
+                m(LEFT, 2, -1920, false),
+                m("1a90f3e5aa00aa00aa00aa00aa00aa00", 1, 0, true),
+            ]),
+            Instant::now(),
+        );
+        // A frame of the capture running now, marked `mark` (its first byte, which the fake
+        // encoder carries into the sample), sent only while it is the one showing `on`: the world's
+        // lock keeps it from being stopped meanwhile, as a real capture's frames stop with it.
+        let send_on = |r: &LoopRig, on: &MonitorChoice, mark: u8| -> bool {
+            let w = lock(&r.capture);
+            match (&w.showing, &w.sink) {
+                (Some(showing), Some(sink)) if showing == on => {
+                    let mut frame = test_frame();
+                    frame.data[0] = mark;
+                    let _ = sink.send(frame);
+                    true
+                }
+                _ => false,
+            }
+        };
+        for _ in 0..3 {
+            assert!(send_on(&r, &MonitorChoice::Primary, 1));
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        r.wait_samples(3);
+        let before = r.samples.len();
+        let mut stamped = Vec::new();
+
+        assert_eq!(x.places.select(LEFT, 1, Instant::now()), Selected::Accepted);
+        x.pending_kf.store(true, Ordering::SeqCst);
+        // The old monitor goes on delivering until the supervisor stops it.
+        let left = MonitorChoice::Monitor(LEFT.into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&r.capture).showing.as_ref() != Some(&left) {
+            assert!(Instant::now() < deadline, "the capture never moved");
+            send_on(&r, &MonitorChoice::Primary, 1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The new monitor's frames, until the peer has one.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stamped.len() < 2 {
+            assert!(Instant::now() < deadline, "no frame of the new monitor");
+            send_on(&r, &left, 2);
+            std::thread::sleep(Duration::from_millis(15));
+            while let Ok(sample) = r.media.try_recv() {
+                stamped.push((sample.data.last().copied().unwrap_or(0), sample.is_keyframe));
+            }
+        }
+        r.stop.store(true, Ordering::SeqCst);
+        assert_eq!(r.samples.len(), before, "nothing read past the select here");
+        assert!(
+            stamped.iter().all(|(mark, _)| *mark == 2),
+            "a frame of the old monitor reached the peer after the select: {stamped:?}"
+        );
+        assert_eq!(
+            stamped[0],
+            (2, true),
+            "the first frame after the select is the new monitor's keyframe"
+        );
     }
 
     /// The blind spot, end to end: the capture thread dies mid-session, then the encoder breaks,
@@ -16514,6 +17052,11 @@ mod tests {
         hb
     }
 
+    /// A session's places that are off, for the heartbeat's tests about something else.
+    fn no_places() -> Arc<crate::places::PlacesCell> {
+        Arc::new(crate::places::PlacesCell::disabled("s1"))
+    }
+
     /// A heartbeat's reach monitor over an injector that knows nothing (the trait's default).
     fn no_reach() -> Arc<crate::input_reach::ReachMonitor> {
         Arc::new(crate::input_reach::ReachMonitor::new(
@@ -16568,6 +17111,7 @@ mod tests {
             "s1".into(),
             test_summary(),
             crate::secure_desktop::View::detached(),
+            no_places(),
         ));
         let first = next_heartbeat(&mut control, Duration::from_millis(500)).await;
         assert!(first.vis_ok && !first.bg_hold, "{first:?}");
@@ -16623,6 +17167,7 @@ mod tests {
             "s1".into(),
             test_summary(),
             secure.view(),
+            no_places(),
         ));
         let first = next_heartbeat(&mut control, Duration::from_millis(500)).await;
         assert_eq!(first.secure_desktop, None, "{first:?}");
@@ -16674,6 +17219,7 @@ mod tests {
             "s1".into(),
             test_summary(),
             crate::secure_desktop::View::detached(),
+            no_places(),
         ));
 
         let first = next_heartbeat(&mut control, Duration::from_millis(500)).await;
@@ -16733,6 +17279,7 @@ mod tests {
             "s1".into(),
             test_summary(),
             crate::secure_desktop::View::detached(),
+            no_places(),
         ));
 
         let first = next_heartbeat(&mut control, Duration::from_millis(500)).await;
@@ -16783,6 +17330,7 @@ mod tests {
             "s1".into(),
             test_summary(),
             crate::secure_desktop::View::detached(),
+            no_places(),
         ));
 
         let first = next_heartbeat(&mut control, Duration::from_millis(500)).await;
@@ -16851,6 +17399,7 @@ mod tests {
             "s1".into(),
             test_summary(),
             crate::secure_desktop::View::detached(),
+            no_places(),
         ));
 
         // Outside the game mode the launch says nothing: there is no `game` to carry it.
@@ -16876,6 +17425,10 @@ mod tests {
         launch.set(false, "test: the start failed");
         let over = next_heartbeat(&mut control, Duration::from_millis(300)).await;
         assert!(!over.game.expect("game").launching);
+        // Without places only the first game's launch is said: another game's is not.
+        launch.set_at(1, crate::game::GameLaunch::Pending, "test: game 2");
+        let other = next_heartbeat(&mut control, Duration::from_millis(300)).await;
+        assert!(!other.game.expect("game").launching);
 
         // The window up while the helper still says it launches: nothing about a launch.
         launch.set(true, "test: launched again");
@@ -16930,6 +17483,7 @@ mod tests {
             "s1".into(),
             test_summary(),
             crate::secure_desktop::View::detached(),
+            no_places(),
         ));
 
         let first = next_heartbeat(&mut control, Duration::from_millis(500)).await;
@@ -16989,7 +17543,8 @@ mod tests {
         );
         let config = Config::load_or_create_at(path).expect("reloads");
         let backends = Backends {
-            make_capturer: Box::new(|| Err(anyhow::anyhow!("no capturer in test"))),
+            make_capturer: Box::new(|_| Err(anyhow::anyhow!("no capturer in test"))),
+            list_monitors: None,
             make_game_capturer: Box::new(|_| Err(anyhow::anyhow!("no game capturer in test"))),
             make_encoder: Box::new(|| Err(anyhow::anyhow!("no encoder in test"))),
             injector: Arc::new(NoopInjector),
@@ -17026,12 +17581,13 @@ mod tests {
             let world = world.clone();
             let monitor_made = monitor_made.clone();
             Arc::new(Backends {
-                make_capturer: Box::new(move || {
+                make_capturer: Box::new(move |_| {
                     monitor_made.fetch_add(1, Ordering::SeqCst);
                     Err(anyhow::anyhow!(
                         "the monitor must not be captured in game mode"
                     ))
                 }),
+                list_monitors: None,
                 make_game_capturer: Box::new(move |request| {
                     Ok(Box::new(crate::game::GameCapturer::new(
                         request,
@@ -17230,7 +17786,7 @@ mod tests {
         let path = lock(&control.config).path().expect("a file").to_path_buf();
         let saved = Config::load_or_create_at(path).expect("reloads");
         assert!(saved.game_only);
-        assert_eq!(saved.game.as_ref(), Some(&game));
+        assert_eq!(saved.game(), Some(&game));
 
         control.set_game_only(false).expect("saved");
         assert_eq!(session.current().0, crate::game::CaptureMode::Monitor);
@@ -17349,17 +17905,17 @@ mod tests {
         let (_agent, control) = test_agent(None);
         let game = crate::game::fakes::binding();
         control.set_game_binding(Some(game.clone())).expect("saved");
-        lock(&control.config).game_launch_exe = Some(r"D:\Games\Launcher.exe".into());
+        lock(&control.config).set_game_launch_exe(Some(r"D:\Games\Launcher.exe".into()));
         // The same exe, another of its windows' classes: the same game.
         let other_class = crate::game::GameBinding::new(&game.exe_path, "AnotherClass");
         control.set_game_binding(Some(other_class)).expect("saved");
-        assert!(lock(&control.config).game_launch_exe.is_some());
+        assert!(lock(&control.config).game_launch_exe().is_some());
         let other = crate::game::GameBinding::new(r"C:\Other\game.exe", "Window");
         control.set_game_binding(Some(other)).expect("saved");
-        assert_eq!(lock(&control.config).game_launch_exe, None);
-        lock(&control.config).game_launch_exe = Some(r"C:\Other\run.exe".into());
+        assert_eq!(lock(&control.config).game_launch_exe(), None);
+        lock(&control.config).set_game_launch_exe(Some(r"C:\Other\run.exe".into()));
         control.set_game_binding(None).expect("saved");
-        assert_eq!(lock(&control.config).game_launch_exe, None);
+        assert_eq!(lock(&control.config).game_launch_exe(), None);
     }
 
     /// The launch exe learned from the game's parent process goes with its game too: kept for the
@@ -17369,26 +17925,26 @@ mod tests {
         let (_agent, control) = test_agent(None);
         let game = crate::game::fakes::binding();
         control.set_game_binding(Some(game.clone())).expect("saved");
-        lock(&control.config).game_launch_learned = Some(r"D:\Games\Launcher.exe".into());
+        lock(&control.config).set_game_launch_learned(Some(r"D:\Games\Launcher.exe".into()));
         let other_class = crate::game::GameBinding::new(&game.exe_path, "AnotherClass");
         control.set_game_binding(Some(other_class)).expect("saved");
         assert_eq!(
-            lock(&control.config).game_launch_learned.as_deref(),
+            lock(&control.config).game_launch_learned(),
             Some(r"D:\Games\Launcher.exe")
         );
         let other = crate::game::GameBinding::new(r"C:\Other\game.exe", "Window");
         control.set_game_binding(Some(other)).expect("saved");
-        assert_eq!(lock(&control.config).game_launch_learned, None);
+        assert_eq!(lock(&control.config).game_launch_learned(), None);
         {
             let mut config = lock(&control.config);
-            config.game_launch_learned = Some(r"C:\Other\launcher.exe".into());
-            config.game_launch_exe = Some(r"C:\Other\run.exe".into());
+            config.set_game_launch_learned(Some(r"C:\Other\launcher.exe".into()));
+            config.set_game_launch_exe(Some(r"C:\Other\run.exe".into()));
         }
         control.set_game_binding(None).expect("saved");
         let config = lock(&control.config);
         assert_eq!(
-            (&config.game_launch_learned, &config.game_launch_exe),
-            (&None, &None)
+            (config.game_launch_learned(), config.game_launch_exe()),
+            (None, None)
         );
     }
 
@@ -17900,7 +18456,8 @@ mod tests {
             Identity::load_or_create_at(path.with_file_name("identity.json")).expect("identity"),
         );
         let backends = Backends {
-            make_capturer: Box::new(|| Err(anyhow::anyhow!("no capturer in test"))),
+            make_capturer: Box::new(|_| Err(anyhow::anyhow!("no capturer in test"))),
+            list_monitors: None,
             make_game_capturer: Box::new(|_| Err(anyhow::anyhow!("no game capturer in test"))),
             make_encoder: Box::new(|| Err(anyhow::anyhow!("no encoder in test"))),
             injector: Arc::new(NoopInjector),
@@ -18066,6 +18623,7 @@ mod tests {
                 reach_start: crate::traits::InputReach::default(),
                 capture_mode,
                 path: Arc::new(transport::PeerPathCell::default()),
+                places: Arc::new(crate::places::PlacesCell::disabled(id)),
             },
         );
         lock(&agent.state).sessions.push(SessionInfo {
@@ -18441,7 +18999,7 @@ mod tests {
             crate::game_access::GamePolicy {
                 game_only: true,
                 for_guests: false,
-                binding: None,
+                games: Vec::new(),
             },
             "test: game-only on",
         );
@@ -21872,13 +22430,14 @@ mod tests {
         let made_from = script.clone();
         let encoder_script = script.clone();
         let backends = Backends {
-            make_capturer: Box::new(move || {
+            make_capturer: Box::new(move |_| {
                 Ok(Box::new(ScriptedCapturer {
                     script: made_from.clone(),
                     stop_gate: None,
                     running: false,
                 }) as Box<dyn Capturer>)
             }),
+            list_monitors: None,
             make_game_capturer: Box::new(|_| Err(anyhow::anyhow!("no game capturer in test"))),
             make_encoder: Box::new(move || {
                 let takes = *lock(&encoder_script.encoder_takes);
@@ -23103,6 +23662,736 @@ mod tests {
             .await,
             0
         );
+    }
+
+    // ── Places through a whole session (`crate::places`) ────────────────────────────────────────
+
+    const PLACE_PRIMARY: &str = "1a90f3e5aa00aa00aa00aa00aa00aa00";
+    const PLACE_LEFT: &str = "7d31c0a2bb00bb00bb00bb00bb00bb00";
+
+    /// What the session sent the viewer, in order: `hb:` heartbeats, `cp:` cursor reports, `rel:`
+    /// messages on the reliable `input` channel.
+    type Wire = Arc<Mutex<Vec<String>>>;
+
+    /// [`fake_peer`], keeping what the session sends the viewer.
+    fn recording_peer() -> (transport::Peer, PeerEnds, Wire) {
+        let (mut peer, ends) = fake_peer();
+        let (control_tx, mut control_rx) = mpsc::channel::<PeerControl>(256);
+        peer.control_tx = control_tx;
+        let wire: Wire = Arc::default();
+        let kept = wire.clone();
+        tokio::spawn(async move {
+            while let Some(c) = control_rx.recv().await {
+                let mut w = lock(&kept);
+                match c {
+                    PeerControl::SendHeartbeat(json) => w.push(format!("hb:{json}")),
+                    PeerControl::SendCursor(json) => w.push(format!("cp:{json}")),
+                    PeerControl::SendReliable(texts) => {
+                        w.extend(texts.into_iter().map(|t| format!("rel:{t}")));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (peer, ends, wire)
+    }
+
+    struct PlacesRig {
+        agent: Agent,
+        _control: AgentControl,
+        world: Arc<Mutex<crate::pipeline::fakes::CaptureWorld>>,
+        slot: Arc<DriverSlot>,
+        listed: Arc<AtomicU32>,
+        tx: mpsc::UnboundedSender<AgentToServer>,
+        _rx: mpsc::UnboundedReceiver<AgentToServer>,
+    }
+
+    /// An agent over the pipeline's fake capturers and encoder whose monitor list is the primary and
+    /// a monitor left of it (`listed` counts the reads); places on or off (`enabled`),
+    /// «Только игра» on or off for everyone (`game_only`); viewer 42 bound.
+    fn places_rig(enabled: bool, game_only: bool) -> PlacesRig {
+        places_rig_with(Some(enabled), game_only, false)
+    }
+
+    /// The rig with places as `enabled` says (`None`: the build's own switch), the PC's monitors a
+    /// primary and one to its left, or the primary alone (`one_monitor`).
+    fn places_rig_with(enabled: Option<bool>, game_only: bool, one_monitor: bool) -> PlacesRig {
+        use crate::pipeline::fakes::{fake_backends, CaptureWorld, EncoderWorld};
+        use crate::places::MonitorFacts;
+        let scratch = TestScratch::fresh("places");
+        let base = scratch.path().to_path_buf();
+        let mut config = Config::load_or_create_at(base.join("config.json")).expect("test config");
+        config.game_only = game_only;
+        let identity =
+            Identity::load_or_create_at(base.join("identity.json")).expect("test identity");
+        let world = Arc::new(Mutex::new(CaptureWorld::default()));
+        let fakes = fake_backends(&world, &Arc::new(Mutex::new(EncoderWorld::default())));
+        let listed = Arc::new(AtomicU32::new(0));
+        let reads = listed.clone();
+        let slot = Arc::new(DriverSlot::default());
+        let (f1, f2, f3) = (fakes.clone(), fakes.clone(), fakes);
+        let backends = Backends {
+            make_capturer: Box::new(move |choice| (f1.make_capturer)(choice)),
+            list_monitors: Some(Arc::new(move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                let m = |id: &str, number, x, primary| MonitorFacts {
+                    id: id.into(),
+                    id_stable: true,
+                    number,
+                    x,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                    primary,
+                };
+                let mut list = vec![m(PLACE_PRIMARY, 1, 0, true)];
+                if !one_monitor {
+                    list.insert(0, m(PLACE_LEFT, 2, -1920, false));
+                }
+                Ok(list)
+            })),
+            make_game_capturer: Box::new(move |request| (f2.make_game_capturer)(request)),
+            make_encoder: Box::new(move || (f3.make_encoder)()),
+            injector: Arc::new(SlotInjector(slot.clone())),
+        };
+        let (mut agent, control) = Agent::new(config, Arc::new(identity), backends);
+        if let Some(enabled) = enabled {
+            agent.places_enabled = enabled;
+        }
+        agent.test_scratch = Some(scratch);
+        lock(&agent.state).bindings.push(BindingInfo {
+            telegram_user_id: 42,
+            username: None,
+            first_name: None,
+            role: None,
+            via: None,
+            parties: Vec::new(),
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        PlacesRig {
+            agent,
+            _control: control,
+            world,
+            slot,
+            listed,
+            tx,
+            _rx: rx,
+        }
+    }
+
+    impl PlacesRig {
+        async fn start(&mut self) -> (PeerEnds, Wire) {
+            self.start_as("b", 42).await
+        }
+
+        /// Session `id` of viewer `uid`.
+        async fn start_as(&mut self, id: &str, uid: i64) -> (PeerEnds, Wire) {
+            bounded(
+                "the request",
+                self.agent
+                    .handle_server_msg(session_request(id, uid), &self.tx),
+            )
+            .await;
+            let (peer, ends, wire) = recording_peer();
+            bounded(
+                "the start",
+                self.agent.start_pipeline(
+                    id.into(),
+                    peer,
+                    uid,
+                    no_profile(),
+                    Instant::now(),
+                    &self.tx,
+                ),
+            )
+            .await;
+            (ends, wire)
+        }
+
+        /// Session `id`'s places.
+        fn places(&self, id: &str) -> Arc<crate::places::PlacesCell> {
+            self.agent
+                .sessions
+                .get(id)
+                .expect("the session is live")
+                .places
+                .clone()
+        }
+
+        fn end(&mut self) {
+            self.agent.end_session("b", true, "superseded", &self.tx);
+        }
+    }
+
+    async fn viewer(ends: &PeerEnds, data: &str) {
+        bounded(
+            "a viewer message",
+            ends.events
+                .send(PeerEvent::InputData(data.as_bytes().to_vec())),
+        )
+        .await
+        .expect("the event task listens");
+    }
+
+    async fn until_wire(wire: &Wire, what: &str, cond: impl Fn(&[String]) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond(&lock(wire)) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {:?}",
+                lock(wire)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn places_sent(wire: &[String]) -> Vec<afklink_protocol::PlaceList> {
+        wire.iter()
+            .filter_map(|m| m.strip_prefix("rel:"))
+            .filter_map(|t| match serde_json::from_str(t) {
+                Ok(afklink_protocol::AgentDataMessage::Places(list)) => Some(list),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn heartbeats(wire: &[String]) -> Vec<serde_json::Value> {
+        wire.iter()
+            .filter_map(|m| m.strip_prefix("hb:"))
+            .map(|t| serde_json::from_str(t).expect("heartbeat json"))
+            .collect()
+    }
+
+    /// The heartbeat's keys as an agent before places wrote them.
+    const HEARTBEAT_KEYS_BEFORE_PLACES: [&str; 18] = [
+        "t",
+        "seq",
+        "state",
+        "cause",
+        "since_capture_ms",
+        "since_encode_ms",
+        "still",
+        "h",
+        "fps",
+        "restarts",
+        "net_stall",
+        "rel_exact",
+        "game",
+        "no_driver",
+        "input_blocked",
+        "vis_ok",
+        "bg_hold",
+        "secure_desktop",
+    ];
+
+    /// With places off (this build's switch), a scripted session's wire output is what it was before
+    /// places: no monitor list read, no heartbeat key it did not have, nothing on the reliable
+    /// channel for `input` opening, input, a keyframe request, the page's visibility, a `plq` or a
+    /// `pls` (which no viewer sends without a heartbeat `pl`): both are ignored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_places_off_a_session_says_nothing_of_places() {
+        // Off explicitly, whatever the build's switch says.
+        let mut r = places_rig(false, false);
+        let (ends, wire) = r.start().await;
+        bounded("input open", ends.events.send(PeerEvent::InputChannelOpen))
+            .await
+            .expect("listens");
+        for m in [
+            r#"{"t":"k","d":1,"code":"KeyW"}"#,
+            r#"{"t":"k","d":0,"code":"KeyW"}"#,
+            r#"{"t":"kf","reason":"decode_stall"}"#,
+            r#"{"t":"vis","hidden":false}"#,
+            r#"{"t":"plq"}"#,
+            r#"{"t":"pls","id":"7d31c0a2bb00bb00bb00bb00bb00bb00","s":1}"#,
+        ] {
+            viewer(&ends, m).await;
+        }
+        until_wire(&wire, "two heartbeats", |w| heartbeats(w).len() >= 2).await;
+        let w = lock(&wire).clone();
+        assert!(
+            !w.iter().any(|m| m.starts_with("rel:")),
+            "nothing on the reliable channel: {w:?}"
+        );
+        for hb in heartbeats(&w) {
+            for key in hb.as_object().expect("an object").keys() {
+                assert!(
+                    HEARTBEAT_KEYS_BEFORE_PLACES.contains(&key.as_str()),
+                    "a heartbeat key places added: {key} in {hb}"
+                );
+            }
+        }
+        assert_eq!(r.listed.load(Ordering::SeqCst), 0, "no monitor list read");
+        assert!(
+            lock(&r.world)
+                .chosen
+                .iter()
+                .all(|c| *c == crate::places::MonitorChoice::Primary),
+            "only the primary captured"
+        );
+        assert!(!r.places("b").switching());
+        r.end();
+    }
+
+    /// With places on and a PC of one monitor: once `input` opens, one `pl` of revision 0 with the
+    /// primary as its only place, and the heartbeat carries `pl`. A viewer that never
+    /// sends `pls` or `plq` gets nothing else of places: the reliable channel carries only `pl`, the
+    /// heartbeat no other new key, its input is injected as before, the primary is the only capture
+    /// and nothing restarts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_places_on_a_one_monitor_session_says_its_place_and_is_otherwise_unchanged() {
+        let mut r = places_rig_with(Some(true), false, true);
+        let (ends, wire) = r.start().await;
+        bounded("input open", ends.events.send(PeerEvent::InputChannelOpen))
+            .await
+            .expect("listens");
+        for m in [
+            r#"{"t":"k","d":1,"code":"KeyW"}"#,
+            r#"{"t":"k","d":0,"code":"KeyW"}"#,
+            r#"{"t":"kf","reason":"decode_stall"}"#,
+            r#"{"t":"vis","hidden":false}"#,
+        ] {
+            viewer(&ends, m).await;
+        }
+        until("the key injected", || {
+            r.slot.injected.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+        until_wire(&wire, "the pl", |w| !places_sent(w).is_empty()).await;
+        until_wire(&wire, "a heartbeat with pl", |w| {
+            heartbeats(w).iter().any(|hb| hb["pl"] == 0)
+        })
+        .await;
+        let w = lock(&wire).clone();
+        let sent = places_sent(&w);
+        let first = &sent[0];
+        assert_eq!(
+            (first.rev, first.active.as_str(), first.re, first.err),
+            (0, PLACE_PRIMARY, None, None)
+        );
+        assert_eq!(first.list.len(), 1, "the primary alone: {first:?}");
+        assert!(
+            sent.iter().all(|l| l.rev == 0 && l.re.is_none()),
+            "no change and no answer without a select: {sent:?}"
+        );
+        assert_eq!(
+            w.iter().filter(|m| m.starts_with("rel:")).count(),
+            sent.len(),
+            "only pl on the reliable channel: {w:?}"
+        );
+        for hb in heartbeats(&w) {
+            for key in hb.as_object().expect("an object").keys() {
+                assert!(
+                    HEARTBEAT_KEYS_BEFORE_PLACES.contains(&key.as_str()) || key == "pl",
+                    "a heartbeat key places added beyond pl: {key} in {hb}"
+                );
+            }
+            assert_eq!(hb["state"], "ok", "{hb}");
+            assert_eq!(hb["restarts"], 0, "{hb}");
+        }
+        assert!(
+            lock(&r.world)
+                .chosen
+                .iter()
+                .all(|c| *c == crate::places::MonitorChoice::Primary),
+            "only the primary captured"
+        );
+        r.end();
+    }
+
+    /// With places on: the list once `input` opens, the heartbeat's `pl`; a select
+    /// releases what was held, discards input until the answer, which comes once the new monitor's
+    /// keyframe is encoded; input flows again after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_places_on_a_session_switches_monitors_and_gates_input_meanwhile() {
+        let mut r = places_rig(true, false);
+        let (ends, wire) = r.start().await;
+        until("the monitor list read", || {
+            r.listed.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        bounded("input open", ends.events.send(PeerEvent::InputChannelOpen))
+            .await
+            .expect("listens");
+        until_wire(&wire, "the first pl", |w| !places_sent(w).is_empty()).await;
+        let first = places_sent(&lock(&wire))[0].clone();
+        assert_eq!(
+            (first.rev, first.active.as_str(), first.re),
+            (0, PLACE_PRIMARY, None)
+        );
+        until_wire(&wire, "a heartbeat with pl", |w| {
+            heartbeats(w).iter().any(|hb| hb["pl"] == 0)
+        })
+        .await;
+
+        // Something held, then the select.
+        viewer(&ends, r#"{"t":"k","d":1,"code":"KeyW"}"#).await;
+        until("the key injected", || {
+            r.slot.injected.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        viewer(
+            &ends,
+            r#"{"t":"pls","id":"7d31c0a2bb00bb00bb00bb00bb00bb00","s":1}"#,
+        )
+        .await;
+        until("everything held released", || {
+            r.slot.released.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        let injected = r.slot.inject_started.load(Ordering::SeqCst);
+        for m in [
+            r#"{"t":"k","d":1,"code":"KeyA"}"#,
+            r#"{"t":"m","x":0.5,"y":0.5}"#,
+            r#"{"t":"d","b":0}"#,
+            r#"{"t":"text","text":"x"}"#,
+        ] {
+            viewer(&ends, m).await;
+        }
+        until("the capture on the chosen monitor", || {
+            lock(&r.world).showing == Some(crate::places::MonitorChoice::Monitor(PLACE_LEFT.into()))
+        })
+        .await;
+        assert_eq!(
+            r.slot.inject_started.load(Ordering::SeqCst),
+            injected,
+            "nothing injected during the switch"
+        );
+        assert!(
+            places_sent(&lock(&wire)).iter().all(|l| l.re.is_none()),
+            "no answer before the new monitor's keyframe"
+        );
+        // The new monitor's frames: the encode thread encodes the first as a keyframe.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !places_sent(&lock(&wire)).iter().any(|l| l.re == Some(1)) {
+            assert!(Instant::now() < deadline, "no answer: {:?}", lock(&wire));
+            let sink = lock(&r.world).sink.clone();
+            if let Some(sink) = sink {
+                let _ = sink.send(crate::pipeline::fakes::test_frame());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let answer = places_sent(&lock(&wire))
+            .into_iter()
+            .find(|l| l.re == Some(1))
+            .expect("the answer");
+        assert_eq!(
+            (answer.active.as_str(), answer.err, answer.rev),
+            (PLACE_LEFT, None, 1)
+        );
+        viewer(&ends, r#"{"t":"k","d":0,"code":"KeyA"}"#).await;
+        until("input injected again", || {
+            r.slot.inject_started.load(Ordering::SeqCst) > injected
+        })
+        .await;
+        until_wire(&wire, "the heartbeat on the new place", |w| {
+            heartbeats(w).iter().any(|hb| hb["pl"] == 1)
+        })
+        .await;
+        for hb in heartbeats(&lock(&wire)) {
+            assert_eq!(hb["state"], "ok", "a switch is no fault: {hb}");
+            assert_eq!(hb["restarts"], 0, "{hb}");
+        }
+        r.end();
+    }
+
+    /// A guest in «Только игра» with no game in the list never gets a heartbeat `pl` nor any `pl`,
+    /// whatever it sends: its `pls` and `plq` are ignored; no monitor reaches it and none is
+    /// captured. (Its list is read: the game places come with it.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_guest_in_game_only_never_gets_monitors_nor_moves_the_capture() {
+        let mut r = places_rig(true, true);
+        let (ends, wire) = r.start().await;
+        bounded("input open", ends.events.send(PeerEvent::InputChannelOpen))
+            .await
+            .expect("listens");
+        for (s, id) in [PLACE_PRIMARY, PLACE_LEFT, "view", PLACE_LEFT]
+            .into_iter()
+            .enumerate()
+        {
+            viewer(
+                &ends,
+                &format!(r#"{{"t":"pls","id":"{id}","s":{}}}"#, s + 1),
+            )
+            .await;
+            viewer(&ends, r#"{"t":"plq"}"#).await;
+        }
+        until_wire(&wire, "two heartbeats", |w| heartbeats(w).len() >= 2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let w = lock(&wire).clone();
+        assert!(places_sent(&w).is_empty(), "not one pl: {w:?}");
+        for m in &w {
+            assert!(
+                !m.contains(PLACE_PRIMARY) && !m.contains(PLACE_LEFT),
+                "a monitor id reached the guest: {m}"
+            );
+        }
+        for hb in heartbeats(&w) {
+            assert!(hb.get("pl").is_none(), "{hb}");
+        }
+        let world = lock(&r.world);
+        assert!(
+            world.chosen.is_empty(),
+            "no monitor capture made: {:?}",
+            world.chosen
+        );
+        drop(world);
+        r.end();
+    }
+
+    /// What the build as shipped does, by its own switch ([`crate::places::PLACES_ENABLED`]), for the
+    /// owner's session on a PC of two monitors. Off: nothing of places — no heartbeat key it did not
+    /// have, no `pl` for `input` opening, a `plq` or a `pls`, no monitor list read. On: the list once
+    /// `input` opens and the heartbeat's `pl`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_default_build_serves_places_as_its_switch_says() {
+        let mut r = places_rig_with(None, false, false);
+        let (ends, wire) = r.start().await;
+        bounded("input open", ends.events.send(PeerEvent::InputChannelOpen))
+            .await
+            .expect("listens");
+        viewer(&ends, r#"{"t":"plq"}"#).await;
+        if crate::places::PLACES_ENABLED {
+            until_wire(&wire, "the pl and a heartbeat with pl", |w| {
+                !places_sent(w).is_empty() && heartbeats(w).iter().any(|hb| hb["pl"] == 0)
+            })
+            .await;
+            let w = lock(&wire).clone();
+            let first = places_sent(&w)[0].clone();
+            assert_eq!(
+                (first.rev, first.active.as_str(), first.re, first.list.len()),
+                (0, PLACE_PRIMARY, None, 2)
+            );
+            assert!(
+                r.listed.load(Ordering::SeqCst) >= 1,
+                "the monitor list read"
+            );
+        } else {
+            viewer(
+                &ends,
+                &format!(r#"{{"t":"pls","id":"{PLACE_LEFT}","s":1}}"#),
+            )
+            .await;
+            until_wire(&wire, "two heartbeats", |w| heartbeats(w).len() >= 2).await;
+            let w = lock(&wire).clone();
+            assert!(places_sent(&w).is_empty(), "nothing of places: {w:?}");
+            for hb in heartbeats(&w) {
+                for key in hb.as_object().expect("an object").keys() {
+                    assert!(
+                        HEARTBEAT_KEYS_BEFORE_PLACES.contains(&key.as_str()),
+                        "a heartbeat key places added: {key} in {hb}"
+                    );
+                }
+            }
+            for m in &w {
+                assert!(
+                    !m.contains(PLACE_PRIMARY) && !m.contains(PLACE_LEFT),
+                    "a monitor id reached the viewer: {m}"
+                );
+            }
+            assert_eq!(r.listed.load(Ordering::SeqCst), 0, "no monitor list read");
+        }
+        r.end();
+    }
+
+    /// The window table is refreshed by the places task's list read, through the window source the
+    /// binary gave, only where places are on. Off, the source is never made nor asked — no window
+    /// list is read, whatever the game list holds; on, the table has the game's window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_window_table_is_read_only_where_places_are_on() {
+        use crate::game::fakes::{binding, game_window, ScriptedSource};
+        use crate::game_access::{GamePolicy, ListedGame};
+        for enabled in [false, true] {
+            let mut r = places_rig(enabled, false);
+            let made = Arc::new(AtomicU32::new(0));
+            let counted = made.clone();
+            r.agent.window_source = Some(Arc::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                assert!(enabled, "a window list made with places off");
+                Box::new(ScriptedSource::new(Arc::new(Mutex::new(Ok(vec![
+                    game_window(0x40666, 6888),
+                ])))))
+            }));
+            r.agent.game_access.set_policy(
+                GamePolicy {
+                    games: vec![ListedGame {
+                        binding: binding(),
+                        slots: vec!["slot-1".into()],
+                        shown: Default::default(),
+                    }],
+                    ..GamePolicy::default()
+                },
+                "test: a game in the list",
+            );
+            let (ends, wire) = r.start().await;
+            bounded("input open", ends.events.send(PeerEvent::InputChannelOpen))
+                .await
+                .expect("listens");
+            if enabled {
+                until_wire(&wire, "the pl", |w| !places_sent(w).is_empty()).await;
+                assert!(r.listed.load(Ordering::SeqCst) >= 1, "the list read");
+                assert!(made.load(Ordering::SeqCst) >= 1, "the table's read with it");
+                assert_eq!(r.agent.window_table.window("slot-1"), Some((0x40666, 6888)));
+            } else {
+                until_wire(&wire, "two heartbeats", |w| heartbeats(w).len() >= 2).await;
+                assert_eq!(made.load(Ordering::SeqCst), 0, "no window list read");
+                assert_eq!(r.agent.window_table.window("slot-1"), None);
+            }
+            r.end();
+        }
+    }
+
+    /// A full-access session on a game's window, with the agent's own wiring: its keys, moves,
+    /// presses and text reach the injector in the game scope — here with no window, the fake
+    /// capture showing none — so only a release is injected; never the desktop's scope.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_places_on_a_session_on_a_game_window_never_injects_on_the_desktop() {
+        use crate::game::fakes::{binding, game_window, ScriptedSource};
+        use crate::game_access::{GamePolicy, ListedGame};
+        let mut r = places_rig(true, false);
+        r.agent.window_source = Some(Arc::new(move || {
+            Box::new(ScriptedSource::new(Arc::new(Mutex::new(Ok(vec![
+                game_window(0x40666, 6888),
+            ])))))
+        }));
+        r.agent.game_access.set_policy(
+            GamePolicy {
+                games: vec![ListedGame {
+                    binding: binding(),
+                    slots: vec!["slot-1".into()],
+                    shown: Default::default(),
+                }],
+                ..GamePolicy::default()
+            },
+            "test: a game in the list",
+        );
+        let (ends, wire) = r.start().await;
+        bounded("input open", ends.events.send(PeerEvent::InputChannelOpen))
+            .await
+            .expect("listens");
+        until_wire(&wire, "a pl with the game's window", |w| {
+            places_sent(w)
+                .iter()
+                .any(|l| l.list.iter().any(|p| p.id() == "slot-1"))
+        })
+        .await;
+        viewer(&ends, r#"{"t":"pls","id":"slot-1","s":1}"#).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !places_sent(&lock(&wire)).iter().any(|l| l.re == Some(1)) {
+            assert!(Instant::now() < deadline, "no answer: {:?}", lock(&wire));
+            let sink = lock(&r.world).sink.clone();
+            if let Some(sink) = sink {
+                let _ = sink.send(crate::pipeline::fakes::test_frame());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let answer = places_sent(&lock(&wire))
+            .into_iter()
+            .find(|l| l.re == Some(1))
+            .expect("the answer");
+        assert_eq!((answer.active.as_str(), answer.err), ("slot-1", None));
+        let before = r.slot.inject_started.load(Ordering::SeqCst);
+        for m in [
+            r#"{"t":"k","d":1,"code":"KeyA"}"#,
+            r#"{"t":"m","x":0.5,"y":0.5}"#,
+            r#"{"t":"d","b":0}"#,
+            r#"{"t":"text","text":"x"}"#,
+            r#"{"t":"k","d":0,"code":"KeyA"}"#,
+        ] {
+            viewer(&ends, m).await;
+        }
+        until("the release injected", || {
+            r.slot.inject_started.load(Ordering::SeqCst) > before
+        })
+        .await;
+        assert_eq!(
+            r.slot.inject_started.load(Ordering::SeqCst),
+            before + 1,
+            "only the release; nothing in the desktop scope"
+        );
+        r.end();
+    }
+
+    /// Two sessions at once, the owner's and a guest's: the guest's select moves nothing of the
+    /// owner's session — its capture target, its gate, its heartbeat — and the owner's input is
+    /// injected while the guest's switch is in progress, the guest's own discarded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_guests_switch_changes_nothing_in_the_owners_session() {
+        use afklink_protocol::BindingRole;
+        let mut r = places_rig(true, false);
+        {
+            let mut st = lock(&r.agent.state);
+            st.bindings[0].role = Some(BindingRole::Guest);
+            st.bindings.push(BindingInfo {
+                telegram_user_id: 1,
+                username: None,
+                first_name: None,
+                role: Some(BindingRole::Owner),
+                via: None,
+                parties: Vec::new(),
+            });
+        }
+        let (owner_ends, owner_wire) = r.start_as("a", 1).await;
+        let (guest_ends, guest_wire) = r.start_as("b", 42).await;
+        let (owner, guest) = (r.places("a"), r.places("b"));
+        until("both sessions have places", || {
+            owner.heartbeat().is_some() && guest.heartbeat().is_some()
+        })
+        .await;
+        for ends in [&owner_ends, &guest_ends] {
+            bounded("input open", ends.events.send(PeerEvent::InputChannelOpen))
+                .await
+                .expect("listens");
+        }
+        until_wire(&owner_wire, "the owner's list", |w| {
+            !places_sent(w).is_empty()
+        })
+        .await;
+        until_wire(&guest_wire, "the guest's list", |w| {
+            !places_sent(w).is_empty()
+        })
+        .await;
+        let owner_target = owner.capture_target();
+
+        // The guest's select; its new capture delivers nothing, so its switch stays in progress.
+        viewer(
+            &guest_ends,
+            r#"{"t":"pls","id":"7d31c0a2bb00bb00bb00bb00bb00bb00","s":1}"#,
+        )
+        .await;
+        until("the guest's switch", || guest.switching()).await;
+        let injected = r.slot.inject_started.load(Ordering::SeqCst);
+        viewer(&guest_ends, r#"{"t":"k","d":1,"code":"KeyA"}"#).await;
+        viewer(&owner_ends, r#"{"t":"k","d":1,"code":"KeyW"}"#).await;
+        until("the owner's key injected", || {
+            r.slot.inject_started.load(Ordering::SeqCst) > injected
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(guest.switching(), "the guest's switch is still in progress");
+        assert_eq!(
+            r.slot.inject_started.load(Ordering::SeqCst),
+            injected + 1,
+            "the owner's key only: the guest's was discarded"
+        );
+        assert_eq!(owner.capture_target(), owner_target, "the owner's capture");
+        assert!(!owner.switching(), "the owner's gate is open");
+        assert_eq!(owner.heartbeat(), Some(0));
+        assert!(
+            places_sent(&lock(&owner_wire))
+                .iter()
+                .all(|l| l.re.is_none()),
+            "nothing answered in the owner's session"
+        );
+        r.agent.end_session("a", true, "test over", &r.tx);
+        r.end();
     }
 
     /// Device keys wired into the orchestrator (`crate::admission`, spec §2–§11): what reaches the

@@ -130,6 +130,35 @@
             "lock",
             "other"
           ]
+        },
+        "pl": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "ps": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_-]{1,64}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "enum": [
+              "closed",
+              "starting",
+              "launching",
+              "failed",
+              "minimized"
+            ]
+          }
+        },
+        "input_held": {
+          "type": "string",
+          "enum": [
+            "behind",
+            "elevated"
+          ]
         }
       },
       "required": [
@@ -328,6 +357,283 @@
         "kid",
         "verdict",
         "mode"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "t": {
+          "type": "string",
+          "const": "pl"
+        },
+        "rev": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "active": {
+          "type": "string",
+          "pattern": "^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_-]{1,64}$"
+        },
+        "list": {
+          "minItems": 1,
+          "maxItems": 24,
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "monitor"
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_-]{1,64}$"
+                  },
+                  "n": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 64
+                  },
+                  "w": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 16384
+                  },
+                  "h": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 16384
+                  },
+                  "x": {
+                    "type": "integer",
+                    "minimum": -65536,
+                    "maximum": 65536
+                  },
+                  "y": {
+                    "type": "integer",
+                    "minimum": -65536,
+                    "maximum": 65536
+                  },
+                  "primary": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "n",
+                  "w",
+                  "h",
+                  "x",
+                  "y"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "game"
+                  },
+                  "id": {
+                    "type": "string",
+                    "maxLength": 16,
+                    "pattern": "^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_-]{1,64}$"
+                  },
+                  "g": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4
+                  },
+                  "n": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 12
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 20
+                  },
+                  "w": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 16384
+                  },
+                  "h": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 16384
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "g",
+                  "n"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "window"
+                  },
+                  "id": {
+                    "type": "string",
+                    "maxLength": 16,
+                    "pattern": "^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_-]{1,64}$"
+                  },
+                  "w": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 16384
+                  },
+                  "h": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 16384
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "w",
+                  "h"
+                ]
+              }
+            ]
+          }
+        },
+        "games": {
+          "minItems": 1,
+          "maxItems": 4,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "g": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 20
+              },
+              "rule": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "launch"
+                ]
+              }
+            },
+            "required": [
+              "g",
+              "rule"
+            ]
+          }
+        },
+        "wl": {
+          "type": "boolean",
+          "const": true
+        },
+        "re": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "err": {
+          "type": "string",
+          "enum": [
+            "unknown",
+            "failed"
+          ]
+        }
+      },
+      "required": [
+        "t",
+        "rev",
+        "active",
+        "list"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "t": {
+          "type": "string",
+          "const": "wl"
+        },
+        "re": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "list": {
+          "maxItems": 48,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "maxLength": 16,
+                "pattern": "^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_-]{1,64}$"
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "app": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "w": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 16384
+              },
+              "h": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 16384
+              },
+              "min": {
+                "type": "boolean",
+                "const": true
+              }
+            },
+            "required": [
+              "id",
+              "w",
+              "h"
+            ]
+          }
+        },
+        "cut": {
+          "type": "boolean",
+          "const": true
+        },
+        "err": {
+          "type": "string",
+          "enum": [
+            "denied"
+          ]
+        }
+      },
+      "required": [
+        "t",
+        "re",
+        "list"
       ]
     }
   ]

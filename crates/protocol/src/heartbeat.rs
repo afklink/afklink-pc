@@ -232,12 +232,28 @@ pub struct Heartbeat {
     /// picture. Absent while the input is on the ordinary desktop, and from older agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secure_desktop: Option<crate::SecureDesktopKind>,
+    /// The revision of this session's places list ([`crate::places`]): the same number as the latest
+    /// `pl`'s `rev`. Its presence is the capability — this agent serves places to this viewer in this
+    /// session — and the viewer sends `pls` and `plq` only once it knows it. Absent from agents that
+    /// predate places and to a session offered no place (a guest in «Только игра»): a heartbeat
+    /// without it withdraws the capability. Never the source of the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pl: Option<u32>,
+    /// The places' states (`hb.ps`): each game place of this session's list that is not open, by
+    /// id. Only with `pl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ps: Option<crate::places::PlaceStates>,
+    /// Why the active window gets no input (`hb.input_held`): this agent sends `behind` only, with
+    /// `pl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_held: Option<crate::places::PlaceInputHold>,
 }
 
 /// Everything the agent sends the viewer over a DataChannel. The discriminant is `t`.
 ///
-/// The heartbeat and the cursor go on `cursor`; the clipboard's three and the device key's `ks` on
-/// `input`, which must deliver them (see [`crate::clipboard`], [`crate::viewer_keys`]).
+/// The heartbeat and the cursor go on `cursor`; the clipboard's three, the device key's `ks`, the
+/// places list `pl` and the window list `wl` on `input`, which must deliver them (see
+/// [`crate::clipboard`], [`crate::viewer_keys`], [`crate::places`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t")]
 pub enum AgentDataMessage {
@@ -261,6 +277,13 @@ pub enum AgentDataMessage {
     /// viewer ignores a `t` it does not know.
     #[serde(rename = "ks")]
     KeyStatus(crate::viewer_keys::KeyStatus),
+    /// This session's places — the list, the active place, the revision — and in answer to a `pls`
+    /// which one it answers and why it was not carried out. On `input`. See [`crate::places`].
+    #[serde(rename = "pl")]
+    Places(crate::places::PlaceList),
+    /// The PC's other windows, answering a `wlq`: shape only, this agent sends none.
+    #[serde(rename = "wl")]
+    WindowList(crate::places::WindowList),
 }
 
 impl AgentDataMessage {
@@ -293,7 +316,29 @@ mod tests {
             vis_ok: false,
             bg_hold: false,
             secure_desktop: None,
+            pl: None,
+            ps: None,
+            input_held: None,
         }
+    }
+
+    /// Absent while the session has no places — an older agent's heartbeat and this one's then read
+    /// alike — and present while it has.
+    #[test]
+    fn places_are_on_the_wire_only_while_the_session_has_them() {
+        let json = AgentDataMessage::Heartbeat(ok_beat()).to_json().unwrap();
+        assert!(
+            !json.contains("\"pl\"") && !json.contains("\"ps\""),
+            "{json}"
+        );
+        let beat = Heartbeat {
+            pl: Some(4),
+            ..ok_beat()
+        };
+        let json = AgentDataMessage::Heartbeat(beat.clone()).to_json().unwrap();
+        assert!(json.contains(r#""pl":4"#), "{json}");
+        let back: AgentDataMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, AgentDataMessage::Heartbeat(beat));
     }
 
     /// Absent while the input is on the ordinary desktop — an older agent's heartbeat and this

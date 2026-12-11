@@ -185,14 +185,22 @@ impl MediaFeed {
         });
         let bridge = publisher.clone();
         let backends = Arc::new(Backends {
-            make_capturer: Box::new(|| {
+            make_capturer: Box::new(|_| {
                 anyhow::bail!("monitor capture is unavailable in a media-only session")
             }),
+            list_monitors: None,
             make_game_capturer: Box::new(move |_| Ok(Box::new(Feed(bridge.clone())))),
             make_encoder: Box::new(move || factory()),
             injector: Arc::new(NoInput),
         });
-        let capture = SessionCapture::new(backends, capture_mode, game_status.clone());
+        // No places here: the host owns its capture, and a viewer's `pls` or `plq` is not one of
+        // the media controls this session takes (`Self::viewer_message`).
+        let capture = SessionCapture::new(
+            backends,
+            capture_mode,
+            game_status.clone(),
+            Arc::new(crate::places::PlacesCell::disabled(&id)),
+        );
         let (frame_tx, frame_rx) = std::sync::mpsc::channel();
         let mut capturer = capture.make()?;
         capturer.start(frame_tx.clone(), target.clone())?;
@@ -429,6 +437,8 @@ impl MediaFeed {
                     feedback.bg.on_vis(false, None, now);
                 }
             }
+            // Everything else is not a media control — the places' `pls` and `plq` among them: a
+            // media-only session has no places (its host owns the capture), and never says `pl`.
             _ => return None,
         }
         Some(false)

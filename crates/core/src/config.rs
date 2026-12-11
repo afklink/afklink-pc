@@ -10,6 +10,14 @@ use crate::logging::{LevelMoved, LogLevel, UnknownLogLevel};
 use crate::owner_hotkeys::HotkeysConfig;
 use crate::paths::afklink_dir;
 
+mod games;
+
+use games::GameField;
+pub use games::{
+    GameEdit, GameEntry, GameRule, GameWindowSlot, GamesLoaded, GamesRead, Refused, GAMES_MAX,
+    GAME_WINDOWS_MAX,
+};
+
 /// Default signaling endpoint.
 ///
 /// Baked in at build time: release/prod builds set `AFKLINK_SERVER_URL`
@@ -240,20 +248,27 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub game_only_for_guests: bool,
 
-    /// Settings → «Только игра» → «Запускать игру автоматически» is on: the owner's wish. The helper
-    /// itself never reads this file — what it may launch is in the record its elevated setup wrote
+    /// The single-game keys below — `game_helper`, `game_launch_exe`, `game_launch_learned` and
+    /// `game` — are what builds before the game list read. This one reads them only to build the
+    /// list from a file without one, and writes them as a mirror of the list's first game (module
+    /// `games`); its readers go through [`Config::game`], [`Config::game_helper`],
+    /// [`Config::game_launch_exe`] and [`Config::game_launch_learned`]. Their types never change:
+    /// an older build that cannot parse them does not start.
+    ///
+    /// «Запускать игру автоматически» is on (the first game's rule is `launch`). The helper itself
+    /// never reads this file — what it may launch is in the record its elevated setup wrote
     /// (`afklink_game_helper::Record`); the desktop app lets it act only during a session, with
     /// `game_only` on, and this on, and the record matching `game` and `game_launch_exe`. Not
     /// written while off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub game_helper: bool,
+    game_helper: bool,
 
     /// The exe the helper launches for `game`, when the owner chose one in Settings; `None`: the
     /// one learned (`game_launch_learned`), else the guess — `game`'s exe if it is an `.exe`, else
     /// the `.exe` of the same name beside it (`afklink_game_helper::default_launch_exe`).
-    /// Forgotten when another game is bound ([`crate::AgentControl::set_game_binding`]).
+    /// Forgotten when another game is bound ([`Config::set_game`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_launch_exe: Option<String>,
+    game_launch_exe: Option<String>,
 
     /// The exe that started `game`'s window exe, learned by the desktop app from the game's parent
     /// process (`afklink_app_lib::game_helper`, the learner): the game's own launcher, in its folder
@@ -261,13 +276,19 @@ pub struct Config {
     /// helper already installed with another one keeps working; Settings offers the learned one.
     /// Forgotten when another game is bound, like `game_launch_exe`. Not written while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_launch_learned: Option<String>,
+    game_launch_learned: Option<String>,
 
-    /// The game `game_only` shows: its exe path, window class and the name the app shows for it.
-    /// Kept when the mode is turned off, so turning it back on needs no new choice. `game_only` on
-    /// with no game here sends black frames only.
+    /// The game `game_only` shows: the first game's exe path, window class and the name the app
+    /// shows for it. Kept when the mode is turned off, so turning it back on needs no new choice.
+    /// `game_only` on with no game sends black frames only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game: Option<GameBinding>,
+    game: Option<GameBinding>,
+
+    /// The owner's games, in his order (module `games`): what this build goes by. Read leniently —
+    /// a list that cannot be read never stops a load and reads as no game ([`Config::games`]).
+    /// Not written while empty.
+    #[serde(default, skip_serializing_if = "GameField::writes_nothing")]
+    games: GameField,
 
     /// The agent saw a viewer's controls not reach a window running as administrator for want of
     /// the input driver (`crate::input_reach`): the desktop app's «Управление в играх» row says
@@ -343,6 +364,7 @@ impl Config {
             cfg.adopt_build_default_server();
             cfg.settle_log_level();
             cfg.repair_name();
+            cfg.settle_games();
             cfg.note_game_only();
             Ok(cfg)
         } else {
@@ -378,6 +400,7 @@ impl Config {
             game_launch_exe: None,
             game_launch_learned: None,
             game: None,
+            games: GameField::empty(),
             input_not_reaching: false,
             paused: false,
             hotkeys: HotkeysConfig::default(),
@@ -420,7 +443,11 @@ impl Config {
                 }
             );
         }
-        match (self.game_only, &self.game) {
+        if matches!(self.games(), GamesRead::Unreadable) {
+            // Said at warn by `settle_games`.
+            return;
+        }
+        match (self.game_only, self.game()) {
             (false, None) => {}
             (false, Some(game)) => tracing::debug!(
                 game = %game.shown_name(),
@@ -651,10 +678,14 @@ impl Config {
             auto_update = self.auto_update,
             game_only = self.game_only,
             game_only_for_guests = self.game_only_for_guests,
-            game_helper = self.game_helper,
-            game_launch_exe = %self.game_launch_exe.as_deref().unwrap_or("- (default)"),
-            game_launch_learned = %self.game_launch_learned.as_deref().unwrap_or("-"),
-            game = %self.game.as_ref().map_or("-", GameBinding::shown_name),
+            game_helper = self.game_helper(),
+            game_launch_exe = %self.game_launch_exe().unwrap_or("- (default)"),
+            game_launch_learned = %self.game_launch_learned().unwrap_or("-"),
+            game = %self.game().map_or("-", GameBinding::shown_name),
+            games = %match self.games() {
+                GamesRead::List(games) => games.len().to_string(),
+                GamesRead::Unreadable => "unreadable".to_string(),
+            },
             input_not_reaching = self.input_not_reaching,
             paused = self.paused,
             hotkeys_default = self.hotkeys.is_default(),
@@ -784,6 +815,12 @@ fn remove_leftovers(path: &Path) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`write_whole`] calls on this thread, for the tests that pin how often a load writes.
+    pub(crate) static WHOLE_WRITES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Write `bytes` to `path` whole: into a temporary file of its own beside it (a fresh name, so two
 /// writers never share one), flushed to the disk, then renamed over `path` — which Windows does in
 /// one step — trying again for up to [`REPLACE_FOR`] while another program holds the old file.
@@ -792,6 +829,8 @@ fn remove_leftovers(path: &Path) {
 /// removed. Leftovers of a crashed save are removed first ([`remove_leftovers`]).
 pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
+    #[cfg(test)]
+    WHOLE_WRITES.with(|n| n.set(n.get() + 1));
     remove_leftovers(path);
     let name = path
         .file_name()
@@ -1126,8 +1165,9 @@ mod tests {
         let cfg = Config::load_or_create_at(tmp.0.clone()).expect("legacy config loads");
         assert!(!cfg.game_only);
         assert!(!cfg.game_only_for_guests);
-        assert!(!cfg.game_helper);
-        assert_eq!(cfg.game, None);
+        assert!(!cfg.game_helper());
+        assert_eq!(cfg.game(), None);
+        assert_eq!(cfg.games(), GamesRead::List(&[]));
         assert_eq!(
             crate::game::CaptureMode::from_config(&cfg),
             crate::game::CaptureMode::Monitor
@@ -1138,7 +1178,7 @@ mod tests {
         // A fresh config: off too.
         let fresh = TempConfig::with(None);
         let cfg = Config::load_or_create_at(fresh.0.clone()).expect("created");
-        assert!(!cfg.game_only && !cfg.game_only_for_guests && cfg.game.is_none());
+        assert!(!cfg.game_only && !cfg.game_only_for_guests && cfg.game().is_none());
     }
 
     /// «Только для гостей» is off by default — in a config.json from before it and in a fresh one —
@@ -1197,30 +1237,42 @@ mod tests {
     fn game_helper_and_its_launch_exe_round_trip_and_go_when_unset() {
         let tmp = TempConfig::with(Some(LEGACY));
         let mut cfg = Config::load_or_create_at(tmp.0.clone()).expect("loads");
-        assert!(!cfg.game_helper && cfg.game_launch_exe.is_none());
-        assert!(cfg.game_launch_learned.is_none());
-        cfg.game_helper = true;
-        cfg.game_launch_exe = Some(r"D:\Games\Scryde\Scryde\ScrydeGame.exe".into());
-        cfg.game_launch_learned = Some(r"D:\Games\Scryde\Launcher.exe".into());
+        assert!(!cfg.game_helper() && cfg.game_launch_exe().is_none());
+        assert!(cfg.game_launch_learned().is_none());
+        cfg.set_game(Some(GameBinding::new(
+            r"D:\Games\Scryde\Scryde\ScrydeGame.bin",
+            "ScrydeGameUnrealWWindowsViewportWindow",
+        )));
+        cfg.set_game_helper(true);
+        cfg.set_game_launch_exe(Some(r"D:\Games\Scryde\Scryde\ScrydeGame.exe".into()));
+        cfg.set_game_launch_learned(Some(r"D:\Games\Scryde\Launcher.exe".into()));
         cfg.save().expect("save");
         let mut again = Config::load_or_create_at(tmp.0.clone()).expect("reload");
-        assert!(again.game_helper);
+        assert!(again.game_helper());
         assert_eq!(
-            again.game_launch_exe.as_deref(),
+            again.first_game().map(GameEntry::rule),
+            Some(GameRule::Launch),
+            "the switch is the first game's rule"
+        );
+        assert_eq!(
+            again.game_launch_exe(),
             Some(r"D:\Games\Scryde\Scryde\ScrydeGame.exe")
         );
         assert_eq!(
-            again.game_launch_learned.as_deref(),
+            again.game_launch_learned(),
             Some(r"D:\Games\Scryde\Launcher.exe")
         );
         assert!(!again.game_only, "the helper does not change capture mode");
-        again.game_helper = false;
-        again.game_launch_exe = None;
-        again.game_launch_learned = None;
+        again.set_game_helper(false);
+        again.set_game_launch_exe(None);
+        again.set_game_launch_learned(None);
+        again.set_game(None);
         again.save().expect("save");
         let text = std::fs::read_to_string(&tmp.0).expect("read");
         assert!(
-            !text.contains("game_helper") && !text.contains("game_launch"),
+            !text.contains("game_helper")
+                && !text.contains("game_launch")
+                && !text.contains("game"),
             "{text}"
         );
     }
@@ -1235,7 +1287,7 @@ mod tests {
             "ScrydeGameUnrealWWindowsViewportWindow",
         );
         cfg.game_only = true;
-        cfg.game = Some(game.clone());
+        assert!(cfg.set_game(Some(game.clone())));
         cfg.save().expect("save");
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(on_disk.contains(r#""game_only": true"#), "{on_disk}");
@@ -1245,7 +1297,14 @@ mod tests {
         );
         let mut again = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
         assert!(again.game_only);
-        assert_eq!(again.game.as_ref(), Some(&game));
+        assert_eq!(again.game(), Some(&game));
+        let GamesRead::List(games) = again.games() else {
+            panic!("a readable list");
+        };
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].binding(), &game);
+        assert_eq!(games[0].windows().len(), 1, "one window place per game");
+        assert_eq!(games[0].name(), None, "no name is made up for it");
         assert_eq!(
             crate::game::CaptureMode::from_config(&again),
             crate::game::CaptureMode::GameWindow {
@@ -1259,7 +1318,11 @@ mod tests {
         assert!(!on_disk.contains("game_only"), "{on_disk}");
         let last = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
         assert!(!last.game_only);
-        assert_eq!(last.game, Some(game), "the game stays bound for next time");
+        assert_eq!(
+            last.game(),
+            Some(&game),
+            "the game stays bound for next time"
+        );
     }
 
     /// On with no game — a hand edit — is black frames only, never the desktop; a game written by
@@ -1283,7 +1346,7 @@ mod tests {
         );
         let tmp = TempConfig::with(Some(&text));
         let cfg = Config::load_or_create_at(tmp.0.clone()).expect("loads");
-        let game = cfg.game.expect("a game");
+        let game = cfg.game().expect("a game");
         assert_eq!(game.display_name, "");
         assert_eq!(game.shown_name(), "g.exe");
     }

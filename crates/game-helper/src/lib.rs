@@ -19,7 +19,8 @@
 //! that the helper opens and closes again on every tick. Absent (the app is not running),
 //! unreadable or not set: nothing is done. It is a permission, not a command — a process that
 //! forges it can only make the helper launch, focus or raise the game the owner approved, or close
-//! that game when it runs with no window.
+//! that game when it runs with no window. A name the app adds ([`front_name`]) only chooses which
+//! of the record's own windows comes forward, and never permits anything by itself.
 //!
 //! Its log ([`log`]) and `state.json` go to the install directory when it runs elevated, and to
 //! `user\` there (writable by the owner) when it does not: an elevated helper never writes where
@@ -36,6 +37,7 @@
 //! helper does (its supervisor, how it reads the record, launches, closes, focuses or raises the
 //! game, its log or `state.json` as the app reads them), and only then.
 
+mod launch;
 mod log;
 mod record;
 mod supervisor;
@@ -44,14 +46,16 @@ mod windows;
 
 use std::time::Duration;
 
+pub use launch::Start;
 pub use log::{
     format_line, parse_line, unix_ms, utc_stamp, HelperLog, Level, Log, LOG_FILE, LOG_MAX_BYTES,
     LOG_OLD_FILE, SETUP_LOG_FILE, SETUP_LOG_OLD_FILE,
 };
 pub use record::{
-    check_class, check_launch_exe, check_path, default_launch_exe, file_name, layers_require_admin,
-    manifest_execution_level, manifest_text, run_level_for, same_path, valid_sid, ExecutionLevel,
-    Record, RunLevel, RECORD_FORMAT,
+    check_class, check_games, check_launch_exe, check_path, default_launch_exe, file_name,
+    layers_require_admin, manifest_execution_level, manifest_text, run_level_for, same_path,
+    share_program, sort_games, task_level, valid_sid, ExecutionLevel, GameEntry, GamesRecord,
+    Record, RunLevel, GAMES_MAX, RECORD_FORMAT, RECORD_FORMAT_GAMES,
 };
 pub use supervisor::{
     backoff, focus_delay, slow_tick, CloseRequest, ClosedWindow, Desktop, FocusMethod,
@@ -72,6 +76,34 @@ pub const STATE_FILE: &str = "state.json";
 pub const USER_DIR: &str = "user";
 /// The app's signal: set while the helper may act.
 pub const SIGNAL_NAME: &str = r"Local\AFKLink.GameHelper.Allow";
+/// The start of the names the app marks the game's window it wants in front with ([`front_name`]).
+pub const FRONT_PREFIX: &str = r"Local\AFKLink.GameHelper.Front.";
+
+/// The event whose existence names window `window` of process `pid` as the one the app wants
+/// forward. The helper only asks this of windows it matched to its record itself, so a name is a
+/// yes or no about one of the game's windows, never a handle it is given (the supervisor's «A
+/// named window»).
+pub fn front_name(pid: u32, window: usize) -> String {
+    format!("{FRONT_PREFIX}{pid}.{window:x}")
+}
+
+/// The event the app holds — its existence is the word — while a session waits on a closed window
+/// of game `index` of the record (its place in the record's list): with [`SIGNAL_NAME`], what lets
+/// the helper launch that game. A yes or no, never a path. Not read for a record of one game with
+/// one window: there `Allow` alone is the word, as before places.
+pub fn launch_name(index: usize) -> String {
+    format!(r"Local\AFKLink.GameHelper.Launch.{index}")
+}
+
+/// The state file of game `index`: [`STATE_FILE`] for the first (the name an earlier helper's
+/// one game wrote, which the app reads as before), `state.<index>.json` for the others.
+pub fn state_file(index: usize) -> String {
+    if index == 0 {
+        STATE_FILE.to_string()
+    } else {
+        format!("state.{index}.json")
+    }
+}
 /// `state.json` is rewritten at least this often, so the app can tell a stopped helper by its age.
 pub const STATE_REFRESH: Duration = Duration::from_secs(30);
 /// The helper task's priority in Task Scheduler: 5, a normal-priority process (as programs started
@@ -89,7 +121,15 @@ pub const TASK_PRIORITY: u8 = 5;
 /// helper installed by an earlier release works on without a prompt.
 ///
 /// 2: the game raised above another program's window that lies over it while it has the front.
-pub const HELPER_REVISION: u32 = 2;
+pub const HELPER_REVISION: u32 = 3;
+
+/// Whether the app names `window` of `pid` now ([`front_name`]), as the helper reads it on each look:
+/// `Ok(true)` the event exists, `Ok(false)` it does not, `Err` not read (another kind of object).
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn front_named(pid: u32, window: usize) -> Result<bool, String> {
+    windows::front_named(pid, window)
+}
 
 /// The helper's process: runs until its task stops it; the exit code says why it could not start.
 pub fn run() -> i32 {

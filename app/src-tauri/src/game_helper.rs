@@ -12,11 +12,18 @@
 //!   `--game-helper-setup` as its first argument. It alone installs, re-installs and removes the
 //!   helper (its exe, the record of what it may launch, its task) and starts the task: one prompt
 //!   per change. Turning the helper back on over an installation that still matches needs none.
-//! - **The signal** ([`Watch`]): set only while «Только игра» and the helper are on, the installed
-//!   record matches the bound game and launch exe, and a session that game-only applies to has
-//!   connected. Every change is logged with its reason. It fails closed: with the app gone the
+//! - **The signal** ([`Watch`]): set only while «Только игра» and the helper are on (a game of the
+//!   list has «Запускать игру»), the installed record is the list's projection ([`mismatch`]), and
+//!   a session that game-only applies to has connected. Every change is logged with its reason. It fails closed: with the app gone the
 //!   helper idles. An outdated helper keeps working, because what it may do is the record's, which
 //!   this app reads and checks, not the helper exe's.
+//! - **The name** ([`Watch::name`]): the game's window the sessions want in front
+//!   (`HelperSessions::front`) is named to the helper by an event of its own
+//!   (`afklink_game_helper::front_name`). The helper follows it only for a window it matched to its
+//!   record itself; a helper of an earlier revision never looks, and brings forward the game's
+//!   window of its own choosing.
+//! - **The launch** ([`Watch::launch`]): while the signal is on, an event per record game a
+//!   session waits on a closed window of (`HelperSessions::launch`, [`launch_wanted`]).
 //! - **The update** ([`outdated_why`]): the installed helper is outdated when its record names
 //!   another helper revision than the one this app carries (`HELPER_REVISION`, bumped only when
 //!   the helper's behaviour changes — not by every release, whose exe and SHA-256 differ anyway),
@@ -45,13 +52,18 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Serialize;
 use tauri::{Manager, State};
 
-use afklink_core::game::GameBinding;
-use afklink_core::game_access::HelperSessions;
+use afklink_core::config::{
+    GameEdit, GameEntry as ListedGame, GameRule, GamesRead, Refused, GAMES_MAX,
+};
+use afklink_core::game::GameLaunch;
+use afklink_core::game_access::{HelperFront, HelperSessions};
 use afklink_core::{lock, AgentControl, Config};
 use afklink_game_helper::{
-    check_launch_exe, default_launch_exe, file_name, parse_line, same_path, utc_stamp, HelperState,
-    Level, Record, StateFile, HELPER_REVISION, LOG_FILE, LOG_OLD_FILE, RECORD_FILE, SETUP_LOG_FILE,
-    SETUP_LOG_OLD_FILE, STATE_FILE, STATE_REFRESH, TASK_PRIORITY, USER_DIR,
+    check_launch_exe, default_launch_exe, file_name, front_name, launch_name, parse_line,
+    same_path, share_program, state_file, utc_stamp, GameEntry, GamesRecord, HelperState, Level,
+    Record, StateFile, HELPER_REVISION, LOG_FILE, LOG_OLD_FILE, MAX_FAILED_STARTS, RECORD_FILE,
+    RECORD_FORMAT_GAMES, SETUP_LOG_FILE, SETUP_LOG_OLD_FILE, STATE_REFRESH, TASK_PRIORITY,
+    USER_DIR,
 };
 use afklink_i18n::{Locale, NativeText};
 
@@ -128,9 +140,10 @@ const PLATFORM_CLIENTS: &[&str] = &[
 pub(crate) enum Mismatch {
     /// No record (or none this app can read), or no task.
     NotInstalled,
-    /// Installed for another game window (another game chosen since).
+    /// Installed for other games: a game added, removed or chosen again, or another number of
+    /// windows of one.
     Game,
-    /// Installed with another launch exe.
+    /// Installed with another rule or launch exe for a game.
     Launch,
     /// The helper itself asks for the setup again (Windows refused its launch, 740).
     NeedsSetup,
@@ -140,8 +153,8 @@ impl Mismatch {
     fn why(self) -> &'static str {
         match self {
             Self::NotInstalled => "the helper is not installed",
-            Self::Game => "it is installed for another game window",
-            Self::Launch => "it is installed with another launch exe",
+            Self::Game => "it is installed for other games or windows",
+            Self::Launch => "it is installed with another rule or launch exe for a game",
             Self::NeedsSetup => "the helper asks for the setup again",
         }
     }
@@ -175,6 +188,16 @@ pub(crate) struct HelperDto {
     failed_launch: bool,
 }
 
+/// The helper's part of one game of the list, as [`HelperDto`] has it for game 1: the launch exe
+/// (chosen, learned or guessed), the learned launcher offered for it, and its failed-launch mark.
+#[derive(Serialize, Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GameLaunchDto {
+    launch_exe: Option<String>,
+    launch_name: Option<String>,
+    found_launch: Option<String>,
+    failed_launch: bool,
+}
+
 /// The task as last read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TaskSeen {
@@ -185,7 +208,8 @@ enum TaskSeen {
 /// What is installed, as last read.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Installed {
-    record: Option<Record>,
+    /// As this app reads it ([`read_installed`]).
+    record: Option<GamesRecord>,
     /// The record is there and could not be read.
     record_error: Option<String>,
     /// `None`: not read, or not readable — not held against the installation.
@@ -206,12 +230,20 @@ impl Installed {
     fn describe(&self) -> String {
         let record = match (&self.record, &self.record_error) {
             (Some(r), _) => format!(
-                "record: launch {}, game window {} class {}, run level {}, helper revision {}, \
-                 exe {}",
-                r.launch_exe,
-                r.window_exe,
-                r.window_class,
-                r.run_level.as_str(),
+                "record: format {}, games [{}], helper revision {}, exe {}",
+                r.format,
+                r.games
+                    .iter()
+                    .map(|g| format!(
+                        "{} class {}, {} window(s), launch {}, run level {}",
+                        g.window_exe,
+                        g.window_class,
+                        g.slots,
+                        g.launch.as_deref().unwrap_or("-"),
+                        g.run_level.as_str()
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; "),
                 r.helper_revision
                     .map_or_else(|| "- (none: 0)".to_string(), |v| v.to_string()),
                 r.helper_sha256
@@ -232,9 +264,9 @@ impl Installed {
 /// Where the launch exe comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LaunchFrom {
-    /// The owner chose it in Settings (`game_launch_exe`).
+    /// The owner chose it in Settings (the game's `launch_exe`).
     Chosen,
-    /// Learned from the game's parent process (`game_launch_learned`).
+    /// Learned from the game's parent process (the game's `launch_learned`).
     Learned,
     /// The guess by name beside the game's exe (`default_launch_exe`).
     Guessed,
@@ -250,68 +282,217 @@ impl LaunchFrom {
     }
 }
 
-/// The launch exe the settings want for the bound game — the owner's choice, else the one learned,
-/// else the guess by name — and whether the helper is on.
+/// One game of the settings' list as the record should have it. No id, name or title: a renamed
+/// game or window is the same game.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Wanted {
+struct WantedGame {
+    window_exe: String,
+    window_class: String,
+    /// Its windows: the clients the helper may run of it.
+    slots: u32,
+    /// Its rule is «Запускать игру».
+    launches: bool,
+    /// The launch exe the settings want for it, whatever the rule — the owner's choice, else the
+    /// one learned, else the guess by name.
     exe: Option<String>,
     from: Option<LaunchFrom>,
-    helper_on: bool,
+}
+
+impl WantedGame {
+    /// As the settings have it, with no file-system call: the guess is [`Self::guessed`]'s.
+    fn of(game: &ListedGame) -> Self {
+        let binding = game.binding();
+        let (exe, from) = match (game.launch_exe(), game.launch_learned()) {
+            (Some(chosen), _) => (Some(chosen.to_string()), Some(LaunchFrom::Chosen)),
+            (None, Some(learned)) => (Some(learned.to_string()), Some(LaunchFrom::Learned)),
+            (None, None) => (None, None),
+        };
+        Self {
+            window_exe: binding.exe_path.clone(),
+            window_class: binding.window_class.clone(),
+            slots: u32::try_from(game.windows().len()).unwrap_or(u32::MAX),
+            launches: game.rule() == GameRule::Launch,
+            exe,
+            from,
+        }
+    }
+
+    /// With no launch exe chosen or learned, the guess by name beside the window's exe: a
+    /// file-system call, never made under the config's lock.
+    fn guessed(mut self) -> Self {
+        if self.exe.is_none() {
+            self.exe = default_launch_exe(&self.window_exe, Path::is_file);
+            self.from = self.exe.as_ref().map(|_| LaunchFrom::Guessed);
+        }
+        self
+    }
+
+    /// As the setup puts it in the record: the launch exe only by the rule.
+    fn projected(&self) -> setup::Game {
+        setup::Game {
+            window_exe: self.window_exe.clone(),
+            window_class: self.window_class.clone(),
+            slots: self.slots,
+            launch: self.exe.clone().filter(|_| self.launches),
+        }
+    }
+
+    /// Whether the record's launch exe for it (`installed`) is the one wanted. Another one still
+    /// is when the one wanted was only learned (the owner chose none): learning never takes a
+    /// working helper off; Settings offers the learned exe instead ([`found_launch`]).
+    fn fits(&self, installed: Option<&str>) -> bool {
+        match (self.launches, self.exe.as_deref(), installed) {
+            (false, _, None) => true,
+            (true, Some(exe), Some(installed)) => {
+                same_path(installed, exe) || self.from == Some(LaunchFrom::Learned)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The settings' list as the record should have it, in the owner's order; `games` is `None` when
+/// the list is unreadable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Wanted {
+    games: Option<Vec<WantedGame>>,
 }
 
 impl Wanted {
-    fn of(config: &Config) -> Self {
-        let helper_on = config.game_helper;
-        let (exe, from) = match (
-            &config.game,
-            &config.game_launch_exe,
-            &config.game_launch_learned,
-        ) {
-            (None, _, _) => (None, None),
-            (Some(_), Some(chosen), _) => (Some(chosen.clone()), Some(LaunchFrom::Chosen)),
-            (Some(_), None, Some(learned)) => (Some(learned.clone()), Some(LaunchFrom::Learned)),
-            (Some(game), None, None) => match default_launch_exe(&game.exe_path, Path::is_file) {
-                Some(guess) => (Some(guess), Some(LaunchFrom::Guessed)),
-                None => (None, None),
-            },
-        };
+    /// The list as read under the config's lock: no file-system call ([`Self::guessed`] after).
+    fn listed(config: &Config) -> Self {
         Self {
-            exe,
-            from,
-            helper_on,
+            games: match config.games() {
+                GamesRead::List(list) => Some(list.iter().map(WantedGame::of).collect()),
+                GamesRead::Unreadable => None,
+            },
         }
     }
 
-    /// An installation with another launch exe still counts as the one needed: the exe wanted was
-    /// only learned (the owner chose none) and the helper is on. Learning never takes a working
-    /// helper off; Settings offers the learned exe instead ([`found_launch`]). With the helper off,
-    /// turning it on installs the learned one.
-    fn keeps_installed(&self) -> bool {
-        self.from == Some(LaunchFrom::Learned) && self.helper_on
+    /// Every game's launch exe guessed where none is chosen or learned: outside the lock.
+    fn guessed(self) -> Self {
+        Self {
+            games: self
+                .games
+                .map(|games| games.into_iter().map(WantedGame::guessed).collect()),
+        }
+    }
+
+    #[cfg(test)]
+    fn of(config: &Config) -> Self {
+        Self::listed(config).guessed()
+    }
+
+    /// A helper is wanted: a game of a readable list has «Запускать игру». With none, the switch
+    /// shows off and the signal stays off, as with the helper off.
+    fn helper_on(&self) -> bool {
+        self.games.iter().flatten().any(|g| g.launches)
+    }
+
+    /// The first game: the one Settings shows.
+    fn first(&self) -> Option<&WantedGame> {
+        self.games.as_ref()?.first()
     }
 
     fn describe(&self) -> String {
-        match (&self.exe, self.from) {
-            (Some(exe), Some(from)) => format!("{exe} ({})", from.as_str()),
-            _ => "-".to_string(),
-        }
+        let Some(games) = &self.games else {
+            return "the game list is unreadable".to_string();
+        };
+        let game = |g: &WantedGame| {
+            format!(
+                "{} class {}, {} window(s), {}launch {}",
+                g.window_exe,
+                g.window_class,
+                g.slots,
+                if g.launches {
+                    "«Запускать игру», "
+                } else {
+                    ""
+                },
+                match (&g.exe, g.from) {
+                    (Some(exe), Some(from)) => format!("{exe} ({})", from.as_str()),
+                    _ => "-".to_string(),
+                }
+            )
+        };
+        format!(
+            "[{}]",
+            games.iter().map(game).collect::<Vec<_>>().join("; ")
+        )
     }
 }
 
-/// The launch exe for the bound game: the owner's, else the one learned, else the default beside it.
-fn launch_for(config: &Config) -> Option<String> {
-    Wanted::of(config).exe
+/// [`Wanted::helper_on`] from the rules alone: no launch exe looked for, for a reader under the
+/// config's lock.
+fn helper_wanted(config: &Config) -> bool {
+    Wanted::listed(config).helper_on()
+}
+
+/// A game's programs as its record entry holds them ([`WantedGame::projected`]): the window exe,
+/// and the launch exe by the rule — the guess aside: no file-system call under the config's lock.
+fn programs(game: &ListedGame) -> (String, Option<String>) {
+    let wanted = WantedGame::of(game);
+    (wanted.window_exe, wanted.exe.filter(|_| wanted.launches))
+}
+
+/// A change of the list (`AgentControl::add_game`, `edit_game`) refused where it makes two games
+/// share a program — the record's own rule ([`share_program`]), which the setup would refuse after
+/// the prompt: the id of the game that already has it.
+pub(crate) fn programs_apart(before: &Config, after: &Config) -> Result<(), Refused> {
+    let (GamesRead::List(old), GamesRead::List(new)) = (before.games(), after.games()) else {
+        return Ok(());
+    };
+    let kept = |g: &ListedGame| {
+        old.iter()
+            .any(|o| o.id() == g.id() && programs(o) == programs(g))
+    };
+    for (i, a) in new.iter().enumerate() {
+        for b in &new[i + 1..] {
+            if share_program(&programs(a), &programs(b)) && !(kept(a) && kept(b)) {
+                let owner = if kept(a) { a } else { b };
+                return Err(Refused::InList(owner.id().to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The settings' projection the setup installs ([`WantedGame::projected`]), or why there is none.
+fn projection(wanted: &Wanted) -> Result<Vec<setup::Game>, (Failure, String)> {
+    let failed = |why: &str| Err((Failure::Failed, why.to_string()));
+    match &wanted.games {
+        None => failed("the game list is unreadable"),
+        Some(games) if games.is_empty() => failed("no game is chosen"),
+        Some(_) if !wanted.helper_on() => failed("no game of the list has «Запускать игру»"),
+        Some(games) => match games.iter().find(|g| g.launches && g.exe.is_none()) {
+            Some(g) => Err((
+                Failure::NotFound,
+                format!("no launch exe beside {}, none chosen", g.window_exe),
+            )),
+            None => Ok(games.iter().map(WantedGame::projected).collect()),
+        },
+    }
+}
+
+/// The record's index of the game whose window is `window_exe`'s with `window_class`: the one map
+/// from the settings' list, in the owner's order, to the record's, which the setup sorts.
+fn record_index(record: &GamesRecord, window_exe: &str, window_class: &str) -> Option<usize> {
+    record.games.iter().position(|g| {
+        same_path(&g.window_exe, window_exe)
+            && g.window_class
+                .trim()
+                .eq_ignore_ascii_case(window_class.trim())
+    })
 }
 
 /// What keeps the installation from being the one needed: no record (this app reads and checks it)
-/// or no task, another game, another launch exe (unless only a learned one differs while the
-/// helper is on: [`Wanted::keeps_installed`]), or the helper asking for the setup again. Which
+/// or no task; the record is not the settings' projection — another set of games or of windows
+/// ([`Mismatch::Game`]), another rule or launch exe for a game ([`Mismatch::Launch`], unless only a
+/// learned one differs: [`WantedGame::fits`]); or the helper asking for the setup again. Which
 /// revision of the helper is installed is not one of them ([`outdated`]): the record, not the
-/// helper exe,
-/// says what the helper may launch and which window it may bring to the front.
+/// helper exe, says what the helper may launch and which windows it may bring to the front.
 fn mismatch(
     installed: &Installed,
-    game: Option<&GameBinding>,
     wanted: &Wanted,
     state: Option<HelperState>,
 ) -> Option<Mismatch> {
@@ -321,26 +502,47 @@ fn mismatch(
     if installed.task == Some(TaskSeen::Absent) {
         return Some(Mismatch::NotInstalled);
     }
-    match game {
-        Some(game)
-            if same_path(&record.window_exe, &game.exe_path)
-                && record.class_matches(&game.window_class) => {}
-        _ => return Some(Mismatch::Game),
+    let Some(games) = &wanted.games else {
+        return Some(Mismatch::Game);
+    };
+    let mut matched: Vec<usize> = Vec::new();
+    for game in games {
+        match record_index(record, &game.window_exe, &game.window_class) {
+            Some(i) if record.games[i].slots == game.slots && !matched.contains(&i) => {
+                matched.push(i);
+            }
+            _ => return Some(Mismatch::Game),
+        }
     }
-    match wanted.exe.as_deref() {
-        Some(launch) if same_path(&record.launch_exe, launch) => {}
-        Some(_) if wanted.keeps_installed() => {}
-        _ => return Some(Mismatch::Launch),
+    if matched.len() != record.games.len() {
+        return Some(Mismatch::Game);
+    }
+    if !games
+        .iter()
+        .zip(&matched)
+        .all(|(g, &i)| g.fits(record.games[i].launch.as_deref()))
+    {
+        return Some(Mismatch::Launch);
     }
     (state == Some(HelperState::NeedsSetup)).then_some(Mismatch::NeedsSetup)
 }
 
-/// The learned launcher Settings offers in place of the installed launch exe: the helper works on
-/// with the installed one until the owner applies it. Only where [`mismatch`] found none.
-fn found_launch(installed: &Installed, wanted: &Wanted) -> Option<String> {
+/// The learned launcher Settings offers in place of an installed launch exe — the first in the
+/// owner's order, with its game's position in the list: the helper works on with the installed one
+/// until the owner applies it. Only where [`mismatch`] found none.
+fn found_launch(installed: &Installed, wanted: &Wanted) -> Option<(usize, String)> {
     let record = installed.record.as_ref()?;
-    let exe = wanted.exe.as_deref()?;
-    (wanted.keeps_installed() && !same_path(&record.launch_exe, exe)).then(|| exe.to_string())
+    wanted
+        .games
+        .iter()
+        .flatten()
+        .enumerate()
+        .find_map(|(at, g)| {
+            let entry = &record.games[record_index(record, &g.window_exe, &g.window_class)?];
+            let (exe, installed) = (g.exe.as_deref()?, entry.launch.as_deref()?);
+            (g.launches && g.from == Some(LaunchFrom::Learned) && !same_path(installed, exe))
+                .then(|| (at, exe.to_string()))
+        })
 }
 
 /// The installation as last read, against the settings: one copy of it, judged by [`mismatch`],
@@ -351,17 +553,23 @@ struct Fit {
     mismatch: Option<Mismatch>,
     /// [`found_launch`], only where nothing else differs.
     found: Option<String>,
+    /// The position in the list of the game `found` is for.
+    found_at: Option<usize>,
     /// [`outdated`]: another revision of the helper is installed, or its task at an older priority.
     outdated: bool,
 }
 
 impl Fit {
+    #[cfg(test)]
     fn of(installed: Installed, config: &Config, state: Option<HelperState>) -> Self {
-        let wanted = Wanted::of(config);
-        let mismatch = mismatch(&installed, config.game.as_ref(), &wanted, state);
-        let found = match mismatch {
-            None => found_launch(&installed, &wanted),
-            Some(_) => None,
+        Self::with(installed, Wanted::of(config), state)
+    }
+
+    fn with(installed: Installed, wanted: Wanted, state: Option<HelperState>) -> Self {
+        let mismatch = mismatch(&installed, &wanted, state);
+        let (found_at, found) = match mismatch {
+            None => found_launch(&installed, &wanted).unzip(),
+            Some(_) => (None, None),
         };
         let outdated = outdated(&installed, HELPER_REVISION);
         Self {
@@ -369,24 +577,25 @@ impl Fit {
             wanted,
             mismatch,
             found,
+            found_at,
             outdated,
         }
     }
 }
 
 /// What the owner asked for when the helper is turned on or set up again ([`GameHelper::turn_on`]).
-/// Every setup installs this build's helper; each ask its own launch exe ([`plan`]).
+/// Every setup installs this build's helper; each ask its own games ([`plan`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ask {
     /// The switch on, «Разрешить», a file chosen («Выбрать», «Изменить»): the setup only when the
-    /// installation does not match ([`mismatch`]), with the launch exe the settings want.
+    /// installation does not match ([`mismatch`]), with the settings' projection.
     Switch,
     /// «Обновить» by «Нужно обновление»: this build's helper in place of an outdated one, with the
-    /// launch exe its record names. A learned launcher is not applied with it: Settings offers it
+    /// games its record names. A learned launcher is not applied with it: Settings offers it
     /// after («Найден другой файл запуска»): the update before the file.
     Update,
-    /// «Заменить» by «Найден другой файл запуска»: the launcher learned from the game's parent in
-    /// place of the launch exe the record names.
+    /// «Заменить» by «Найден другой файл запуска»: the settings' projection, the learned launchers
+    /// in place of the launch exes the record names.
     ApplyFound,
 }
 
@@ -394,7 +603,7 @@ impl Ask {
     fn as_str(self) -> &'static str {
         match self {
             Self::Switch => "the switch on («Разрешить», or a launch exe chosen)",
-            Self::Update => "«Обновить»: this build's helper, the installed launch exe kept",
+            Self::Update => "«Обновить»: this build's helper, the installed games kept",
             Self::ApplyFound => {
                 "«Заменить»: the learned launcher in place of the installed launch exe"
             }
@@ -407,21 +616,24 @@ impl Ask {
 enum Plan {
     /// No setup: the installation is what was asked for already — why.
     Ready(&'static str),
-    /// The setup, installing `launch` as the launch exe — why.
-    Setup { launch: String, why: String },
+    /// The setup, installing `games` — why.
+    Setup {
+        games: Vec<setup::Game>,
+        why: String,
+    },
 }
 
-/// Which setup `ask` needs over the installation as read (`fit`), and the launch exe it installs.
-/// An installation that does not match ([`mismatch`]: none, or no record this app can read, another
-/// game, another file chosen, Windows' 740) is set up as the settings want — `wanted`, the launch
-/// exe [`Wanted`] gives — whatever was asked: Settings shows «Нужно разрешение» + «Разрешить» there,
-/// and a button pressed just before is that. Otherwise only a button runs the setup: «Обновить»
-/// while an outdated helper is installed, with the launch exe its record names; «Заменить» while
-/// a learned launcher differs from it ([`found_launch`]), with that launcher.
-fn plan(ask: Ask, fit: &Fit, wanted: &str) -> Plan {
+/// Which setup `ask` needs over the installation as read (`fit`), and the games it installs. An
+/// installation that does not match ([`mismatch`]: none, or no record this app can read, other
+/// games, another file chosen, Windows' 740) is set up as the settings want — `wanted`, their
+/// projection — whatever was asked: Settings shows «Нужно разрешение» + «Разрешить» there, and a
+/// button pressed just before is that. Otherwise only a button runs the setup: «Обновить» while an
+/// outdated helper is installed, with the games its record names; «Заменить» while a learned
+/// launcher differs from the installed one ([`found_launch`]), with the projection.
+fn plan(ask: Ask, fit: &Fit, wanted: &[setup::Game]) -> Plan {
     if let Some(m) = fit.mismatch {
         return Plan::Setup {
-            launch: wanted.to_string(),
+            games: wanted.to_vec(),
             why: format!("{}: the helper as the settings want it", m.why()),
         };
     }
@@ -429,16 +641,16 @@ fn plan(ask: Ask, fit: &Fit, wanted: &str) -> Plan {
         Ask::Switch => Plan::Ready("the installation already matches"),
         Ask::Update => match (&fit.installed.record, fit.outdated) {
             (Some(record), true) => Plan::Setup {
-                launch: record.launch_exe.clone(),
+                games: record.games.iter().map(setup::Game::from).collect(),
                 why: format!(
-                    "the owner asked for this build's helper (installed: {}); the launch exe its \
-                     record names is kept{}",
+                    "the owner asked for this build's helper (installed: {}); the games its record \
+                     names are kept{}",
                     outdated_why(&fit.installed, HELPER_REVISION)
                         .unwrap_or_else(|| record.helper_sha256.clone()),
                     match &fit.found {
                         Some(found) => format!(
-                            ", the learned one ({found}) is not applied with it — Settings offers \
-                             it after the update"
+                            ", the learned launcher ({found}) is not applied with it — Settings \
+                             offers it after the update"
                         ),
                         None => String::new(),
                     }
@@ -450,14 +662,10 @@ fn plan(ask: Ask, fit: &Fit, wanted: &str) -> Plan {
         },
         Ask::ApplyFound => match &fit.found {
             Some(found) => Plan::Setup {
-                launch: found.clone(),
+                games: wanted.to_vec(),
                 why: format!(
-                    "the owner applied the launcher learned from the game's parent process in \
-                     place of {}",
-                    fit.installed
-                        .record
-                        .as_ref()
-                        .map_or("- (no record)", |r| r.launch_exe.as_str())
+                    "the owner applied the launcher learned from the game's parent process \
+                     ({found}) in place of the installed launch exe"
                 ),
             },
             None => Plan::Ready(
@@ -599,6 +807,45 @@ fn outdated_why(installed: &Installed, revision: u32) -> Option<String> {
     (!why.is_empty()).then(|| why.join("; "))
 }
 
+/// `record.json` as this app reads it: this build's setup's as written; an earlier setup's format 1
+/// as its one game with one window, launched — so a list of exactly that game matches it, and the
+/// helper installed with it works on until its revision asks for «Обновить».
+fn read_installed(bytes: &[u8]) -> Result<GamesRecord, String> {
+    #[derive(serde::Deserialize)]
+    struct Format {
+        format: u32,
+    }
+    let Format { format } =
+        serde_json::from_slice(bytes).map_err(|e| format!("{RECORD_FILE} unreadable: {e}"))?;
+    if format == RECORD_FORMAT_GAMES {
+        return GamesRecord::parse(bytes);
+    }
+    let one = Record::parse(bytes)?;
+    Ok(GamesRecord {
+        format: one.format,
+        helper_sha256: one.helper_sha256,
+        sid: one.sid,
+        written_ms: one.written_ms,
+        task_priority: one.task_priority,
+        helper_revision: one.helper_revision,
+        games: vec![GameEntry {
+            window_exe: one.window_exe,
+            window_class: one.window_class,
+            slots: 1,
+            run_level: one.run_level,
+            run_level_why: one.run_level_why,
+            launch: Some(one.launch_exe),
+        }],
+    })
+}
+
+/// What [`decide`] takes for «Только игра»: the switch — or, with places served, any armed session
+/// on a game slot, whatever the switch (the core lists exactly those in
+/// `HelperSessions::game_only`).
+fn game_only_or_places(game_only: bool, places: bool) -> bool {
+    game_only || places
+}
+
 /// Whether the helper may act now; the reason when not. `seen`: the live sessions in one look
 /// (`AgentControl::helper_sessions`) — the helper acts only for a **connected** one game-only
 /// applies to: with «Только для гостей» on, the owner's own get the whole desktop and never let it
@@ -610,7 +857,7 @@ fn decide(
     mismatch: Option<Mismatch>,
 ) -> Result<(), String> {
     if !enabled {
-        return Err("the helper is off in Settings".into());
+        return Err("the helper is off: no game of the list has «Запускать игру»".into());
     }
     if !game_only {
         return Err("«Только игра» is off".into());
@@ -680,6 +927,59 @@ fn revive_delay(tries: u32) -> Duration {
 /// while the signal is on, so a change reaches the viewer within about a second.
 fn launching(signal_on: bool, state: Option<&StateFile>) -> bool {
     signal_on && state.is_some_and(|s| s.launch_pending)
+}
+
+/// What the sessions are told of a game's launch, from its own state: `Pending` while
+/// [`launching`]; else `Failed` while the signal is on and the helper gave up in this session
+/// ([`gave_up_now`]) — only for a game places say the PC can launch (`can_launch`: places served
+/// and [`launchable`]). Pending first: the helper never writes `launch_pending` while it has given
+/// up.
+fn game_launch(signal_on: bool, state: Option<&StateFile>, can_launch: bool) -> GameLaunch {
+    if launching(signal_on, state) {
+        GameLaunch::Pending
+    } else if can_launch && signal_on && gave_up_now(state) {
+        GameLaunch::Failed
+    } else {
+        GameLaunch::None
+    }
+}
+
+/// What `evaluate` tells the sessions of the game at `position`: its state, and [`game_launch`]
+/// with `Failed` only where places are served and the PC can launch it ([`launchable`]).
+fn launch_at<'a>(
+    on: bool,
+    fit: &Fit,
+    states: &'a [Option<StateFile>],
+    position: usize,
+    places: bool,
+) -> (Option<&'a StateFile>, GameLaunch) {
+    let state = state_of(fit, states, position);
+    (
+        state,
+        game_launch(on, state, places && launchable(fit, position)),
+    )
+}
+
+/// The helper gave up launching the game in its current period — the session that let it act —
+/// as its state says: `gave_up` with no window of the game up, or the period's failed starts in a
+/// row at the limit (a second client given up beside a running one). Not the failed-launch mark,
+/// which outlives the session ([`failed_launch`]: the next session launches again).
+fn gave_up_now(state: Option<&StateFile>) -> bool {
+    state.is_some_and(|s| s.state == HelperState::GaveUp || s.failed_starts >= MAX_FAILED_STARTS)
+}
+
+/// The PC can launch the game at `position` of the settings' list now — places' `rule`: its rule
+/// is «Запускать игру» (so the helper is on, [`Wanted::helper_on`]) and the installation is the
+/// settings' ([`mismatch`]: installed, the same games, and no record game's state asking for the
+/// setup). The sessions on its places are not part of it.
+fn launchable(fit: &Fit, position: usize) -> bool {
+    fit.mismatch.is_none()
+        && fit
+            .wanted
+            .games
+            .as_ref()
+            .and_then(|games| games.get(position))
+            .is_some_and(|game| game.launches)
 }
 
 /// Why [`launching`] says what it says: for the line that logs a change.
@@ -872,6 +1172,9 @@ mod platform {
         pub(super) fn create() -> Result<(Self, bool), String> {
             Err(ONLY.into())
         }
+        pub(super) fn hold(_: &str) -> Result<(Self, bool), String> {
+            Err(ONLY.into())
+        }
         pub(super) fn set(&self, _: bool) -> Result<(), String> {
             Err(ONLY.into())
         }
@@ -973,6 +1276,138 @@ struct Watch {
     reason: String,
     off_since: Option<Instant>,
     sessions: Vec<String>,
+    /// The game's window named to the helper ([`Watch::name`]).
+    front: Option<Named>,
+    /// The record's games whose launch is asked for ([`Watch::launch`]), in order, each with the
+    /// event held for it — `None`: not made, said once.
+    launch: Vec<(usize, Option<platform::Signal>)>,
+}
+
+/// A window named to the helper, and the event that names it: closing it takes the name away.
+/// `None`: the event was not made — said once, not tried again until another window is wanted.
+struct Named {
+    front: HelperFront,
+    _event: Option<platform::Signal>,
+}
+
+impl Watch {
+    /// The one decision on the name: the window `front` (`HelperSessions::front`) is named to the
+    /// helper whatever the signal is — the helper looks at names only while the signal is set —
+    /// the old name closed before the new one is made. The helper follows a name only for a window
+    /// it matched to its record itself (the helper crate's «A named window»). A name not made is
+    /// said once and tried again only for another window. Kernel calls that wait on nothing.
+    fn name(&mut self, front: Option<HelperFront>) {
+        let old = self.front.as_ref().map(|n| n.front);
+        if front == old {
+            return;
+        }
+        self.front = None;
+        let Some(new) = front else {
+            tracing::info!("game helper: named {old:?} → None");
+            return;
+        };
+        let event = match platform::Signal::hold(&front_name(new.pid, new.hwnd as usize)) {
+            Ok((event, existed)) => {
+                if existed {
+                    tracing::warn!(
+                        "game helper: named {old:?} → {front:?} (the name already existed: \
+                         another process made it)"
+                    );
+                } else {
+                    tracing::info!("game helper: named {old:?} → {front:?}");
+                }
+                Some(event)
+            }
+            Err(e) => {
+                tracing::warn!("game helper: {new:?} not named ({e}): the helper's own choice");
+                None
+            }
+        };
+        self.front = Some(Named {
+            front: new,
+            _event: event,
+        });
+    }
+
+    /// The one decision on the launch events: `Launch.<i>` ([`launch_name`]) is held for exactly
+    /// the record's games in `wanted` ([`launch_wanted`], sorted) — its existence is the ask — and
+    /// closed once not. An event not made is said once and made again only after a look that did
+    /// not want it. Kernel calls that wait on nothing.
+    fn launch(&mut self, wanted: Vec<usize>) {
+        let old: Vec<usize> = self.launch.iter().map(|(i, _)| *i).collect();
+        if wanted == old {
+            return;
+        }
+        self.launch.retain(|(i, _)| wanted.contains(i));
+        let mut existed = Vec::new();
+        for &i in wanted.iter().filter(|i| !old.contains(i)) {
+            let event = match platform::Signal::hold(&launch_name(i)) {
+                Ok((event, before)) => {
+                    if before {
+                        existed.push(i);
+                    }
+                    Some(event)
+                }
+                Err(e) => {
+                    tracing::warn!("game helper: the launch of record game {i} not asked ({e})");
+                    None
+                }
+            };
+            self.launch.push((i, event));
+        }
+        self.launch.sort_unstable_by_key(|(i, _)| *i);
+        if existed.is_empty() {
+            tracing::info!("game helper: a launch asked for record games {old:?} → {wanted:?}");
+        } else {
+            tracing::warn!(
+                "game helper: a launch asked for record games {old:?} → {wanted:?} (the events of \
+                 {existed:?} already existed: another process made them)"
+            );
+        }
+    }
+}
+
+/// [`HelperState::NeedsSetup`] when any record game's state says it (Windows' 740 for that game's
+/// launch): the setup is asked for the whole installation.
+fn setup_asked(states: &[Option<StateFile>]) -> Option<HelperState> {
+    states
+        .iter()
+        .flatten()
+        .map(|s| s.state)
+        .find(|s| *s == HelperState::NeedsSetup)
+}
+
+/// The state of the game at `position` of the settings' list: its record game's ([`record_index`]),
+/// from `states` in the record's order. `None`: no such game, or no fresh state of it.
+fn state_of<'a>(
+    fit: &Fit,
+    states: &'a [Option<StateFile>],
+    position: usize,
+) -> Option<&'a StateFile> {
+    let game = fit.wanted.games.as_ref()?.get(position)?;
+    let index = record_index(
+        fit.installed.record.as_ref()?,
+        &game.window_exe,
+        &game.window_class,
+    )?;
+    states.get(index)?.as_ref()
+}
+
+/// The record's games whose launch the app asks for: those at `positions` of the settings' list
+/// (`HelperSessions::launch`), mapped by [`record_index`] — only while the signal is on: with it
+/// off the helper looks at nothing, and no ask outlives the sessions that made it.
+fn launch_wanted(on: bool, fit: &Fit, positions: &[usize]) -> Vec<usize> {
+    let (true, Some(record), Some(games)) = (on, &fit.installed.record, &fit.wanted.games) else {
+        return Vec::new();
+    };
+    let mut wanted: Vec<usize> = positions
+        .iter()
+        .filter_map(|&p| games.get(p))
+        .filter_map(|g| record_index(record, &g.window_exe, &g.window_class))
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    wanted
 }
 
 /// What [`GameHelper::revive`] remembers.
@@ -1005,7 +1440,7 @@ struct Learner {
 }
 
 /// The locks, and the one order they are taken in. `change` first, or not at all: taken blocking
-/// only by a command's thread that holds nothing (`set_enabled`, `update`, `choose_launch`),
+/// only by a command's thread that holds nothing (`set_rule`, `update`, `choose_launch`),
 /// otherwise only tried (`refresh_unless_changing`; `revive`, under `revive` — the watch thread's
 /// own, taken with nothing held). Under them every other lock — these, and the agent's config and
 /// state — is taken alone and let go before the next: a value read under a short `let`, never a
@@ -1019,7 +1454,9 @@ struct Shared {
     sid: Result<String, String>,
     dir: Result<PathBuf, String>,
     installed: Mutex<Installed>,
-    state: Mutex<Option<StateFile>>,
+    /// Each record game's fresh state, in the record's order ([`Self::reread_state`]); the first,
+    /// `state.json`, is also the helper's own: whether it runs, and asks for the setup again.
+    state: Mutex<Vec<Option<StateFile>>>,
     /// The newest `state.json` read, fresh or not: when it was written (Unix ms), for the lines on a
     /// stopped helper.
     state_seen_ms: Mutex<Option<u64>>,
@@ -1131,7 +1568,7 @@ impl GameHelper {
             sid,
             dir,
             installed: Mutex::new(Installed::default()),
-            state: Mutex::new(None),
+            state: Mutex::new(Vec::new()),
             state_seen_ms: Mutex::new(None),
             state_error: Mutex::new(None),
             revive: Mutex::new(Revive {
@@ -1144,6 +1581,8 @@ impl GameHelper {
                 reason: "not decided yet".into(),
                 off_since: None,
                 sessions: Vec::new(),
+                front: None,
+                launch: Vec::new(),
             }),
             version_note: Mutex::new(None),
             update_due: AtomicBool::new(false),
@@ -1157,7 +1596,8 @@ impl GameHelper {
     fn watch(self) {
         self.mirror();
         self.refresh("the app started");
-        let (fit, (enabled, game_only)) = self.fit_with(|c| (c.game_helper, c.game_only));
+        let (fit, game_only) = self.fit_with(|c| c.game_only);
+        let enabled = fit.wanted.helper_on();
         tracing::info!(
             enabled,
             game_only,
@@ -1205,8 +1645,7 @@ impl GameHelper {
     /// parent is a debug line with why.
     fn learn(&self, learner: &mut Learner) {
         let window_exe = lock(&self.0.control.config)
-            .game
-            .as_ref()
+            .game()
             .map(|g| g.exe_path.clone());
         let Some(window_exe) = window_exe else {
             if learner.game.take().is_some() {
@@ -1299,11 +1738,7 @@ impl GameHelper {
     /// Keep a launcher just found for `window_exe` — if that is still the game.
     fn learned(&self, window_exe: &str, launcher: &str, game_pid: u32, parent_pid: u32) {
         let mut config = lock(&self.0.control.config);
-        if !config
-            .game
-            .as_ref()
-            .is_some_and(|g| g.exe_matches(window_exe))
-        {
+        if !config.game().is_some_and(|g| g.exe_matches(window_exe)) {
             tracing::debug!(
                 launcher,
                 "game helper: the game changed meanwhile; the launcher found for the last one is \
@@ -1312,8 +1747,7 @@ impl GameHelper {
             return;
         }
         if config
-            .game_launch_learned
-            .as_deref()
+            .game_launch_learned()
             .is_some_and(|l| same_path(l, launcher))
         {
             tracing::debug!(
@@ -1324,16 +1758,16 @@ impl GameHelper {
             );
             return;
         }
-        let was = config.game_launch_learned.replace(launcher.to_string());
+        let was = config.set_game_launch_learned(Some(launcher.to_string()));
         tracing::info!(
             learned = %launcher,
             was = %was.as_deref().unwrap_or("-"),
-            chosen = %config.game_launch_exe.as_deref().unwrap_or("- (none)"),
-            helper_on = config.game_helper,
+            chosen = %config.game_launch_exe().unwrap_or("- (none)"),
+            helper_on = config.game_helper(),
             game_pid,
             parent_pid,
             "game helper: the game's launcher learned from its parent process{}",
-            if config.game_launch_exe.is_some() {
+            if config.game_launch_exe().is_some() {
                 "; the owner's choice still goes first"
             } else {
                 ""
@@ -1363,7 +1797,7 @@ impl GameHelper {
             return installed;
         };
         match std::fs::read(dir.join(RECORD_FILE)) {
-            Ok(bytes) => match Record::parse(&bytes) {
+            Ok(bytes) => match read_installed(&bytes) {
                 Ok(record) => installed.record = Some(record),
                 Err(e) => installed.record_error = Some(e),
             },
@@ -1408,7 +1842,7 @@ impl GameHelper {
             Err(_) => None,
         };
         self.reread_state();
-        let state = lock(&self.0.state).clone();
+        let state = self.helper_state();
         tracing::info!(
             dir = %self.0.dir.as_ref().map_or_else(|e| format!("unknown ({e})"), |d| d.display().to_string()),
             carried_revision = HELPER_REVISION,
@@ -1434,22 +1868,40 @@ impl GameHelper {
         }
     }
 
+    /// The first record game's state: the helper's own.
+    fn helper_state(&self) -> Option<StateFile> {
+        lock(&self.0.state).first().cloned().flatten()
+    }
+
+    /// Each record game's state file ([`state_file`]) from both data directories, the newest if
+    /// fresh; changes logged per game.
     fn reread_state(&self) {
         let Ok(dir) = &self.0.dir else {
             return;
         };
-        let mut states = Vec::new();
+        let games = lock(&self.0.installed)
+            .record
+            .as_ref()
+            .map_or(1, |r| r.games.len());
+        let mut fresh = Vec::new();
+        let mut seen_ms = None;
         let mut errors = Vec::new();
-        for path in [dir.join(STATE_FILE), dir.join(USER_DIR).join(STATE_FILE)] {
-            match std::fs::read(&path).map_err(|e| (e.kind(), e.to_string())) {
-                Ok(bytes) => match StateFile::parse(&bytes) {
-                    Ok(state) => states.push(state),
-                    Err(e) => errors.push(format!("{}: {e}", path.display())),
-                },
-                // Not written yet, or removed by a setup: nothing to show.
-                Err((std::io::ErrorKind::NotFound, _)) => {}
-                Err((_, e)) => errors.push(format!("{}: {e}", path.display())),
+        for game in 0..games {
+            let file = state_file(game);
+            let mut states = Vec::new();
+            for path in [dir.join(&file), dir.join(USER_DIR).join(&file)] {
+                match std::fs::read(&path).map_err(|e| (e.kind(), e.to_string())) {
+                    Ok(bytes) => match StateFile::parse(&bytes) {
+                        Ok(state) => states.push(state),
+                        Err(e) => errors.push(format!("{}: {e}", path.display())),
+                    },
+                    // Not written yet, or removed by a setup: nothing to show.
+                    Err((std::io::ErrorKind::NotFound, _)) => {}
+                    Err((_, e)) => errors.push(format!("{}: {e}", path.display())),
+                }
             }
+            seen_ms = seen_ms.max(states.iter().map(|s| s.updated_ms).max());
+            fresh.push(fresh_state(states, SystemTime::now()));
         }
         let errors = (!errors.is_empty()).then(|| errors.join("; "));
         {
@@ -1461,16 +1913,19 @@ impl GameHelper {
                 *last = errors;
             }
         }
-        *lock(&self.0.state_seen_ms) = states.iter().map(|s| s.updated_ms).max();
-        let fresh = fresh_state(states, SystemTime::now());
+        *lock(&self.0.state_seen_ms) = seen_ms;
         let mut state = lock(&self.0.state);
-        let before = state
-            .as_ref()
-            .map(|s| (s.state, s.launch_pending, s.failed_launch_since_ms));
-        let after = fresh
-            .as_ref()
-            .map(|s| (s.state, s.launch_pending, s.failed_launch_since_ms));
-        if before != after {
+        for (game, fresh) in fresh.iter().enumerate() {
+            let before = state
+                .get(game)
+                .and_then(Option::as_ref)
+                .map(|s| (s.state, s.launch_pending, s.failed_launch_since_ms));
+            let after = fresh
+                .as_ref()
+                .map(|s| (s.state, s.launch_pending, s.failed_launch_since_ms));
+            if before == after {
+                continue;
+            }
             let mark = |s: Option<(HelperState, bool, Option<u64>)>| match s {
                 None => "- (no fresh state.json)".to_string(),
                 Some((_, _, None)) => "not set".to_string(),
@@ -1485,7 +1940,7 @@ impl GameHelper {
                 was_failed_launch = %mark(before),
                 shows_failed_launch = failed_launch(fresh.as_ref()),
                 reason = %fresh.as_ref().map_or("", |s| s.reason.as_str()),
-                "game helper: its state"
+                "game helper: the state of record game {game}"
             );
         }
         *state = fresh;
@@ -1499,8 +1954,8 @@ impl GameHelper {
     /// that runs with a stale file (the helper hangs, or cannot write) is said once, not restarted.
     fn revive(&self, now: Instant) {
         // Each read under a lock of its own, let go at once — before `revive` is taken.
-        let fresh = lock(&self.0.state).is_some();
-        let enabled = lock(&self.0.control.config).game_helper;
+        let fresh = self.helper_state().is_some();
+        let enabled = helper_wanted(&lock(&self.0.control.config));
         let installed = lock(&self.0.installed).clone();
         let wanted = revive_wanted(enabled, &installed, fresh);
         let mut revive = lock(&self.0.revive);
@@ -1601,10 +2056,13 @@ impl GameHelper {
     /// kept alive by a temporary to the end of a statement, across a call that takes it again,
     /// leaves one thread waiting on itself, the config held: «Установить» hangs the window.)
     fn fit_with<T>(&self, read: impl FnOnce(&Config) -> T) -> (Fit, T) {
-        let state = lock(&self.0.state).as_ref().map(|s| s.state);
+        let state = setup_asked(&lock(&self.0.state));
         let installed = lock(&self.0.installed).clone();
-        let config = lock(&self.0.control.config);
-        (Fit::of(installed, &config, state), read(&config))
+        let (listed, read) = {
+            let config = lock(&self.0.control.config);
+            (Wanted::listed(&config), read(&config))
+        };
+        (Fit::with(installed, listed.guessed(), state), read)
     }
 
     /// [`Self::fit_with`], nothing else read.
@@ -1616,7 +2074,7 @@ impl GameHelper {
     /// starts, and one when it ends.
     fn note_found(&self, fit: &Fit) {
         let found = fit.found.clone();
-        let installed = fit.installed.record.as_ref().map(|r| r.launch_exe.as_str());
+        let installed = fit.installed.describe();
         let mut last = lock(&self.0.found_note);
         if *last == found {
             return;
@@ -1624,7 +2082,7 @@ impl GameHelper {
         match (&found, last.as_ref()) {
             (Some(learned), _) => tracing::info!(
                 learned = %learned,
-                installed = %installed.unwrap_or("- (no record)"),
+                installed = %installed,
                 outdated = fit.outdated,
                 "game helper: the launcher learned from the game's parent is not the installed \
                  launch exe; the helper works on with the installed one, and Settings offers the \
@@ -1637,7 +2095,7 @@ impl GameHelper {
             ),
             (None, Some(was)) => tracing::info!(
                 was = %was,
-                installed = %installed.unwrap_or("- (no record)"),
+                installed = %installed,
                 "game helper: the learned launcher is offered no more (applied, a file chosen, the \
                  helper off, or another game)"
             ),
@@ -1744,8 +2202,10 @@ impl GameHelper {
         let sessions = seen.game_only.clone();
         // Read before the watch is taken, each under a lock of its own: no lock is held inside
         // another here, and under the watch's nothing else of the helper's is taken.
-        let helper_state = lock(&self.0.state).clone();
-        let (fit, (game_only, enabled)) = self.fit_with(|c| (c.game_only, c.game_helper));
+        let states = lock(&self.0.state).clone();
+        let (fit, game_only) = self.fit_with(|c| c.game_only);
+        let enabled = fit.wanted.helper_on();
+        let game_only = game_only_or_places(game_only, afklink_core::places::PLACES_ENABLED);
         let decision = decide(&seen, game_only, enabled, fit.mismatch);
         self.note_version(&fit, enabled);
         self.note_found(&fit);
@@ -1819,12 +2279,31 @@ impl GameHelper {
             );
         }
         // Under the watch, as the signal: two callers cannot tell the sessions in the wrong order.
-        let launch = launching(on, helper_state.as_ref());
-        if launch != self.0.control.game_launching() {
-            let told = launching_why(on, &reason, helper_state.as_ref());
-            self.0
-                .control
-                .set_game_launching(launch, &format!("{told}{asked}"));
+        watch.name(seen.front);
+        watch.launch(launch_wanted(on, &fit, &seen.launch));
+        let places = afklink_core::places::PLACES_ENABLED;
+        for position in 0..GAMES_MAX {
+            let (state, launch) = launch_at(on, &fit, &states, position, places);
+            if launch != self.0.control.game_launching(position) {
+                let told = match (launch, state) {
+                    (GameLaunch::Failed, Some(s)) => format!(
+                        "the helper gave up launching the game in this session ({}, {} failed \
+                         starts in a row: {})",
+                        s.state.as_str(),
+                        s.failed_starts,
+                        s.reason
+                    ),
+                    _ => launching_why(on, &reason, state),
+                };
+                self.0
+                    .control
+                    .set_game_launching(position, launch, &format!("{told}{asked}"));
+            }
+            if places {
+                let why = fit.mismatch.map_or("the game's rule", Mismatch::why);
+                let can = launchable(&fit, position);
+                self.0.control.set_game_launchable(position, can, why);
+            }
         }
         watch.reason = reason;
         watch.sessions = sessions;
@@ -1850,17 +2329,39 @@ impl GameHelper {
         }
     }
 
-    pub(crate) fn dto(&self) -> HelperDto {
-        let (fit, enabled) = self.fit_with(|c| c.game_helper);
-        let (state, failed_launch) = {
-            let state = lock(&self.0.state);
-            (
-                state.as_ref().map(|s| s.state),
-                failed_launch(state.as_ref()),
-            )
-        };
-        let launch = fit.wanted.exe;
-        HelperDto {
+    /// [`Self::dto_with`]'s [`HelperDto`] alone.
+    #[cfg(test)]
+    fn dto(&self) -> HelperDto {
+        self.dto_with(|_| ()).0
+    }
+
+    /// Settings' [`HelperDto`], the helper's part of each game of the list by position ([`GameLaunchDto`]),
+    /// and `read` of the config the list was read from — one snapshot, so the positions agree.
+    pub(crate) fn dto_with<T>(
+        &self,
+        read: impl FnOnce(&Config) -> T,
+    ) -> (HelperDto, Vec<GameLaunchDto>, T) {
+        let (fit, read) = self.fit_with(read);
+        let enabled = fit.wanted.helper_on();
+        let states = lock(&self.0.state);
+        let games = fit
+            .wanted
+            .games
+            .iter()
+            .flatten()
+            .enumerate()
+            .map(|(at, g)| GameLaunchDto {
+                launch_name: g.exe.as_deref().map(|l| file_name(l).to_string()),
+                launch_exe: g.exe.clone(),
+                found_launch: fit.found.clone().filter(|_| fit.found_at == Some(at)),
+                failed_launch: failed_launch(state_of(&fit, &states, at)),
+            })
+            .collect();
+        let first = state_of(&fit, &states, 0);
+        let (state, failed_launch) = (first.map(|s| s.state), failed_launch(first));
+        drop(states);
+        let launch = fit.wanted.first().and_then(|g| g.exe.clone());
+        let dto = HelperDto {
             enabled,
             launch_name: launch.as_deref().map(|l| file_name(l).to_string()),
             launch_exe: launch,
@@ -1870,12 +2371,58 @@ impl GameHelper {
             found_launch: fit.found,
             state,
             failed_launch,
+        };
+        (dto, games, read)
+    }
+
+    /// The game a change of the helper is for: the one with id `game`, else game 1 (the single-game
+    /// switch and «Выбрать»). `Ok(None)`: the list has no game. An id not in it is refused.
+    fn target(&self, game: Option<&str>) -> Result<Option<String>, Failure> {
+        let config = lock(&self.0.control.config);
+        match game {
+            Some(id) if config.game_by_id(id).is_some() => Ok(Some(id.to_string())),
+            Some(_) => {
+                tracing::warn!("game helper: a change for a game not in the list, refused");
+                Err(Failure::Failed)
+            }
+            None => Ok(config.first_game().map(|g| g.id().to_string())),
+        }
+    }
+
+    /// The game `game`'s rule is «Запускать игру». No game: not.
+    fn launches(&self, game: Option<&str>) -> bool {
+        let config = lock(&self.0.control.config);
+        game.and_then(|id| config.game_by_id(id))
+            .is_some_and(|(_, g)| g.rule() == GameRule::Launch)
+    }
+
+    /// `edit` of `game` — its rule or its launch exe — saved as `what` (no game: nothing changed,
+    /// the file saved as before).
+    fn save_edit(&self, what: &str, game: Option<&str>, edit: GameEdit) -> Result<(), Failure> {
+        let mut refused = None;
+        self.save(what, |c| {
+            if let Some(id) = game {
+                refused = c.edit_game(id, edit).err();
+            }
+        });
+        match refused {
+            // The game is gone (removed meanwhile): nothing goes on with it.
+            Some(why) => {
+                tracing::warn!(?why, "game helper: {what} not set: the change stops here");
+                Err(Failure::Failed)
+            }
+            None => Ok(()),
         }
     }
 
     fn save(&self, what: &str, change: impl FnOnce(&mut Config)) {
         let mut config = lock(&self.0.control.config);
         change(&mut config);
+        // A game's rule is what places show of it (`pl.games[].rule`): into the core's policy, as
+        // the other game settings go. Places only: with them off the policy needs nothing of it.
+        if afklink_core::places::PLACES_ENABLED {
+            self.0.control.take_game_policy(&config, what);
+        }
         if let Err(e) = config.save() {
             tracing::warn!(
                 "game helper: {what} not saved to config.json: {e:#}; in force until exit"
@@ -1928,16 +2475,24 @@ impl GameHelper {
         outcome
     }
 
-    /// The switch: on, after the setup when the installation does not match; off at once, then
-    /// the removal. `Ok` also when the owner did not confirm.
-    fn set_enabled(&self, enabled: bool, owner: Option<usize>) -> Result<(), Failure> {
+    /// The rule of the game with id `game` (none: game 1) — «Запускать игру» on, after the setup
+    /// when the installation does not match, given back when it does not happen; off at once,
+    /// then the setup without it while another game launches, else the removal. `Ok` also when
+    /// the owner did not confirm.
+    fn set_rule(
+        &self,
+        game: Option<&str>,
+        launch: bool,
+        owner: Option<usize>,
+    ) -> Result<(), Failure> {
         let _one = lock(&self.0.change);
-        tracing::info!(enabled, "game helper switched in Settings");
-        if enabled {
-            self.turn_on(owner, Ask::Switch).map(|_| ())
+        let game = self.target(game)?;
+        tracing::info!(enabled = launch, "game helper switched in Settings");
+        if launch {
+            self.turn_on(game.as_deref(), owner, Ask::Switch)
+                .map(|_| ())
         } else {
-            self.turn_off(owner);
-            Ok(())
+            self.turn_off(game.as_deref(), owner)
         }
     }
 
@@ -1949,8 +2504,14 @@ impl GameHelper {
     /// offers either only while the helper is on. `Ok` also when the owner did not confirm: the
     /// installed helper then works on as it was.
     fn update(&self, owner: Option<usize>, ask: Ask) -> Result<(), Failure> {
+        self.update_with(owner, ask, afklink_core::places::PLACES_ENABLED)
+    }
+
+    /// [`Self::update`] where places are served (`places`) or not.
+    fn update_with(&self, owner: Option<usize>, ask: Ask, places: bool) -> Result<(), Failure> {
         let _one = lock(&self.0.change);
-        let (fit, enabled) = self.fit_with(|c| c.game_helper);
+        let fit = self.fit();
+        let enabled = fit.wanted.helper_on();
         let record = fit.installed.record.as_ref();
         tracing::info!(
             enabled,
@@ -1961,7 +2522,7 @@ impl GameHelper {
             carried_revision = HELPER_REVISION,
             installed_exe = %record.map_or("- (no record)", |r| r.helper_sha256.as_str()),
             carried_exe = HELPER_SHA256,
-            installed_launch = %record.map_or("-", |r| r.launch_exe.as_str()),
+            installed = %fit.installed.describe(),
             outdated = fit.outdated,
             mismatch = fit.mismatch.map_or("none", Mismatch::why),
             launch = %fit.wanted.describe(),
@@ -1969,32 +2530,51 @@ impl GameHelper {
             "game helper: the owner pressed {}",
             ask.as_str()
         );
-        self.turn_on(owner, ask).map(|_| ())
+        // The rules stay as they are: with none launching, game 1's goes on, as any setup does —
+        // only for the single game; the list's rules are each game's own.
+        if enabled {
+            return self.install_wanted(owner, ask).map(|_| ());
+        }
+        if places {
+            tracing::info!(
+                "game helper: no game launches: «{}» changes no rule",
+                ask.as_str()
+            );
+            return Ok(());
+        }
+        let first = lock(&self.0.control.config)
+            .first_game()
+            .map(|g| g.id().to_string());
+        self.turn_on(first.as_deref(), owner, ask).map(|_| ())
     }
 
-    /// `Ok(true)`: on; `Ok(false)`: the owner did not confirm. `ask`: what the owner pressed — the
-    /// switch runs the setup only when the installation does not match, «Обновить» also when only
-    /// the helper's revision (or its task's priority) differs, «Заменить» also when only a learned launch exe does ([`plan`]).
-    fn turn_on(&self, owner: Option<usize>, ask: Ask) -> Result<bool, Failure> {
-        let (game, launch, lang) = {
-            let config = lock(&self.0.control.config);
-            (
-                config.game.clone(),
-                launch_for(&config),
-                config.lang.clone(),
-            )
-        };
-        let Some(game) = game else {
-            tracing::warn!("game helper: not turned on: no game is chosen");
-            return Err(Failure::Failed);
-        };
-        let Some(launch) = launch else {
-            tracing::warn!(
-                game = %game.exe_path,
-                "game helper: not turned on: no launch exe beside the game's, none chosen"
-            );
-            return Err(Failure::NotFound);
-        };
+    /// `Ok(true)`: on; `Ok(false)`: the owner did not confirm. The rule of `game` is set to
+    /// «Запускать игру» before anything, so the settings' projection has it, and given back — to
+    /// that game alone — when the helper does not come on ([`Self::install_wanted`]).
+    fn turn_on(&self, game: Option<&str>, owner: Option<usize>, ask: Ask) -> Result<bool, Failure> {
+        let was_on = self.launches(game);
+        if !was_on {
+            self.save_edit(
+                "the helper's switch",
+                game,
+                GameEdit::Rule(GameRule::Launch),
+            )?;
+        }
+        let result = self.install_wanted(owner, ask);
+        if !was_on && !matches!(result, Ok(true)) {
+            // Gone meanwhile: nothing to give back (said by `save_edit`).
+            let _ = self.save_edit("the helper's switch", game, GameEdit::Rule(GameRule::None));
+            self.evaluate("the helper did not come on");
+        }
+        result
+    }
+
+    /// The helper as the settings want it. `ask`: what the owner pressed — the switch runs the
+    /// setup only when the installation does not match, «Обновить» also when only the helper's
+    /// revision (or its task's priority) differs, «Заменить» also when only a learned launch exe
+    /// does ([`plan`]).
+    fn install_wanted(&self, owner: Option<usize>, ask: Ask) -> Result<bool, Failure> {
+        let lang = lock(&self.0.control.config).lang.clone();
         let sid = self.0.sid.clone().map_err(|e| {
             tracing::warn!("game helper: not turned on: the owner's SID is not known ({e})");
             Failure::Failed
@@ -2004,25 +2584,24 @@ impl GameHelper {
         // `installed` kept alive by a temporary to the end of the statement would outlive a call
         // that takes it again — the thread waiting on itself, holding the config; the window hung.
         let fit = self.fit();
-        let planned = plan(ask, &fit, &launch);
+        let wanted = projection(&fit.wanted).map_err(|(failure, why)| {
+            tracing::warn!(wanted = %fit.wanted.describe(), "game helper: not turned on: {why}");
+            failure
+        })?;
+        let planned = plan(ask, &fit, &wanted);
         tracing::debug!(
             ask = ask.as_str(),
             needed = fit.mismatch.map_or("none", Mismatch::why),
             outdated = fit.outdated,
-            installed_launch = %fit
-                .installed
-                .record
-                .as_ref()
-                .map_or("- (no record)", |r| r.launch_exe.as_str()),
+            installed = %fit.installed.describe(),
             wanted = %fit.wanted.describe(),
             found = %fit.found.as_deref().unwrap_or("-"),
             plan = ?planned,
             "game helper: turning on: the installation against the settings and what was asked"
         );
-        let (launch, reason) = match planned {
-            Plan::Setup { launch, why } => (launch, why),
+        let (games, reason) = match planned {
+            Plan::Setup { games, why } => (games, why),
             Plan::Ready(why) => {
-                self.save("the helper's switch", |c| c.game_helper = true);
                 tracing::info!(
                     ask = ask.as_str(),
                     outdated = fit.outdated,
@@ -2046,7 +2625,6 @@ impl GameHelper {
         };
         tracing::info!(
             ask = ask.as_str(),
-            launch = %launch,
             "game helper: the setup is needed: {reason}"
         );
         // The task's description in Task Scheduler, in the window's language now: the setting
@@ -2059,16 +2637,13 @@ impl GameHelper {
         );
         let action = setup::Action::Install(setup::Install {
             sid,
-            launch_exe: launch.clone(),
-            window_exe: game.exe_path.clone(),
-            window_class: game.window_class.clone(),
             locale,
+            games: games.clone(),
         });
         match self.run_setup(&action, owner) {
             Outcome::Done => {
-                self.save("the helper's switch", |c| c.game_helper = true);
                 self.refresh("after the setup");
-                self.check_after_setup(ask, &launch);
+                self.check_after_setup(ask, &games);
                 Ok(true)
             }
             Outcome::Cancelled => {
@@ -2083,28 +2658,28 @@ impl GameHelper {
     }
 
     /// After a setup that went through: whether the installation read again is what was asked —
-    /// this build's helper with `launch`. Each difference is a warning; a learned launcher still
-    /// offered after «Обновить», which keeps the installed launch exe, is a debug line.
-    fn check_after_setup(&self, ask: Ask, launch: &str) {
+    /// this build's helper with `games`. Each difference is a warning; a learned launcher still
+    /// offered after «Обновить», which keeps the installed games, is a debug line.
+    fn check_after_setup(&self, ask: Ask, games: &[setup::Game]) {
         let after = self.fit();
-        let record_launch = after
-            .installed
-            .record
-            .as_ref()
-            .map(|r| r.launch_exe.as_str());
+        let as_asked = after.installed.record.as_ref().is_some_and(|record| {
+            let mut put: Vec<setup::Game> = record.games.iter().map(setup::Game::from).collect();
+            put.retain(|p| !games.contains(p));
+            put.is_empty() && record.games.len() == games.len()
+        });
         if let Some(left) = after.mismatch {
             tracing::warn!(
                 ask = ask.as_str(),
                 "game helper: after the setup the installation still differs: {}",
                 left.why()
             );
-        } else if !record_launch.is_some_and(|l| same_path(l, launch)) {
+        } else if !as_asked {
             tracing::warn!(
                 ask = ask.as_str(),
-                installed = %launch,
-                record = %record_launch.unwrap_or("- (no record)"),
-                "game helper: after the setup the record names another launch exe than the one \
-                 installed"
+                asked = ?games,
+                "game helper: after the setup the record names other games than the ones asked \
+                 for: {}",
+                after.installed.describe()
             );
         } else if after.outdated {
             tracing::warn!(
@@ -2118,8 +2693,7 @@ impl GameHelper {
             if ask == Ask::Update {
                 tracing::debug!(
                     found = %found,
-                    launch = %launch,
-                    "game helper: updated to this build's helper with the installed launch exe, as \
+                    "game helper: updated to this build's helper with the installed games, as \
                      asked; the learned launcher is offered now («Найден другой файл запуска»)"
                 );
             } else {
@@ -2133,24 +2707,33 @@ impl GameHelper {
         } else {
             tracing::debug!(
                 ask = ask.as_str(),
-                launch = %launch,
                 "game helper: after the setup the installation is the one asked for, this build's \
                  helper"
             );
         }
     }
 
-    fn turn_off(&self, owner: Option<usize>) {
-        self.save("the helper's switch", |c| c.game_helper = false);
+    /// `game`'s rule off at once. Another game still launching: the setup without it (declined:
+    /// the rule stays off, and «Нужно разрешение» says the installation differs); none: the
+    /// removal.
+    fn turn_off(&self, game: Option<&str>, owner: Option<usize>) -> Result<(), Failure> {
+        self.save_edit("the helper's switch", game, GameEdit::Rule(GameRule::None))?;
         // The signal first: the helper does nothing from its next look.
         self.evaluate("turned off");
+        let others = helper_wanted(&lock(&self.0.control.config));
+        if others {
+            tracing::info!(
+                "game helper: another game still has «Запускать игру»: set up again without this one"
+            );
+            return self.install_wanted(owner, Ask::Switch).map(|_| ());
+        }
         self.refresh("turning the helper off");
         if !lock(&self.0.installed).present() {
             tracing::info!("game helper off; nothing installed to remove");
-            return;
+            return Ok(());
         }
         let Ok(sid) = self.0.sid.clone() else {
-            return;
+            return Ok(());
         };
         match self.run_setup(&setup::Action::Remove { sid }, owner) {
             Outcome::Done => tracing::info!("game helper off and removed"),
@@ -2163,25 +2746,37 @@ impl GameHelper {
             ),
         }
         self.refresh("after turning the helper off");
+        Ok(())
     }
 
-    /// Windows' Open dialog in the game's folder; a chosen exe becomes the launch exe and the setup
-    /// runs (also to turn the helper on, when it is off). The owner not confirming keeps the
-    /// previous exe when the helper was on.
-    fn choose_launch(&self, owner: Option<usize>, locale: Locale) -> Result<(), Failure> {
+    /// Windows' Open dialog in the folder of the game with id `game` (none: game 1); a chosen exe
+    /// becomes its launch exe and the setup runs (also to turn its rule on, when it is off). The
+    /// owner not confirming keeps the previous exe when the rule was on.
+    fn choose_launch(
+        &self,
+        game: Option<&str>,
+        owner: Option<usize>,
+        locale: Locale,
+    ) -> Result<(), Failure> {
         let _one = lock(&self.0.change);
-        let (game, was_on, previous) = {
+        let id = self.target(game)?;
+        let chosen = {
             let config = lock(&self.0.control.config);
-            (
-                config.game.clone(),
-                config.game_helper,
-                config.game_launch_exe.clone(),
-            )
+            id.as_deref()
+                .and_then(|id| config.game_by_id(id))
+                .map(|(_, g)| {
+                    (
+                        g.binding().clone(),
+                        g.rule() == GameRule::Launch,
+                        g.launch_exe().map(str::to_string),
+                    )
+                })
         };
-        let Some(game) = game else {
+        let Some((game, was_on, previous)) = chosen else {
             tracing::warn!("game helper: no game, so no launch exe to choose");
             return Err(Failure::Failed);
         };
+        let id = id.as_deref();
         let start = Path::new(&game.exe_path).parent();
         tracing::info!(
             start = %start.map_or("-".to_string(), |p| p.display().to_string()),
@@ -2211,23 +2806,41 @@ impl GameHelper {
             tracing::warn!(picked = %picked, "game helper: the chosen file is not there");
             return Err(Failure::NotFound);
         }
+        let shared = {
+            let config = lock(&self.0.control.config);
+            let chosen = (game.exe_path.clone(), Some(picked.clone()));
+            match config.games() {
+                GamesRead::List(list) => list
+                    .iter()
+                    .any(|g| Some(g.id()) != id && share_program(&chosen, &programs(g))),
+                GamesRead::Unreadable => false,
+            }
+        };
+        // The game as the choice leaves it — this launch exe, «Запускать игру» — against the others:
+        // the record's rule, as `programs_apart` for a change of the list.
+        if shared {
+            tracing::warn!(picked = %picked, "game helper: the chosen file is another game's program");
+            return Err(Failure::Failed);
+        }
         tracing::info!(
             picked = %picked,
             previous = %previous.as_deref().unwrap_or("- (default)"),
             helper_on = was_on,
             "game helper: launch exe chosen"
         );
-        self.save("the launch exe", |c| {
-            c.game_launch_exe = Some(picked.clone())
-        });
-        let result = self.turn_on(owner, Ask::Switch);
+        self.save_edit(
+            "the launch exe",
+            id,
+            GameEdit::LaunchExe(Some(picked.clone())),
+        )?;
+        let result = self.turn_on(id, owner, Ask::Switch);
         if was_on && !matches!(result, Ok(true)) {
             tracing::info!(
                 previous = %previous.as_deref().unwrap_or("- (default)"),
                 "game helper: the setup for the new launch exe did not happen; the previous one is \
                  kept"
             );
-            self.save("the launch exe", |c| c.game_launch_exe = previous);
+            let _ = self.save_edit("the launch exe", id, GameEdit::LaunchExe(previous));
             self.evaluate("the launch exe kept");
         }
         result.map(|_| ())
@@ -2384,29 +2997,27 @@ fn owner_of(window: &tauri::WebviewWindow) -> Option<usize> {
     }
 }
 
-/// The switch. Errors: `not_found`, `failed`; the owner not confirming is not one.
+/// The switch: the rule of the game with id `game` for a closed window, «Запускать игру» or nothing
+/// ([`GameHelper::set_rule`]); with no `game`, game 1's — the single-game switch. Errors:
+/// `not_found`, `failed`; the owner not confirming is not one.
 #[tauri::command]
 pub(crate) async fn set_game_helper(
     window: tauri::WebviewWindow,
     control: State<'_, AgentControl>,
     helper: State<'_, GameHelper>,
     enabled: bool,
+    game: Option<String>,
 ) -> Result<GameOnlyDto, String> {
     local_window(&window)?;
     let owner = owner_of(&window);
     let (control, helper) = ((*control).clone(), (*helper).clone());
     tauri::async_runtime::spawn_blocking(move || {
-        let before = afklink_core::lock(&control.config).game_helper;
-        let result = helper.set_enabled(enabled, owner);
-        // `pc_setting_changed` (`afklink_core::agent_events`): only when the switch really moved
-        // (the owner may not confirm the setup, and nothing changes then).
-        let after = afklink_core::lock(&control.config).game_helper;
-        if after != before {
-            afklink_core::agent_events::setting_changed(
-                afklink_protocol::metrics::PcSettingKey::GameHelper,
-                afklink_protocol::metrics::PcSettingValue::Flag(after),
-            );
-        }
+        let before = helper_wanted(&afklink_core::lock(&control.config));
+        let result = helper.set_rule(game.as_deref(), enabled, owner);
+        // Only when the helper really moved (the owner may not confirm the setup, and nothing
+        // changes then).
+        let after = helper_wanted(&afklink_core::lock(&control.config));
+        report_helper(before, after);
         result
             .map(|()| game_only::dto(&control, &helper))
             .map_err(Failure::code)
@@ -2470,30 +3081,37 @@ async fn reinstall(
     })?
 }
 
-/// «Выбрать» (by «Нужен файл запуска») / «Изменить»: the launch exe, then the setup — which turns
-/// the helper on when it is off. Errors as [`set_game_helper`].
+/// `pc_setting_changed` (`afklink_core::agent_events`) for the helper, when it really moved.
+fn report_helper(before: bool, after: bool) {
+    if after != before {
+        afklink_core::agent_events::setting_changed(
+            afklink_protocol::metrics::PcSettingKey::GameHelper,
+            afklink_protocol::metrics::PcSettingValue::Flag(after),
+        );
+    }
+}
+
+/// «Выбрать» (by «Нужен файл запуска») / «Изменить»: the launch exe of the game with id `game`
+/// (none: game 1), then the setup — which turns its rule on when it is off. Errors as
+/// [`set_game_helper`].
 #[tauri::command]
 pub(crate) async fn choose_game_launch(
     window: tauri::WebviewWindow,
     control: State<'_, AgentControl>,
     helper: State<'_, GameHelper>,
     locale: State<'_, Locale>,
+    game: Option<String>,
 ) -> Result<GameOnlyDto, String> {
     local_window(&window)?;
     let owner = owner_of(&window);
     let locale = *locale;
     let (control, helper) = ((*control).clone(), (*helper).clone());
     tauri::async_runtime::spawn_blocking(move || {
-        let before = afklink_core::lock(&control.config).game_helper;
-        let result = helper.choose_launch(owner, locale);
-        // The setup turns the helper on when it was off: the switch moved, by the owner's choice.
-        let after = afklink_core::lock(&control.config).game_helper;
-        if after != before {
-            afklink_core::agent_events::setting_changed(
-                afklink_protocol::metrics::PcSettingKey::GameHelper,
-                afklink_protocol::metrics::PcSettingValue::Flag(after),
-            );
-        }
+        let before = helper_wanted(&afklink_core::lock(&control.config));
+        let result = helper.choose_launch(game.as_deref(), owner, locale);
+        // The setup turns the rule on when it was off: the switch moved, by the owner's choice.
+        let after = helper_wanted(&afklink_core::lock(&control.config));
+        report_helper(before, after);
         result
             .map(|()| game_only::dto(&control, &helper))
             .map_err(Failure::code)
@@ -2508,6 +3126,7 @@ pub(crate) async fn choose_game_launch(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
+    use afklink_core::game::GameBinding;
     use afklink_game_helper::{RunLevel, RECORD_FORMAT, STATE_FORMAT};
 
     use super::*;
@@ -2537,22 +3156,37 @@ mod tests {
         )
     }
 
-    fn installed() -> Installed {
+    /// A format-1 record installed, as this app reads it.
+    fn as_installed(record: Record) -> Installed {
         Installed {
-            record: Some(record()),
+            record: Some(read_installed(record.to_json().unwrap().as_bytes()).unwrap()),
             record_error: None,
             task: Some(TaskSeen::Present { running: true }),
         }
     }
 
+    fn installed() -> Installed {
+        as_installed(record())
+    }
+
     const LAUNCH: Option<&str> = Some(r"D:\Games\Scryde\Scryde\ScrydeGame.exe");
 
-    fn wanted(exe: Option<&str>, from: LaunchFrom, helper_on: bool) -> Wanted {
+    /// A list of `game` alone, one window, «Запускать игру» or not.
+    fn one(game: &GameBinding, exe: Option<&str>, from: LaunchFrom, launches: bool) -> Wanted {
         Wanted {
-            exe: exe.map(str::to_string),
-            from: exe.map(|_| from),
-            helper_on,
+            games: Some(vec![WantedGame {
+                window_exe: game.exe_path.clone(),
+                window_class: game.window_class.clone(),
+                slots: 1,
+                launches,
+                exe: exe.map(str::to_string),
+                from: exe.map(|_| from),
+            }]),
         }
+    }
+
+    fn wanted(exe: Option<&str>, from: LaunchFrom, launches: bool) -> Wanted {
+        one(&game(), exe, from, launches)
     }
 
     /// The launch exe as guessed by name, the helper on.
@@ -2608,31 +3242,23 @@ mod tests {
     #[test]
     fn the_installation_matches_only_the_game_and_the_launch_exe() {
         let g = game();
+        assert_eq!(mismatch(&installed(), &guessed(LAUNCH), None), None);
         assert_eq!(
-            mismatch(&installed(), Some(&g), &guessed(LAUNCH), None),
+            mismatch(&installed(), &guessed(LAUNCH), Some(HelperState::Running)),
             None
         );
         assert_eq!(
-            mismatch(
-                &installed(),
-                Some(&g),
-                &guessed(LAUNCH),
-                Some(HelperState::Running)
-            ),
-            None
-        );
-        assert_eq!(
-            mismatch(&Installed::default(), Some(&g), &guessed(LAUNCH), None),
+            mismatch(&Installed::default(), &guessed(LAUNCH), None),
             Some(Mismatch::NotInstalled)
         );
         // A record this app cannot read (another format, broken) is no installation.
         let unreadable = Installed {
             record: None,
-            record_error: Some("record.json has format 2, this build reads 1".into()),
+            record_error: Some("record.json has format 3".into()),
             ..installed()
         };
         assert_eq!(
-            mismatch(&unreadable, Some(&g), &guessed(LAUNCH), None),
+            mismatch(&unreadable, &guessed(LAUNCH), None),
             Some(Mismatch::NotInstalled)
         );
         let no_task = Installed {
@@ -2640,7 +3266,7 @@ mod tests {
             ..installed()
         };
         assert_eq!(
-            mismatch(&no_task, Some(&g), &guessed(LAUNCH), None),
+            mismatch(&no_task, &guessed(LAUNCH), None),
             Some(Mismatch::NotInstalled)
         );
         // A task that could not be read is not held against it.
@@ -2648,38 +3274,46 @@ mod tests {
             task: None,
             ..installed()
         };
-        assert_eq!(mismatch(&unread, Some(&g), &guessed(LAUNCH), None), None);
+        assert_eq!(mismatch(&unread, &guessed(LAUNCH), None), None);
         let other = GameBinding::new(r"C:\Other\game.exe", "Window");
         assert_eq!(
-            mismatch(&installed(), Some(&other), &guessed(LAUNCH), None),
+            mismatch(
+                &installed(),
+                &one(&other, LAUNCH, LaunchFrom::Guessed, true),
+                None
+            ),
             Some(Mismatch::Game)
         );
         let other_class = GameBinding::new(&g.exe_path, "NSplashWnd");
         assert_eq!(
-            mismatch(&installed(), Some(&other_class), &guessed(LAUNCH), None),
-            Some(Mismatch::Game)
-        );
-        assert_eq!(
-            mismatch(&installed(), None, &guessed(LAUNCH), None),
-            Some(Mismatch::Game)
-        );
-        assert_eq!(
             mismatch(
                 &installed(),
-                Some(&g),
-                &guessed(Some(r"D:\Other.exe")),
+                &one(&other_class, LAUNCH, LaunchFrom::Guessed, true),
                 None
             ),
+            Some(Mismatch::Game)
+        );
+        assert_eq!(
+            mismatch(
+                &installed(),
+                &Wanted {
+                    games: Some(Vec::new())
+                },
+                None
+            ),
+            Some(Mismatch::Game)
+        );
+        assert_eq!(
+            mismatch(&installed(), &guessed(Some(r"D:\Other.exe")), None),
             Some(Mismatch::Launch)
         );
         assert_eq!(
-            mismatch(&installed(), Some(&g), &guessed(None), None),
+            mismatch(&installed(), &guessed(None), None),
             Some(Mismatch::Launch)
         );
         assert_eq!(
             mismatch(
                 &installed(),
-                Some(&g),
                 &guessed(LAUNCH),
                 Some(HelperState::NeedsSetup)
             ),
@@ -2692,43 +3326,44 @@ mod tests {
     /// or a file the owner chose, another launch exe is a mismatch as ever.
     #[test]
     fn a_learned_launcher_is_offered_without_taking_a_working_helper_off() {
-        let g = game();
         let learned = Some(r"D:\Games\Scryde\Launcher.exe");
         let on = wanted(learned, LaunchFrom::Learned, true);
-        assert_eq!(mismatch(&installed(), Some(&g), &on, None), None);
+        assert_eq!(mismatch(&installed(), &on, None), None);
         assert_eq!(decide(&connected(1, 1), true, true, None), Ok(()));
         assert_eq!(
-            found_launch(&installed(), &on).as_deref(),
-            Some(r"D:\Games\Scryde\Launcher.exe")
+            found_launch(&installed(), &on),
+            Some((0, r"D:\Games\Scryde\Launcher.exe".to_string())),
+            "the first game's, with its position"
         );
         // Learned the same as installed: nothing to offer.
         let same = wanted(LAUNCH, LaunchFrom::Learned, true);
-        assert_eq!(mismatch(&installed(), Some(&g), &same, None), None);
+        assert_eq!(mismatch(&installed(), &same, None), None);
         assert_eq!(found_launch(&installed(), &same), None);
         // The helper off: turning it on installs the learned one.
         let off = wanted(learned, LaunchFrom::Learned, false);
-        assert_eq!(
-            mismatch(&installed(), Some(&g), &off, None),
-            Some(Mismatch::Launch)
-        );
+        assert_eq!(mismatch(&installed(), &off, None), Some(Mismatch::Launch));
         assert_eq!(found_launch(&installed(), &off), None);
         // The owner's choice is held to as before.
         let chosen = wanted(learned, LaunchFrom::Chosen, true);
         assert_eq!(
-            mismatch(&installed(), Some(&g), &chosen, None),
+            mismatch(&installed(), &chosen, None),
             Some(Mismatch::Launch)
         );
         assert_eq!(found_launch(&installed(), &chosen), None);
         // Nothing installed: nothing to keep, nothing to offer.
         assert_eq!(
-            mismatch(&Installed::default(), Some(&g), &on, None),
+            mismatch(&Installed::default(), &on, None),
             Some(Mismatch::NotInstalled)
         );
         assert_eq!(found_launch(&Installed::default(), &on), None);
         // Another game is another game, learned or not.
         let other = GameBinding::new(r"C:\Other\game.exe", "Window");
         assert_eq!(
-            mismatch(&installed(), Some(&other), &on, None),
+            mismatch(
+                &installed(),
+                &one(&other, learned, LaunchFrom::Learned, true),
+                None
+            ),
             Some(Mismatch::Game)
         );
     }
@@ -2745,15 +3380,17 @@ mod tests {
             wanted: wanted(Some(learned), LaunchFrom::Learned, true),
             mismatch,
             found: found.map(str::to_string),
+            found_at: found.map(|_| 0),
             outdated,
         };
         let launch = |p: Plan| match p {
-            Plan::Setup { launch, .. } => Some(launch),
+            Plan::Setup { games, .. } => games[0].launch.clone(),
             Plan::Ready(_) => None,
         };
+        let projection = projection(&wanted(Some(learned), LaunchFrom::Learned, true)).unwrap();
         // What each of [the switch, «Обновить», «Заменить»] installs; `None`: no setup.
         let run = |f: &Fit| {
-            [Ask::Switch, Ask::Update, Ask::ApplyFound].map(|ask| launch(plan(ask, f, learned)))
+            [Ask::Switch, Ask::Update, Ask::ApplyFound].map(|ask| launch(plan(ask, f, &projection)))
         };
         let kept = LAUNCH.map(str::to_string);
         let found = Some(learned.to_string());
@@ -2796,6 +3433,462 @@ mod tests {
             false,
         );
         assert_eq!(run(&nothing), wanted_by_all);
+    }
+
+    /// An earlier setup's format-1 record is read as its one game with one window, launched; this
+    /// build's as written; anything else is no record.
+    #[test]
+    fn a_format_1_record_is_read_as_one_game_with_one_window() {
+        let one = installed().record.unwrap();
+        assert_eq!(one.format, afklink_game_helper::RECORD_FORMAT);
+        assert_eq!(one.games.len(), 1);
+        assert_eq!(
+            (one.games[0].slots, one.games[0].launch.as_deref()),
+            (1, LAUNCH)
+        );
+        let two = GamesRecord {
+            format: RECORD_FORMAT_GAMES,
+            ..one.clone()
+        };
+        let bytes = two.to_json().unwrap();
+        assert_eq!(read_installed(bytes.as_bytes()), Ok(two.clone()));
+        let broken = GamesRecord {
+            games: Vec::new(),
+            ..two
+        };
+        assert!(read_installed(broken.to_json().unwrap().as_bytes()).is_err());
+        assert!(read_installed(b"{}").is_err());
+    }
+
+    /// A format-1 record matches a list of exactly its game with one window and «Запускать игру»
+    /// (no prompt; the old helper works on); any other list is a mismatch.
+    #[test]
+    fn a_format_1_record_matches_only_its_one_game_with_one_window() {
+        assert_eq!(mismatch(&installed(), &guessed(LAUNCH), None), None);
+        let mut two_windows = guessed(LAUNCH);
+        two_windows.games.as_mut().unwrap()[0].slots = 2;
+        assert_eq!(
+            mismatch(&installed(), &two_windows, None),
+            Some(Mismatch::Game)
+        );
+        let mut two_games = guessed(LAUNCH);
+        let other = one(
+            &GameBinding::new(r"C:\Other\game.exe", "Window"),
+            None,
+            LaunchFrom::Guessed,
+            false,
+        );
+        two_games
+            .games
+            .as_mut()
+            .unwrap()
+            .extend(other.games.unwrap());
+        assert_eq!(
+            mismatch(&installed(), &two_games, None),
+            Some(Mismatch::Game)
+        );
+        let nothing = wanted(LAUNCH, LaunchFrom::Guessed, false);
+        assert_eq!(
+            mismatch(&installed(), &nothing, None),
+            Some(Mismatch::Launch)
+        );
+    }
+
+    /// A config.json with the list `games`, as the app loads it, in a temp dir of its own.
+    fn listed(games: serde_json::Value) -> (Config, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("afklink-listed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = serde_json::json!({
+            "device_id": "843eda6a-0000-4000-8000-000000000000",
+            "server_url": "wss://example.test/ws/agent",
+            "name": "PC",
+            "game_only": true,
+            "games": games
+        });
+        std::fs::write(dir.join("config.json"), text.to_string()).unwrap();
+        (
+            Config::load_or_create_at(dir.join("config.json")).unwrap(),
+            dir,
+        )
+    }
+
+    /// Game A (two windows, launched) and game B (one window, not launched) in the owner's order;
+    /// `names`: the names of the games and their windows.
+    fn two_games(names: &str, swap: bool) -> serde_json::Value {
+        let window = |id: &str| serde_json::json!({ "id": id, "name": format!("{names} {id}") });
+        let a = serde_json::json!({
+            "id": "aaaaaaaaaaaaaaaa", "exe_path": r"D:\Games\A\a.bin", "window_class": "A",
+            "name": format!("{names} A"), "rule": "launch", "launch_exe": r"D:\Games\A\a.exe",
+            "windows": [window("aaaaaaaaaaaaaaa1"), window("aaaaaaaaaaaaaaa2")]
+        });
+        let b = serde_json::json!({
+            "id": "bbbbbbbbbbbbbbbb", "exe_path": r"C:\B\b.exe", "window_class": "B",
+            "name": format!("{names} B"), "rule": "none", "windows": [window("bbbbbbbbbbbbbbb1")]
+        });
+        if swap {
+            serde_json::json!([b, a])
+        } else {
+            serde_json::json!([a, b])
+        }
+    }
+
+    /// The record the setup writes for [`two_games`]: B first (its window exe sorts first).
+    fn two_installed() -> Installed {
+        let entry = |exe: &str, class: &str, slots, launch: Option<&str>| GameEntry {
+            window_exe: exe.into(),
+            window_class: class.into(),
+            slots,
+            run_level: RunLevel::Highest,
+            run_level_why: "test".into(),
+            launch: launch.map(str::to_string),
+        };
+        let mut games = vec![
+            entry(r"D:\Games\A\a.bin", "A", 2, Some(r"D:\Games\A\a.exe")),
+            entry(r"C:\B\b.exe", "B", 1, None),
+        ];
+        afklink_game_helper::sort_games(&mut games);
+        let record = GamesRecord {
+            format: RECORD_FORMAT_GAMES,
+            helper_sha256: SHA.into(),
+            sid: "S-1-5-21-1-2-3-1001".into(),
+            written_ms: 1,
+            task_priority: Some(TASK_PRIORITY),
+            helper_revision: Some(HELPER_REVISION),
+            games,
+        };
+        Installed {
+            record: Some(read_installed(record.to_json().unwrap().as_bytes()).unwrap()),
+            ..installed()
+        }
+    }
+
+    /// The learned launcher offered is said with its game's position in the owner's list.
+    #[test]
+    fn a_found_launcher_comes_with_its_games_position() {
+        let game = |exe: &str, class: &str, slots, launch: Option<&str>| WantedGame {
+            window_exe: exe.into(),
+            window_class: class.into(),
+            slots,
+            launches: launch.is_some(),
+            exe: launch.map(str::to_string),
+            from: launch.map(|_| LaunchFrom::Learned),
+        };
+        let learned = r"D:\Games\A\Launcher.exe";
+        let wanted = Wanted {
+            games: Some(vec![
+                game(r"C:\B\b.exe", "B", 1, None),
+                game(r"D:\Games\A\a.bin", "A", 2, Some(learned)),
+            ]),
+        };
+        assert_eq!(mismatch(&two_installed(), &wanted, None), None);
+        assert_eq!(
+            found_launch(&two_installed(), &wanted),
+            Some((1, learned.to_string()))
+        );
+    }
+
+    /// The record against the list: renamed games or windows, or another order, are the same
+    /// record; another number of windows, rule, launch exe or class is not. A launch asked for
+    /// the game at a position of the list goes to that game's record index, whatever the order,
+    /// and only while the signal is on.
+    #[test]
+    fn the_record_is_the_lists_projection_and_the_launch_map_follows_the_game() {
+        let fit = |games: serde_json::Value| {
+            let (config, dir) = listed(games);
+            let fit = Fit::of(two_installed(), &config, None);
+            std::fs::remove_dir_all(&dir).unwrap();
+            fit
+        };
+        let same = fit(two_games("first", false));
+        assert_eq!(same.mismatch, None);
+        assert!(same.wanted.helper_on());
+        let renamed = fit(two_games("other", true));
+        assert_eq!(renamed.mismatch, None, "renamed and reordered");
+        let changed = |at: usize, key: &str, value: serde_json::Value| {
+            let mut games = two_games("first", false);
+            games[at][key] = value;
+            fit(games).mismatch
+        };
+        let one_window = serde_json::json!([{ "id": "aaaaaaaaaaaaaaa1" }]);
+        assert_eq!(changed(0, "windows", one_window), Some(Mismatch::Game));
+        assert_eq!(
+            changed(0, "window_class", "A2".into()),
+            Some(Mismatch::Game)
+        );
+        assert_eq!(changed(0, "rule", "none".into()), Some(Mismatch::Launch));
+        assert_eq!(changed(1, "rule", "launch".into()), Some(Mismatch::Launch));
+        let other_exe = serde_json::Value::from(r"D:\Games\A\other.exe");
+        assert_eq!(changed(0, "launch_exe", other_exe), Some(Mismatch::Launch));
+        // A is record index 1, B index 0 — in either order of the list.
+        assert_eq!(launch_wanted(true, &same, &[0]), [1]);
+        assert_eq!(launch_wanted(true, &same, &[1, 0, 9]), [0, 1]);
+        assert_eq!(launch_wanted(true, &renamed, &[0]), [0]);
+        assert_eq!(launch_wanted(true, &renamed, &[1]), [1]);
+        assert!(
+            launch_wanted(false, &same, &[0, 1]).is_empty(),
+            "signal off"
+        );
+        let nothing = Fit {
+            installed: Installed::default(),
+            ..fit(two_games("first", false))
+        };
+        assert!(launch_wanted(true, &nothing, &[0]).is_empty(), "no record");
+    }
+
+    /// The state back per game: the list's position reads its own record game's state, whatever
+    /// the order — position 0 is the owner's first game, not the record's first.
+    #[test]
+    fn each_position_reads_its_own_games_state() {
+        let state = |pending: bool| StateFile {
+            format: STATE_FORMAT,
+            state: HelperState::Running,
+            reason: String::new(),
+            since_ms: 0,
+            updated_ms: 1,
+            pid: 1,
+            elevated: true,
+            launches: 0,
+            failed_starts: 0,
+            focus_set_foreground: 0,
+            focus_uia: 0,
+            focus_refused: 0,
+            launch_pending: pending,
+            failed_launch_since_ms: None,
+        };
+        // The record: B (index 0) not launching, A (index 1) launching.
+        let states = vec![Some(state(false)), Some(state(true))];
+        let fit = |swap: bool| {
+            let (config, dir) = listed(two_games("x", swap));
+            let fit = Fit::of(two_installed(), &config, None);
+            std::fs::remove_dir_all(&dir).unwrap();
+            fit
+        };
+        let pending = |fit: &Fit, p: usize| state_of(fit, &states, p).map(|s| s.launch_pending);
+        let (a_first, b_first) = (fit(false), fit(true));
+        assert_eq!(
+            [pending(&a_first, 0), pending(&a_first, 1)],
+            [Some(true), Some(false)]
+        );
+        assert_eq!(
+            [pending(&b_first, 0), pending(&b_first, 1)],
+            [Some(false), Some(true)]
+        );
+        assert_eq!(pending(&a_first, 2), None, "no such game");
+        assert_eq!(state_of(&a_first, &states[..1], 0), None, "no state of it");
+    }
+
+    /// Per position, the game's own launch: pending while its helper state says so and the signal
+    /// is on; else failed while the signal is on, the helper gave up in this session and places say
+    /// the PC can launch the game — never for a game whose rule is none, nor for a mark an earlier
+    /// session left; without places exactly the released `launching`. A reordered list carries
+    /// each game's own.
+    #[test]
+    fn each_position_is_told_its_own_games_launch() {
+        let state = |pending: bool, mark: bool, failed: u32, helper: HelperState| StateFile {
+            format: STATE_FORMAT,
+            state: helper,
+            reason: String::new(),
+            since_ms: 0,
+            updated_ms: 1,
+            pid: 1,
+            elevated: true,
+            launches: 0,
+            failed_starts: failed,
+            focus_set_foreground: 0,
+            focus_uia: 0,
+            focus_refused: 0,
+            launch_pending: pending,
+            failed_launch_since_ms: mark.then_some(5),
+        };
+        use GameLaunch::{Failed, None as Idle, Pending};
+        let launching = state(true, false, 0, HelperState::Launching);
+        let gave_up = state(false, true, 3, HelperState::GaveUp);
+        let retried = state(true, true, 0, HelperState::Launching);
+        let older = state(false, false, 1, HelperState::GaveUp);
+        // A mark an earlier session left, this session's period not given up: retried, not failed.
+        let earlier = state(false, true, 0, HelperState::Waiting);
+        // A second client given up beside a running one.
+        let beside = state(false, true, MAX_FAILED_STARTS, HelperState::Running);
+        for (s, signal, can, want) in [
+            (Some(&launching), true, true, Pending),
+            (Some(&launching), false, true, Idle),
+            (Some(&gave_up), true, true, Failed),
+            (Some(&gave_up), false, true, Idle),
+            (Some(&gave_up), true, false, Idle),
+            (Some(&retried), true, true, Pending),
+            (Some(&older), true, true, Failed),
+            (Some(&earlier), true, true, Idle),
+            (Some(&beside), true, true, Failed),
+            (None, true, true, Idle),
+        ] {
+            assert_eq!(game_launch(signal, s, can), want, "{s:?} {signal} {can}");
+            if !can {
+                assert_eq!(want == Pending, super::launching(signal, s), "released");
+            }
+        }
+        // As `evaluate` tells it: A launches, B's rule is none. The record: B (index 0), A (1).
+        let told = |states: &[Option<StateFile>], swap: bool| {
+            let (config, dir) = listed(two_games("x", swap));
+            let fit = Fit::of(two_installed(), &config, None);
+            std::fs::remove_dir_all(&dir).unwrap();
+            [0, 1, 2].map(|p| game_launch(true, state_of(&fit, states, p), launchable(&fit, p)))
+        };
+        let b_launching = [Some(launching), Some(gave_up.clone())];
+        assert_eq!(told(&b_launching, false), [Failed, Pending, Idle]);
+        assert_eq!(told(&b_launching, true), [Pending, Failed, Idle]);
+        let both_gave_up = [Some(gave_up.clone()), Some(gave_up)];
+        assert_eq!(
+            told(&both_gave_up, false),
+            [Failed, Idle, Idle],
+            "B's rule is none: closed, not failed"
+        );
+    }
+
+    /// What `evaluate` tells per position ([`launch_at`]): both games given up in this session —
+    /// A (rule launch, the installation the settings') is failed, B (rule none) is not; without
+    /// places neither is.
+    #[test]
+    fn evaluate_says_failed_only_for_a_game_the_pc_can_launch() {
+        let gave_up = StateFile {
+            format: STATE_FORMAT,
+            state: HelperState::GaveUp,
+            reason: String::new(),
+            since_ms: 0,
+            updated_ms: 1,
+            pid: 1,
+            elevated: true,
+            launches: 3,
+            failed_starts: MAX_FAILED_STARTS,
+            focus_set_foreground: 0,
+            focus_uia: 0,
+            focus_refused: 0,
+            launch_pending: false,
+            failed_launch_since_ms: Some(5),
+        };
+        let (config, dir) = listed(two_games("x", false));
+        let fit = Fit::of(two_installed(), &config, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(fit.mismatch, None);
+        let states = [Some(gave_up.clone()), Some(gave_up)];
+        let told = |places: bool| [0, 1].map(|p| launch_at(true, &fit, &states, p, places).1);
+        assert_eq!(told(true), [GameLaunch::Failed, GameLaunch::None]);
+        assert_eq!(told(false), [GameLaunch::None; 2]);
+    }
+
+    /// Places' `rule`: `launch` for a game whose rule is «Запускать игру» while the installation
+    /// is the settings'; for no game while it is not (not installed, or a game's state asks for
+    /// the setup). Position by position, whatever the order of the list.
+    #[test]
+    fn a_game_is_launchable_by_its_rule_while_the_installation_matches() {
+        let fit = |swap: bool, installed: Installed, asked: Option<HelperState>| {
+            let (config, dir) = listed(two_games("x", swap));
+            let fit = Fit::of(installed, &config, asked);
+            std::fs::remove_dir_all(&dir).unwrap();
+            [0, 1, 2].map(|p| launchable(&fit, p))
+        };
+        assert_eq!(fit(false, two_installed(), None), [true, false, false]);
+        assert_eq!(fit(true, two_installed(), None), [false, true, false]);
+        assert_eq!(
+            fit(false, two_installed(), Some(HelperState::NeedsSetup)),
+            [false; 3],
+            "a state asks for the setup"
+        );
+        assert_eq!(
+            fit(false, Installed::default(), None),
+            [false; 3],
+            "not installed"
+        );
+    }
+
+    /// Any record game's 740 asks for the setup, not only the first one's.
+    #[test]
+    fn any_games_needs_setup_reaches_the_settings() {
+        let state = |state| StateFile {
+            format: STATE_FORMAT,
+            state,
+            reason: String::new(),
+            since_ms: 0,
+            updated_ms: 1,
+            pid: 1,
+            elevated: true,
+            launches: 0,
+            failed_starts: 0,
+            focus_set_foreground: 0,
+            focus_uia: 0,
+            focus_refused: 0,
+            launch_pending: false,
+            failed_launch_since_ms: None,
+        };
+        let second = [
+            Some(state(HelperState::Running)),
+            Some(state(HelperState::NeedsSetup)),
+        ];
+        assert_eq!(setup_asked(&second), Some(HelperState::NeedsSetup));
+        assert_eq!(
+            setup_asked(&[Some(state(HelperState::Running)), None]),
+            None
+        );
+        let fit = Fit::with(installed(), guessed(LAUNCH), setup_asked(&second));
+        assert_eq!(fit.mismatch, Some(Mismatch::NeedsSetup));
+    }
+
+    /// The switch «Только игра» is required as today with places off; with places served, any
+    /// armed session on a game slot lets the helper act, whatever the switch.
+    #[test]
+    fn with_places_the_switch_is_not_required() {
+        let one = connected(1, 1);
+        let off = decide(&one, game_only_or_places(false, false), true, None);
+        assert!(off.unwrap_err().contains("«Только игра» is off"));
+        assert_eq!(
+            decide(&one, game_only_or_places(false, true), true, None),
+            Ok(())
+        );
+        assert_eq!(
+            decide(&one, game_only_or_places(true, false), true, None),
+            Ok(())
+        );
+    }
+
+    /// The list is read under the config's lock with no file-system call; the guess beside the
+    /// game's exe comes after, outside it.
+    #[test]
+    fn the_list_is_read_without_the_file_system_and_guessed_after() {
+        let dir = std::env::temp_dir().join(format!("afklink-listed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("Game.bin");
+        std::fs::write(&bin, b"fixture, never run").unwrap();
+        std::fs::write(dir.join("Game.exe"), b"fixture, never run").unwrap();
+        let mut config = Config::load_or_create_at(dir.join("config.json")).unwrap();
+        config.set_game(Some(GameBinding::new(&bin.to_string_lossy(), "Window")));
+        let listed = Wanted::listed(&config);
+        assert_eq!(listed.first().unwrap().exe, None, "nothing looked for");
+        let guessed = listed.guessed();
+        assert_eq!(guessed.first().unwrap().from, Some(LaunchFrom::Guessed));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The launch events end to end: held for exactly the games wanted, closed once not. Record
+    /// indices past any record's (at most four games), so no helper reads them.
+    #[cfg(windows)]
+    #[test]
+    fn a_launch_event_is_held_exactly_while_wanted() {
+        let mut watch = Watch {
+            on: false,
+            reason: String::new(),
+            off_since: None,
+            sessions: Vec::new(),
+            front: None,
+            launch: Vec::new(),
+        };
+        // Held: making it again finds the name; closed: it does not.
+        let held = |i: usize| platform::Signal::hold(&launch_name(i)).unwrap().1;
+        watch.launch(vec![5, 6]);
+        assert!(held(5) && held(6));
+        watch.launch(vec![6]);
+        assert!(!held(5) && held(6));
+        watch.launch(Vec::new());
+        assert!(!held(6));
+        assert!(watch.launch.is_empty());
     }
 
     fn seen(path: &str, started: u64) -> ProcessSeen {
@@ -2901,48 +3994,42 @@ mod tests {
         std::fs::write(&bin, b"fixture, never run").unwrap();
         std::fs::write(dir.join("Game.exe"), b"fixture, never run").unwrap();
         let mut config = Config::load_or_create_at(dir.join("config.json")).unwrap();
-        config.game = Some(GameBinding::new(&bin.to_string_lossy(), "Window"));
-        assert_eq!(Wanted::of(&config).from, Some(LaunchFrom::Guessed));
-        config.game_launch_learned = Some(r"D:\Learned\Launcher.exe".into());
-        let w = Wanted::of(&config);
+        config.set_game(Some(GameBinding::new(&bin.to_string_lossy(), "Window")));
+        let first = |config: &Config| Wanted::of(config).first().unwrap().clone();
+        assert_eq!(first(&config).from, Some(LaunchFrom::Guessed));
+        config.set_game_launch_learned(Some(r"D:\Learned\Launcher.exe".into()));
+        let w = first(&config);
         assert_eq!(
             (w.exe.as_deref(), w.from),
             (Some(r"D:\Learned\Launcher.exe"), Some(LaunchFrom::Learned))
         );
-        config.game_launch_exe = Some(r"D:\Chosen\Run.exe".into());
-        let w = Wanted::of(&config);
+        config.set_game_launch_exe(Some(r"D:\Chosen\Run.exe".into()));
+        let w = first(&config);
         assert_eq!(
             (w.exe.as_deref(), w.from),
             (Some(r"D:\Chosen\Run.exe"), Some(LaunchFrom::Chosen))
         );
-        assert_eq!(launch_for(&config).as_deref(), Some(r"D:\Chosen\Run.exe"));
         // No game: nothing, whatever is stored.
-        config.game = None;
-        assert_eq!(Wanted::of(&config).exe, None);
+        config.set_game(None);
+        assert_eq!(Wanted::of(&config).first(), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn with_revision(revision: Option<u32>) -> Installed {
-        Installed {
-            record: Some(Record {
-                helper_revision: revision,
-                ..record()
-            }),
-            ..installed()
-        }
+        as_installed(Record {
+            helper_revision: revision,
+            ..record()
+        })
     }
 
     /// Another build's exe of the same revision — every release, whose exe embeds its version — is
     /// not outdated: no update is asked for, and the record's hash is only said.
     #[test]
     fn the_same_revision_from_another_build_is_not_outdated() {
-        let another_exe = Installed {
-            record: Some(Record {
-                helper_sha256: "cd".repeat(32),
-                ..record()
-            }),
-            ..installed()
-        };
+        let another_exe = as_installed(Record {
+            helper_sha256: "cd".repeat(32),
+            ..record()
+        });
         assert_eq!(outdated_why(&another_exe, HELPER_REVISION), None);
         assert!(!outdated(&another_exe, HELPER_REVISION));
         // «Обновить» pressed all the same (a status a moment old): no setup.
@@ -2951,12 +4038,10 @@ mod tests {
             wanted: guessed(LAUNCH),
             mismatch: None,
             found: None,
+            found_at: None,
             outdated: false,
         };
-        assert!(matches!(
-            plan(Ask::Update, &fit, LAUNCH.unwrap()),
-            Plan::Ready(_)
-        ));
+        assert!(matches!(plan(Ask::Update, &fit, &[]), Plan::Ready(_)));
     }
 
     /// Another revision installed — older after the app updated itself over a changed helper,
@@ -2995,16 +4080,19 @@ mod tests {
     /// offered for an update, and — its record matching — it still gets the signal during a session.
     #[test]
     fn an_outdated_helper_is_offered_an_update_and_works_on() {
-        let g = game();
         let older = with_revision(Some(HELPER_REVISION - 1));
         assert!(!outdated(&installed(), HELPER_REVISION));
         assert!(outdated(&older, HELPER_REVISION));
-        let matching = mismatch(&older, Some(&g), &guessed(LAUNCH), None);
+        let matching = mismatch(&older, &guessed(LAUNCH), None);
         assert_eq!(matching, None);
         assert_eq!(decide(&connected(1, 1), true, true, matching), Ok(()));
         // Anything else that differs still takes the signal off, whatever the revision.
         let other = GameBinding::new(r"C:\Other\game.exe", "Window");
-        let differs = mismatch(&installed(), Some(&other), &guessed(LAUNCH), None);
+        let differs = mismatch(
+            &installed(),
+            &one(&other, LAUNCH, LaunchFrom::Guessed, true),
+            None,
+        );
         assert!(decide(&connected(1, 1), true, true, differs).is_err());
     }
 
@@ -3014,13 +4102,10 @@ mod tests {
     /// for another revision. So is a record naming another priority. Each says why.
     #[test]
     fn a_task_registered_below_normal_is_offered_the_update_and_works_on() {
-        let old = Installed {
-            record: Some(Record {
-                task_priority: None,
-                ..record()
-            }),
-            ..installed()
-        };
+        let old = as_installed(Record {
+            task_priority: None,
+            ..record()
+        });
         assert!(outdated(&old, HELPER_REVISION));
         let why = outdated_why(&old, HELPER_REVISION).unwrap();
         assert!(
@@ -3028,13 +4113,10 @@ mod tests {
             "{why}"
         );
         assert!(!why.contains("revision"), "the same revision: {why}");
-        let other = Installed {
-            record: Some(Record {
-                task_priority: Some(7),
-                ..record()
-            }),
-            ..installed()
-        };
+        let other = as_installed(Record {
+            task_priority: Some(7),
+            ..record()
+        });
         assert!(outdated_why(&other, HELPER_REVISION).is_some_and(|w| w.contains("priority 7")));
         // Both at once: both said.
         let both = outdated_why(&old, HELPER_REVISION + 1).unwrap();
@@ -3045,7 +4127,7 @@ mod tests {
         // This build's revision, at this build's priority: up to date.
         assert_eq!(outdated_why(&installed(), HELPER_REVISION), None);
         // It works on: the signal does not count it.
-        let matching = mismatch(&old, Some(&game()), &guessed(LAUNCH), None);
+        let matching = mismatch(&old, &guessed(LAUNCH), None);
         assert_eq!(matching, None);
         assert_eq!(decide(&connected(1, 1), true, true, matching), Ok(()));
         // «Обновить» runs the setup, with the launch exe its record names.
@@ -3054,11 +4136,12 @@ mod tests {
             wanted: guessed(LAUNCH),
             mismatch: None,
             found: None,
+            found_at: None,
             outdated: true,
         };
         assert!(matches!(
-            plan(Ask::Update, &fit, LAUNCH.unwrap()),
-            Plan::Setup { launch, .. } if Some(launch.as_str()) == LAUNCH
+            plan(Ask::Update, &fit, &[]),
+            Plan::Setup { games, .. } if games[0].launch.as_deref() == LAUNCH
         ));
     }
 
@@ -3069,6 +4152,8 @@ mod tests {
             connected: live,
             game_only: (0..n).map(|i| format!("s{i}")).collect(),
             game_only_connecting: Vec::new(),
+            front: None,
+            launch: Vec::new(),
         }
     }
 
@@ -3080,8 +4165,8 @@ mod tests {
         let one = connected(1, 1);
         assert!(no(decide(&connected(0, 0), true, true, None)).contains("no live session"));
         assert!(no(decide(&one, false, true, None)).contains("«Только игра» is off"));
-        assert!(no(decide(&one, true, false, None)).contains("off in Settings"));
-        assert!(no(decide(&one, true, true, Some(Mismatch::Game))).contains("another game"));
+        assert!(no(decide(&one, true, false, None)).contains("no game of the list"));
+        assert!(no(decide(&one, true, true, Some(Mismatch::Game))).contains("other games"));
         assert!(no(decide(&one, true, true, Some(Mismatch::Launch))).contains("launch exe"));
         assert!(
             no(decide(&one, true, true, Some(Mismatch::NotInstalled))).contains("not installed")
@@ -3089,6 +4174,137 @@ mod tests {
         assert!(
             no(decide(&one, true, true, Some(Mismatch::NeedsSetup))).contains("asks for the setup")
         );
+    }
+
+    /// A config.json as a released build wrote it — the single-game keys, no list — in a temp dir
+    /// of its own, loaded the way the app loads it (the migration runs), with `files` created there.
+    fn released_config(keys: serde_json::Value, files: &[&str]) -> (Config, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("afklink-released-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in files {
+            std::fs::write(dir.join(file), b"fixture, never run").unwrap();
+        }
+        let mut text = serde_json::json!({
+            "device_id": "843eda6a-0000-4000-8000-000000000000",
+            "server_url": "wss://example.test/ws/agent",
+            "name": "PC",
+            "game_only": true,
+            "game_helper": true
+        });
+        for (k, v) in keys.as_object().unwrap() {
+            text[k] = v.clone();
+        }
+        let text = text
+            .to_string()
+            .replace("{dir}", &dir.to_string_lossy().replace('\\', "\\\\"));
+        std::fs::write(dir.join("config.json"), text).unwrap();
+        let config = Config::load_or_create_at(dir.join("config.json")).unwrap();
+        assert_eq!(
+            config.first_game().map(|g| g.rule()),
+            Some(afklink_core::config::GameRule::Launch),
+            "migrated to the list with autostart"
+        );
+        (config, dir)
+    }
+
+    /// After the update, a helper installed by a released build for its game and launch exe still
+    /// matches the migrated settings and may act: no new setup, so no UAC prompt — with a learned
+    /// launch exe and with a guessed one.
+    #[test]
+    fn a_helper_installed_by_a_released_build_matches_after_the_migration() {
+        // Learned: the record's launch exe is the learned one.
+        let (config, dir) = released_config(
+            serde_json::json!({
+                "game": { "exe_path": record().window_exe, "window_class": record().window_class,
+                          "display_name": "ScrydeGame.bin" },
+                "game_launch_learned": record().launch_exe
+            }),
+            &[],
+        );
+        let fit = Fit::of(installed(), &config, None);
+        assert_eq!(fit.mismatch, None);
+        assert_eq!(
+            decide(
+                &connected(1, 1),
+                config.game_only,
+                config.game_helper(),
+                fit.mismatch
+            ),
+            Ok(())
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Guessed: no launch key; the `.exe` beside the game's `.bin` is what was installed.
+        let (config, dir) = released_config(
+            serde_json::json!({
+                "game": { "exe_path": "{dir}\\Game.bin", "window_class": "Window" }
+            }),
+            &["Game.bin", "Game.exe"],
+        );
+        let game = config.game().cloned().expect("a game");
+        let exe = dir.join("Game.exe").to_string_lossy().into_owned();
+        let mut record = record();
+        record.window_exe = game.exe_path.clone();
+        record.window_class = "Window".into();
+        record.launch_exe = exe.clone();
+        let fit = Fit::of(as_installed(record), &config, None);
+        let first = fit.wanted.first().unwrap();
+        assert_eq!(first.from, Some(LaunchFrom::Guessed));
+        assert_eq!(first.exe.as_deref(), Some(exe.as_str()));
+        assert_eq!(fit.mismatch, None);
+        assert_eq!(
+            decide(
+                &connected(1, 1),
+                config.game_only,
+                config.game_helper(),
+                fit.mismatch
+            ),
+            Ok(())
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An unreadable game list: no game, the switch reads off — the signal stays off, whatever is
+    /// installed.
+    #[test]
+    fn an_unreadable_game_list_keeps_the_signal_off() {
+        let (config, dir) = {
+            let dir =
+                std::env::temp_dir().join(format!("afklink-unreadable-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let text = serde_json::json!({
+                "device_id": "843eda6a-0000-4000-8000-000000000000",
+                "server_url": "wss://example.test/ws/agent",
+                "name": "PC",
+                "game_only": true,
+                "game_helper": true,
+                "game_launch_exe": record().launch_exe,
+                "game": { "exe_path": record().window_exe, "window_class": record().window_class },
+                "games": "broken"
+            });
+            std::fs::write(dir.join("config.json"), text.to_string()).unwrap();
+            (
+                Config::load_or_create_at(dir.join("config.json")).unwrap(),
+                dir,
+            )
+        };
+        assert!(matches!(
+            config.games(),
+            afklink_core::config::GamesRead::Unreadable
+        ));
+        let fit = Fit::of(installed(), &config, None);
+        assert_eq!(fit.mismatch, Some(Mismatch::Game));
+        assert!(!fit.wanted.helper_on(), "nothing wanted");
+        assert!(launch_wanted(true, &fit, &[0]).is_empty(), "nothing held");
+        assert!(decide(
+            &connected(1, 1),
+            config.game_only,
+            config.game_helper(),
+            fit.mismatch
+        )
+        .is_err());
+        assert!(!config.game_helper());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// «Только для гостей»: the helper acts only for sessions game-only applies to. The owner's own
@@ -3118,6 +4334,8 @@ mod tests {
             connected: 1,
             game_only: Vec::new(),
             game_only_connecting: vec!["guest".to_string()],
+            front: None,
+            launch: Vec::new(),
         };
         let why = decide(&connecting, true, true, None).unwrap_err();
         assert!(
@@ -3133,6 +4351,61 @@ mod tests {
             ..connecting
         };
         assert_eq!(decide(&connected_now, true, true, None), Ok(()));
+    }
+
+    /// The name end to end through the helper's own read (`afklink_game_helper::front_named`): a
+    /// window wanted is named; a change takes the old name away and makes the new one; no window
+    /// wanted, and nothing is named. A name that cannot be made (a mutex squats on it) is not tried
+    /// again for the same window, and is when another one is wanted. The pids and windows are made
+    /// up: no game window carries them.
+    #[cfg(windows)]
+    #[test]
+    fn the_wanted_window_is_named_and_a_change_replaces_the_name() {
+        use afklink_game_helper::{front_name, front_named};
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::CreateMutexW;
+        let a = HelperFront {
+            hwnd: 0x7ff0_0a01,
+            pid: 4_000_000_001,
+        };
+        let b = HelperFront {
+            hwnd: 0x7ff0_0b01,
+            pid: 4_000_000_005,
+        };
+        let named = |f: HelperFront| front_named(f.pid, f.hwnd as usize).unwrap();
+        let mut watch = Watch {
+            on: false,
+            reason: String::new(),
+            off_since: None,
+            sessions: Vec::new(),
+            front: None,
+            launch: Vec::new(),
+        };
+        assert!(!named(a));
+        watch.name(Some(a));
+        assert!(named(a));
+        watch.name(Some(a));
+        assert!(named(a), "the same window: kept");
+        watch.name(Some(b));
+        assert!(!named(a) && named(b), "the old name gone, the new one made");
+        watch.name(None);
+        assert!(!named(b), "no window wanted: no name");
+        assert!(watch.front.is_none());
+        // A mutex on a's name: not made, held as tried; not tried again until another is wanted.
+        let name = HSTRING::from(front_name(a.pid, a.hwnd as usize));
+        // SAFETY: a named mutex with the default security, not owned; closed below.
+        let squat = unsafe { CreateMutexW(None, false, &name) }.unwrap();
+        watch.name(Some(a));
+        assert!(watch.front.as_ref().is_some_and(|n| n._event.is_none()));
+        // SAFETY: the test's own handle.
+        unsafe { CloseHandle(squat) }.unwrap();
+        watch.name(Some(a));
+        assert!(!named(a), "the same window: not tried again");
+        watch.name(Some(b));
+        watch.name(Some(a));
+        assert!(named(a), "tried again once another window was wanted");
+        watch.name(None);
     }
 
     #[test]
@@ -3322,19 +4595,20 @@ mod tests {
         let exe = dir.join("Game.exe");
         std::fs::write(&bin, b"fixture, never run").unwrap();
         let mut config = Config::load_or_create_at(dir.join("config.json")).unwrap();
-        config.game = Some(GameBinding::new(&bin.to_string_lossy(), "Window"));
+        config.set_game(Some(GameBinding::new(&bin.to_string_lossy(), "Window")));
+        let launch_for = |c: &Config| Wanted::of(c).first().and_then(|g| g.exe.clone());
         assert_eq!(launch_for(&config), None, "no .exe beside the .bin");
         std::fs::write(&exe, b"fixture, never run").unwrap();
         assert_eq!(
             launch_for(&config),
             Some(exe.to_string_lossy().into_owned())
         );
-        config.game_launch_exe = Some(r"D:\Chosen\Launcher.exe".into());
+        config.set_game_launch_exe(Some(r"D:\Chosen\Launcher.exe".into()));
         assert_eq!(
             launch_for(&config).as_deref(),
             Some(r"D:\Chosen\Launcher.exe")
         );
-        config.game = None;
+        config.set_game(None);
         assert_eq!(launch_for(&config), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -3390,8 +4664,9 @@ mod tests {
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::sync::mpsc::{self, RecvTimeoutError};
 
+        use afklink_core::game::GameBinding;
         use afklink_core::{Agent, Backends, Identity};
-        use afklink_game_helper::{RunLevel, RECORD_FORMAT};
+        use afklink_game_helper::RunLevel;
 
         use super::super::*;
 
@@ -3411,6 +4686,8 @@ mod tests {
             task: Mutex<TaskSeen>,
             setups: Mutex<Vec<Vec<String>>>,
             runs: AtomicU32,
+            /// The owner declines Windows' prompt: the setup is asked for, and nothing runs.
+            declines: AtomicBool,
         }
 
         impl Fake {
@@ -3437,19 +4714,20 @@ mod tests {
                 _: Duration,
             ) -> Result<Option<Option<u32>>, String> {
                 lock(&self.setups).push(args.to_vec());
+                if self.declines.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
                 let parsed: Vec<OsString> = args.iter().map(OsString::from).collect();
                 let path = self.dir.join(RECORD_FILE);
                 let exit = match setup::parse(&parsed) {
                     Some(Ok(setup::Action::Install(install))) => {
-                        let record = Record {
-                            format: RECORD_FORMAT,
+                        let levels =
+                            vec![(RunLevel::Lua, "a stand-in".into()); install.games.len()];
+                        let record = GamesRecord {
+                            format: RECORD_FORMAT_GAMES,
                             helper_sha256: HELPER_SHA256.into(),
+                            games: install.entries(levels)?,
                             sid: install.sid,
-                            launch_exe: install.launch_exe,
-                            window_exe: install.window_exe,
-                            window_class: install.window_class,
-                            run_level: RunLevel::Lua,
-                            run_level_why: "a stand-in setup".into(),
                             written_ms: 2,
                             task_priority: Some(TASK_PRIORITY),
                             helper_revision: Some(HELPER_REVISION),
@@ -3498,13 +4776,14 @@ mod tests {
                 std::fs::write(dir.join(RECORD_FILE), record.to_json().unwrap()).unwrap();
             }
             let mut config = Config::load_or_create_at(base.join("config.json")).unwrap();
-            config.game = Some(GameBinding::new(GAME, CLASS));
+            config.set_game(Some(GameBinding::new(GAME, CLASS)));
             set(&mut config);
             let identity = Identity::load_or_create_at(base.join("identity.json")).unwrap();
             let backends = Backends {
-                make_capturer: Box::new(|| {
+                make_capturer: Box::new(|_| {
                     Err(std::io::Error::other("no capture in a test").into())
                 }),
+                list_monitors: None,
                 make_game_capturer: Box::new(|_| {
                     Err(std::io::Error::other("no capture in a test").into())
                 }),
@@ -3519,6 +4798,7 @@ mod tests {
                 task: Mutex::new(task),
                 setups: Mutex::default(),
                 runs: AtomicU32::new(0),
+                declines: AtomicBool::new(false),
             });
             let helper =
                 GameHelper::new(control.clone(), Ok(SID.into()), Ok(dir), None, fake.clone());
@@ -3539,7 +4819,7 @@ mod tests {
         /// exe: the hash decides nothing).
         fn record_of(revision: Option<u32>, launch: &str) -> Record {
             Record {
-                format: RECORD_FORMAT,
+                format: afklink_game_helper::RECORD_FORMAT,
                 helper_sha256: HELPER_SHA256.into(),
                 sid: SID.into(),
                 launch_exe: launch.into(),
@@ -3556,6 +4836,586 @@ mod tests {
         /// The revision before this build's: an installation the app's update left behind.
         fn older() -> Option<u32> {
             Some(HELPER_REVISION - 1)
+        }
+
+        /// A second game's window exe, an `.exe`: its own launch exe.
+        const OTHER: &str = r"D:\Games\Other\Other.exe";
+
+        fn id_at(rig: &Rig, position: usize) -> String {
+            let config = lock(&rig.control.config);
+            let GamesRead::List(list) = config.games() else {
+                unreachable!("a test's list is readable");
+            };
+            list[position].id().to_string()
+        }
+
+        fn first_id(rig: &Rig) -> String {
+            id_at(rig, 0)
+        }
+
+        fn rules(rig: &Rig) -> Vec<GameRule> {
+            let config = lock(&rig.control.config);
+            let GamesRead::List(list) = config.games() else {
+                unreachable!("a test's list is readable");
+            };
+            list.iter().map(ListedGame::rule).collect()
+        }
+
+        /// [`GAME`] launching over its matching installation, and [`OTHER`] added with `rule`.
+        fn two_game_rig(rule: GameRule) -> Rig {
+            rig(
+                Some(record_of(Some(HELPER_REVISION), GAME)),
+                TaskSeen::Present { running: true },
+                |c| {
+                    c.set_game_helper(true);
+                    let id = c.add_game(GameBinding::new(OTHER, "OtherWindow")).unwrap();
+                    c.edit_game(&id, GameEdit::Rule(rule)).unwrap();
+                },
+            )
+        }
+
+        fn set_rule(rig: &Rig, position: usize, launch: bool) -> Result<(), Failure> {
+            let (helper, id) = (rig.helper.clone(), id_at(rig, position));
+            within("set_rule", LIMIT, move || {
+                helper.set_rule(Some(&id), launch, None)
+            })
+        }
+
+        /// The second game's rule on by its id: the record lacks it — what `mismatch` says — and one
+        /// setup installs both games; game 1's rule is untouched.
+        #[test]
+        fn a_second_games_rule_goes_on_through_one_setup() {
+            let rig = two_game_rig(GameRule::None);
+            assert_eq!(dto(&rig).mismatch, Some(Mismatch::Game));
+            assert_eq!(set_rule(&rig, 1, true), Ok(()));
+            let setups = rig.fake.setups();
+            assert_eq!(setups.len(), 1, "{setups:?}");
+            assert_eq!(setups[0][1], "install");
+            assert!(setups[0].iter().any(|a| a == OTHER), "{setups:?}");
+            assert_eq!(rules(&rig), [GameRule::Launch, GameRule::Launch]);
+            assert_eq!(dto(&rig).mismatch, None);
+        }
+
+        /// The owner declines the prompt: the rule goes back for that game alone.
+        #[test]
+        fn a_declined_prompt_gives_the_rule_back_to_that_game_alone() {
+            let rig = two_game_rig(GameRule::None);
+            rig.fake.declines.store(true, Ordering::SeqCst);
+            assert_eq!(set_rule(&rig, 1, true), Ok(()));
+            assert_eq!(rig.fake.setups().len(), 1, "the prompt was asked for");
+            assert_eq!(rules(&rig), [GameRule::Launch, GameRule::None]);
+        }
+
+        /// One game's rule off while another launches: the setup without it, not the removal.
+        #[test]
+        fn a_rule_off_beside_another_launching_sets_up_again() {
+            let rig = two_game_rig(GameRule::Launch);
+            assert_eq!(set_rule(&rig, 1, false), Ok(()));
+            let setups = rig.fake.setups();
+            assert_eq!(setups.len(), 1, "{setups:?}");
+            assert_eq!(setups[0][1], "install", "not the removal");
+            assert_eq!(rules(&rig), [GameRule::Launch, GameRule::None]);
+            let shown = dto(&rig);
+            assert!(shown.enabled && shown.mismatch.is_none(), "{shown:?}");
+        }
+
+        /// Edits only save: a game added and a window added wait together, and one «Разрешить»
+        /// (the switch's setup) installs both.
+        #[test]
+        fn one_setup_covers_several_edits() {
+            let rig = rig(
+                Some(record_of(Some(HELPER_REVISION), GAME)),
+                TaskSeen::Present { running: true },
+                |c| {
+                    c.set_game_helper(true);
+                },
+            );
+            assert_eq!(dto(&rig).mismatch, None);
+            let first = first_id(&rig);
+            rig.control
+                .add_game(GameBinding::new(OTHER, "OtherWindow"), &programs_apart)
+                .unwrap();
+            assert_eq!(
+                rig.control
+                    .edit_game(&first, GameEdit::AddWindow, &programs_apart),
+                Ok(true)
+            );
+            assert!(rig.fake.setups().is_empty(), "edits run no setup");
+            assert_eq!(dto(&rig).mismatch, Some(Mismatch::Game));
+            // «Разрешить» in the list: the switch of a game that launches.
+            assert_eq!(rules(&rig)[0], GameRule::Launch);
+            assert_eq!(set_rule(&rig, 0, true), Ok(()));
+            assert_eq!(rig.fake.setups().len(), 1);
+            assert_eq!(dto(&rig).mismatch, None);
+        }
+
+        /// A change for a game: by id, or game 1 when none is named (the single-game calls); an id
+        /// not in the list is refused. The helper's part of each game comes by its position.
+        #[test]
+        fn a_change_is_for_the_named_game_or_game_1() {
+            let rig = two_game_rig(GameRule::None);
+            let second = id_at(&rig, 1);
+            let helper = rig.helper.clone();
+            let targets = within("target", LIMIT, move || {
+                [
+                    helper.target(None),
+                    helper.target(Some(&second)),
+                    helper.target(Some("nope")),
+                ]
+            });
+            assert_eq!(
+                targets,
+                [
+                    Ok(Some(first_id(&rig))),
+                    Ok(Some(id_at(&rig, 1))),
+                    Err(Failure::Failed)
+                ]
+            );
+            let helper = rig.helper.clone();
+            let (_, games, ()) = within("dto_with", LIMIT, move || helper.dto_with(|_| ()));
+            assert_eq!(games.len(), 2);
+            assert_eq!(games[1].launch_exe.as_deref(), Some(OTHER));
+            assert!(!games[1].failed_launch && games[1].found_launch.is_none());
+            // The section's list only where places are served: absent otherwise, so the state the
+            // window reads is the single game's, as it always was.
+            let (control, helper) = (rig.control.clone(), rig.helper.clone());
+            let shown = within("game_only::dto", LIMIT, move || {
+                serde_json::to_value(game_only::dto(&control, &helper)).unwrap()
+            });
+            assert_eq!(
+                shown.get("games").is_some(),
+                afklink_core::places::PLACES_ENABLED,
+                "{shown}"
+            );
+        }
+
+        /// `games` — window exe, class, launch exe — installed as the setup writes them (the
+        /// record's order, one window each), the task running, and the installation read again.
+        fn install(rig: &Rig, games: &[(&str, &str, Option<&str>)]) {
+            let mut entries: Vec<GameEntry> = games
+                .iter()
+                .map(|&(exe, class, launch)| GameEntry {
+                    window_exe: exe.into(),
+                    window_class: class.into(),
+                    slots: 1,
+                    run_level: RunLevel::Lua,
+                    run_level_why: "a test's".into(),
+                    launch: launch.map(str::to_string),
+                })
+                .collect();
+            afklink_game_helper::sort_games(&mut entries);
+            let record = GamesRecord {
+                format: RECORD_FORMAT_GAMES,
+                helper_sha256: HELPER_SHA256.into(),
+                sid: SID.into(),
+                written_ms: 1,
+                task_priority: Some(TASK_PRIORITY),
+                helper_revision: Some(HELPER_REVISION),
+                games: entries,
+            };
+            std::fs::write(rig.fake.dir.join(RECORD_FILE), record.to_json().unwrap()).unwrap();
+            *lock(&rig.fake.task) = TaskSeen::Present { running: true };
+            let helper = rig.helper.clone();
+            within("a read", LIMIT, move || helper.refresh("a test's record"));
+        }
+
+        /// [`two_game_rig`] over a record that lists both games as the settings have them.
+        fn both(rule: GameRule) -> Rig {
+            let rig = two_game_rig(rule);
+            let other = (rule == GameRule::Launch).then_some(OTHER);
+            install(
+                &rig,
+                &[(GAME, CLASS, Some(GAME)), (OTHER, "OtherWindow", other)],
+            );
+            assert_eq!(dto(&rig).mismatch, None);
+            rig
+        }
+
+        fn fit(rig: &Rig) -> Fit {
+            let helper = rig.helper.clone();
+            within("fit", LIMIT, move || helper.fit())
+        }
+
+        /// A connected session in game-only: what lets the signal on.
+        fn a_session() -> HelperSessions {
+            HelperSessions {
+                live: 1,
+                connected: 1,
+                game_only: vec!["s1".into()],
+                ..HelperSessions::default()
+            }
+        }
+
+        /// The launch arguments the setup was given for the game whose window exe is `exe`.
+        fn launch_arg<'a>(setup: &'a [String], exe: &str) -> Option<&'a str> {
+            let at = setup.iter().position(|a| a == exe)?;
+            setup.get(at + 3).map(String::as_str)
+        }
+
+        fn config_bytes(rig: &Rig) -> Vec<u8> {
+            std::fs::read(rig.base.join("config.json")).unwrap()
+        }
+
+        /// A rule off beside another launching game, from a record of both: the prompt declined,
+        /// the rule stays off and the record still launches it — the signal stays off, and the
+        /// other game waits too.
+        #[test]
+        fn a_declined_rule_off_pauses_the_list() {
+            let rig = both(GameRule::Launch);
+            rig.fake.declines.store(true, Ordering::SeqCst);
+            assert_eq!(set_rule(&rig, 1, false), Ok(()));
+            assert_eq!(rig.fake.setups().len(), 1, "the prompt was asked for");
+            assert_eq!(rules(&rig), [GameRule::Launch, GameRule::None]);
+            let fit = fit(&rig);
+            assert_eq!(fit.mismatch, Some(Mismatch::Launch));
+            assert!(decide(&a_session(), true, true, fit.mismatch).is_err());
+            assert!(!launchable(&fit, 0), "the other game waits");
+        }
+
+        /// A rule on from a matching record, the prompt declined: the rule goes back, and the
+        /// other game works on.
+        #[test]
+        fn a_declined_rule_on_leaves_the_other_game_working() {
+            let rig = both(GameRule::None);
+            rig.fake.declines.store(true, Ordering::SeqCst);
+            assert_eq!(set_rule(&rig, 1, true), Ok(()));
+            assert_eq!(rig.fake.setups().len(), 1, "the prompt was asked for");
+            assert_eq!(rules(&rig), [GameRule::Launch, GameRule::None]);
+            let fit = fit(&rig);
+            assert_eq!(fit.mismatch, None);
+            assert_eq!(decide(&a_session(), true, true, fit.mismatch), Ok(()));
+            assert!(launchable(&fit, 0));
+        }
+
+        /// A rule off confirmed: the setup's arguments carry no launch for that game, and still
+        /// the other's.
+        #[test]
+        fn a_rule_off_sets_up_that_game_without_launch() {
+            let rig = both(GameRule::Launch);
+            assert_eq!(set_rule(&rig, 1, false), Ok(()));
+            let setups = rig.fake.setups();
+            assert_eq!(setups.len(), 1, "{setups:?}");
+            assert_eq!(launch_arg(&setups[0], OTHER), Some("-"), "{setups:?}");
+            assert_eq!(launch_arg(&setups[0], GAME), Some(GAME), "{setups:?}");
+            assert_eq!(dto(&rig).mismatch, None);
+        }
+
+        /// Another program for a launching game: another game for the record — nothing launched
+        /// until the setup, whose arguments carry the new program and not the old launch exe.
+        #[test]
+        fn another_program_drops_the_old_launch_exe() {
+            const CHOSEN: &str = r"D:\Games\Other\OtherLauncher.exe";
+            const NEW: &str = r"D:\Games\New\New.exe";
+            let rig = two_game_rig(GameRule::Launch);
+            let second = id_at(&rig, 1);
+            rig.control
+                .edit_game(
+                    &second,
+                    GameEdit::LaunchExe(Some(CHOSEN.into())),
+                    &programs_apart,
+                )
+                .unwrap();
+            install(
+                &rig,
+                &[
+                    (GAME, CLASS, Some(GAME)),
+                    (OTHER, "OtherWindow", Some(CHOSEN)),
+                ],
+            );
+            assert_eq!(dto(&rig).mismatch, None);
+            let program = GameEdit::Program {
+                exe_path: NEW.into(),
+                window_class: "NewWindow".into(),
+            };
+            let (control, helper, id) = (rig.control.clone(), rig.helper.clone(), second.clone());
+            let edited = within("edit", LIMIT, move || {
+                game_only::edit_in(&control, &helper, true, &id, program).map(|_| ())
+            });
+            assert_eq!(edited, Ok(()));
+            let fit = fit(&rig);
+            assert_eq!(fit.mismatch, Some(Mismatch::Game));
+            assert!(
+                !launchable(&fit, 0) && !launchable(&fit, 1),
+                "nothing launched"
+            );
+            assert_eq!(set_rule(&rig, 0, true), Ok(()), "«Разрешить»");
+            let setups = rig.fake.setups();
+            assert_eq!(setups.len(), 1, "{setups:?}");
+            assert!(!setups[0].iter().any(|a| a == CHOSEN), "{setups:?}");
+            assert!(setups[0].iter().any(|a| a == NEW), "{setups:?}");
+        }
+
+        /// The learned launcher Settings offers goes to its own game's entry, not game 1's.
+        #[test]
+        fn a_found_launcher_is_offered_on_its_game_alone() {
+            let (listed, dir) = super::listed(serde_json::json!([
+                {
+                    "id": "aaaaaaaaaaaaaaaa", "exe_path": OTHER, "window_class": "OtherWindow",
+                    "rule": "none", "windows": [{ "id": "aaaaaaaaaaaaaaa1" }]
+                },
+                {
+                    "id": "bbbbbbbbbbbbbbbb", "exe_path": GAME, "window_class": CLASS,
+                    "rule": "launch", "launch_learned": LEARNED,
+                    "windows": [{ "id": "bbbbbbbbbbbbbbb1" }]
+                }
+            ]));
+            let rig = rig(None, TaskSeen::Absent, |c| *c = listed);
+            install(
+                &rig,
+                &[(OTHER, "OtherWindow", None), (GAME, CLASS, Some(GAME))],
+            );
+            let helper = rig.helper.clone();
+            let (shown, games, ()) = within("dto_with", LIMIT, move || helper.dto_with(|_| ()));
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(shown.mismatch, None);
+            assert_eq!(games[0].found_launch, None);
+            assert_eq!(games[1].found_launch.as_deref(), Some(LEARNED));
+        }
+
+        /// A change refused by the app's check is neither in force nor saved.
+        #[test]
+        fn a_refused_list_change_is_not_made() {
+            let rig = two_game_rig(GameRule::None);
+            let shown = |rig: &Rig| serde_json::to_value(&*lock(&rig.control.config)).unwrap();
+            let before = (config_bytes(&rig), shown(&rig));
+            let second = id_at(&rig, 1);
+            let refuse = |_: &Config, _: &Config| Err(Refused::Other("a test's"));
+            assert_eq!(
+                rig.control.edit_game(&second, GameEdit::AddWindow, &refuse),
+                Err(Refused::Other("a test's"))
+            );
+            assert!(rig
+                .control
+                .add_game(GameBinding::new(r"D:\Games\Third\Third.exe", "W"), &refuse)
+                .is_err());
+            assert_eq!(config_bytes(&rig), before.0, "not saved");
+            assert_eq!(shown(&rig), before.1, "not in force");
+        }
+
+        /// A program another game launches, or a launch exe that is another game's program: the
+        /// record could not hold both, so the list refuses it with that game's id — nothing
+        /// saved, no prompt.
+        #[test]
+        fn two_games_never_share_a_program() {
+            let rig = rig(None, TaskSeen::Absent, |c| {
+                c.set_game_helper(true);
+                c.set_game_launch_exe(Some(LEARNED.into()));
+                c.add_game(GameBinding::new(OTHER, "OtherWindow")).unwrap();
+            });
+            let (first, second) = (first_id(&rig), id_at(&rig, 1));
+            let before = config_bytes(&rig);
+            let (control, helper) = (rig.control.clone(), rig.helper.clone());
+            let other_id = second.clone();
+            let answers = within("the list's commands", LIMIT, move || {
+                let program = |exe: &str| GameEdit::Program {
+                    exe_path: exe.into(),
+                    window_class: "Elsewhere".into(),
+                };
+                [
+                    // Game 1 launches LEARNED: no other game may be that program.
+                    game_only::add_in(&control, &helper, true, LEARNED, "Elsewhere").map(|_| ()),
+                    game_only::edit_in(&control, &helper, true, &other_id, program(LEARNED))
+                        .map(|_| ()),
+                ]
+            });
+            assert_eq!(answers, [0, 1].map(|_| Err(format!("in_list:{first}"))));
+            // The other way: game 1's launch exe set to game 2's program.
+            assert_eq!(
+                rig.control.edit_game(
+                    &first,
+                    GameEdit::LaunchExe(Some(OTHER.into())),
+                    &programs_apart
+                ),
+                Err(Refused::InList(second))
+            );
+            assert_eq!(config_bytes(&rig), before);
+            assert!(rig.fake.setups().is_empty(), "no prompt");
+        }
+
+        /// A list that already has two games sharing a program (written before the rule) stays
+        /// editable, so the owner can repair it: only a pair that newly shares one is refused.
+        #[test]
+        fn a_list_already_sharing_a_program_can_be_repaired() {
+            let shared = || {
+                let (listed, dir) = super::listed(serde_json::json!([
+                    {
+                        "id": "aaaaaaaaaaaaaaaa", "exe_path": GAME, "window_class": CLASS,
+                        "rule": "launch", "launch_exe": LEARNED,
+                        "windows": [{ "id": "aaaaaaaaaaaaaaa1" }]
+                    },
+                    {
+                        "id": "bbbbbbbbbbbbbbbb", "exe_path": LEARNED, "window_class": "W",
+                        "rule": "none", "windows": [{ "id": "bbbbbbbbbbbbbbb1" }]
+                    }
+                ]));
+                (rig(None, TaskSeen::Absent, |c| *c = listed), dir)
+            };
+            let (a, b) = ("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb");
+            let (rig, dir) = shared();
+            let edit = |id: &str, edit| rig.control.edit_game(id, edit, &programs_apart);
+            let name = GameEdit::Name {
+                name: Some("Основа".into()),
+            };
+            assert_eq!(edit(a, name), Ok(true), "a rename");
+            assert_eq!(edit(b, GameEdit::AddWindow), Ok(true), "a window");
+            let third = rig
+                .control
+                .add_game(GameBinding::new(OTHER, "OtherWindow"), &programs_apart)
+                .unwrap();
+            assert_eq!(
+                edit(a, GameEdit::LaunchExe(Some(OTHER.into()))),
+                Err(Refused::InList(third)),
+                "a newly sharing pair"
+            );
+            let program = GameEdit::Program {
+                exe_path: r"D:\Games\New\New.exe".into(),
+                window_class: "NewWindow".into(),
+            };
+            assert_eq!(edit(b, program), Ok(true), "rebound apart");
+            std::fs::remove_dir_all(&dir).unwrap();
+            let (rig, dir) = shared();
+            assert_eq!(
+                rig.control.edit_game(b, GameEdit::Remove, &programs_apart),
+                Ok(true),
+                "one of the two removed"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// A new binding is checked as the record checks its games — the released picker's is
+        /// not: what it always took, it takes.
+        #[test]
+        fn a_new_binding_is_checked_as_the_record_is() {
+            let rig = two_game_rig(GameRule::None);
+            let second = id_at(&rig, 1);
+            let before = config_bytes(&rig);
+            let (control, helper) = (rig.control.clone(), rig.helper.clone());
+            let answers = within("the list's commands", LIMIT, move || {
+                let bad = [
+                    (r"Games\Third.exe", "W"),
+                    ("D:\\Games\\Th\0ird.exe", "W"),
+                    (r"D:\Games\Third\Third.exe", "W\nX"),
+                ];
+                bad.map(|(exe, class)| {
+                    let program = GameEdit::Program {
+                        exe_path: exe.into(),
+                        window_class: class.into(),
+                    };
+                    (
+                        game_only::add_in(&control, &helper, true, exe, class).map(|_| ()),
+                        game_only::edit_in(&control, &helper, true, &second, program).map(|_| ()),
+                    )
+                })
+            });
+            let refused = || Err("refused".to_string());
+            assert_eq!(answers, [0, 1, 2].map(|_| (refused(), refused())));
+            assert_eq!(config_bytes(&rig), before);
+            rig.control
+                .set_game_binding(Some(GameBinding::new(r"Games\Third.exe", "W\nX")))
+                .unwrap();
+            let config = lock(&rig.control.config);
+            assert_eq!(config.game().unwrap().exe_path, r"Games\Third.exe");
+        }
+
+        /// The list's commands while places are off: refused, nothing changed.
+        #[test]
+        fn the_list_is_not_changed_without_places() {
+            let rig = two_game_rig(GameRule::None);
+            let second = id_at(&rig, 1);
+            let before = config_bytes(&rig);
+            let (control, helper) = (rig.control.clone(), rig.helper.clone());
+            let answers = within("the list's commands", LIMIT, move || {
+                [
+                    game_only::add_in(&control, &helper, false, r"D:\Games\Third\Third.exe", "W")
+                        .map(|_| ()),
+                    game_only::edit_in(&control, &helper, false, &second, GameEdit::AddWindow)
+                        .map(|_| ()),
+                ]
+            });
+            assert_eq!(answers, [0, 1].map(|_| Err("refused".to_string())));
+            assert_eq!(config_bytes(&rig), before);
+            assert_eq!(rules(&rig).len(), 2);
+        }
+
+        /// «Обновить» never turns a rule on in the list: with game 2 launching it sets up as the
+        /// rules are; with none launching it changes nothing — and without places, game 1's goes
+        /// on, as it always did.
+        #[test]
+        fn update_changes_no_rule_in_the_list() {
+            let update = |rig: &Rig, places: bool| {
+                let helper = rig.helper.clone();
+                within("update", LIMIT, move || {
+                    helper.update_with(None, Ask::Update, places)
+                })
+            };
+            let rig = both(GameRule::Launch);
+            let first = first_id(&rig);
+            rig.control
+                .edit_game(&first, GameEdit::Rule(GameRule::None), &programs_apart)
+                .unwrap();
+            assert_eq!(update(&rig, true), Ok(()));
+            assert_eq!(rules(&rig), [GameRule::None, GameRule::Launch]);
+            assert_eq!(rig.fake.setups().len(), 1, "set up as the rules are");
+            let second = id_at(&rig, 1);
+            rig.control
+                .edit_game(&second, GameEdit::Rule(GameRule::None), &programs_apart)
+                .unwrap();
+            assert_eq!(update(&rig, true), Ok(()));
+            assert_eq!(rules(&rig), [GameRule::None, GameRule::None]);
+            assert_eq!(rig.fake.setups().len(), 1, "nothing asked");
+            assert_eq!(update(&rig, false), Ok(()));
+            assert_eq!(rules(&rig), [GameRule::Launch, GameRule::None]);
+            assert_eq!(rig.fake.setups().len(), 2, "the released «Обновить»");
+        }
+
+        /// A change for a game gone meanwhile stops before the setup: `failed`, no prompt.
+        #[test]
+        fn a_change_for_a_gone_game_runs_no_setup() {
+            let rig = two_game_rig(GameRule::Launch);
+            let helper = rig.helper.clone();
+            let answers = within("gone", LIMIT, move || {
+                [
+                    helper.turn_on(Some("gone"), None, Ask::Switch).map(|_| ()),
+                    helper.turn_off(Some("gone"), None),
+                ]
+            });
+            assert_eq!(answers, [Err(Failure::Failed), Err(Failure::Failed)]);
+            assert!(rig.fake.setups().is_empty(), "no prompt");
+            assert_eq!(rules(&rig), [GameRule::Launch, GameRule::Launch]);
+        }
+
+        /// A game not yet installed removed, so the list is the record again: a launch asked for a
+        /// position goes to the game now there, by its program — not to the record's game at the
+        /// old position.
+        #[test]
+        fn a_launch_follows_the_game_when_one_before_it_is_removed() {
+            let rig = rig(None, TaskSeen::Absent, |c| {
+                c.set_game_helper(true);
+                c.add_game(GameBinding::new(r"D:\Games\New\New.exe", "NewWindow"))
+                    .unwrap();
+                let id = c.add_game(GameBinding::new(OTHER, "OtherWindow")).unwrap();
+                c.edit_game(&id, GameEdit::Rule(GameRule::Launch)).unwrap();
+            });
+            install(
+                &rig,
+                &[
+                    (GAME, CLASS, Some(GAME)),
+                    (OTHER, "OtherWindow", Some(OTHER)),
+                ],
+            );
+            assert_eq!(dto(&rig).mismatch, Some(Mismatch::Game));
+            let new = id_at(&rig, 1);
+            let (control, helper) = (rig.control.clone(), rig.helper.clone());
+            let removed = within("remove", LIMIT, move || {
+                game_only::edit_in(&control, &helper, true, &new, GameEdit::Remove).map(|_| ())
+            });
+            assert_eq!(removed, Ok(()));
+            let fit = fit(&rig);
+            assert_eq!(fit.mismatch, None);
+            let record = fit.installed.record.as_ref().unwrap();
+            let other = record_index(record, OTHER, "OtherWindow").unwrap();
+            assert_ne!(other, 1, "the record's order is not the list's");
+            assert_eq!(launch_wanted(true, &fit, &[1]), [other]);
         }
 
         /// `f` on a thread of its own, waited for at most `limit`: a lock that never comes fails the
@@ -3595,12 +5455,14 @@ mod tests {
             let rig = rig(
                 Some(record_of(Some(HELPER_REVISION), GAME)),
                 TaskSeen::Present { running: false },
-                |c| c.game_helper = false,
+                |c| {
+                    c.set_game_helper(false);
+                },
             );
             let helper = rig.helper.clone();
             assert_eq!(
-                within("set_enabled(true)", LIMIT, move || helper
-                    .set_enabled(true, None)),
+                within("set_rule(game 1, on)", LIMIT, move || helper
+                    .set_rule(None, true, None)),
                 Ok(())
             );
             assert!(
@@ -3612,7 +5474,7 @@ mod tests {
                 1,
                 "its stopped task started"
             );
-            assert!(lock(&rig.control.config).game_helper);
+            assert!(lock(&rig.control.config).game_helper());
             let shown = dto(&rig);
             assert!(
                 shown.enabled && shown.installed && !shown.outdated,
@@ -3644,7 +5506,9 @@ mod tests {
                     ..record_of(Some(HELPER_REVISION), GAME)
                 }),
                 TaskSeen::Present { running: true },
-                |c| c.game_helper = true,
+                |c| {
+                    c.set_game_helper(true);
+                },
             );
             let shown = dto(&rig);
             assert!(shown.installed && !shown.outdated, "{shown:?}");
@@ -3666,7 +5530,9 @@ mod tests {
             let rig = rig(
                 Some(record_of(older(), GAME)),
                 TaskSeen::Present { running: true },
-                |c| c.game_helper = false,
+                |c| {
+                    c.set_game_helper(false);
+                },
             );
             assert!(dto(&rig).outdated);
             assert!(!rig.helper.update_due());
@@ -3681,15 +5547,18 @@ mod tests {
                 Some(record_of(older(), GAME)),
                 TaskSeen::Present { running: true },
                 |c| {
-                    c.game_helper = true;
-                    c.game = Some(GameBinding::new(r"D:\Games\Other\other.exe", "OtherWindow"));
+                    c.set_game_helper(true);
+                    c.set_game(Some(GameBinding::new(
+                        r"D:\Games\Other\other.exe",
+                        "OtherWindow",
+                    )));
                 },
             );
             let shown = dto(&other_game);
             assert_eq!(shown.mismatch, Some(Mismatch::Game), "{shown:?}");
             assert!(!other_game.helper.update_due());
             let no_task = rig(Some(record_of(older(), GAME)), TaskSeen::Absent, |c| {
-                c.game_helper = true;
+                c.set_game_helper(true);
             });
             let shown = dto(&no_task);
             assert_eq!(shown.mismatch, Some(Mismatch::NotInstalled), "{shown:?}");
@@ -3708,7 +5577,7 @@ mod tests {
                     Some(record_of(older(), GAME)),
                     TaskSeen::Present { running: true },
                     |c| {
-                        c.game_helper = true;
+                        c.set_game_helper(true);
                         c.lang = lang.into();
                     },
                 );
@@ -3716,19 +5585,20 @@ mod tests {
                 assert!(shown.outdated && shown.mismatch.is_none(), "{shown:?}");
                 assert!(rig.helper.update_due(), "the main view asks for it");
                 let helper = rig.helper.clone();
+                let first = first_id(&rig);
                 let done = within("update", LIMIT, move || {
                     if by_update {
                         helper.update(None, Ask::Update)
                     } else {
-                        helper.turn_on(None, Ask::Update).map(|_| ())
+                        helper.turn_on(Some(&first), None, Ask::Update).map(|_| ())
                     }
                 });
                 assert_eq!(done, Ok(()), "by update: {by_update}");
                 let setups = rig.fake.setups();
                 assert_eq!(setups.len(), 1, "{setups:?}");
                 assert_eq!(setups[0][..2], [setup::SETUP_ARG, "install"]);
-                assert_eq!(setups[0][3], GAME);
-                assert_eq!(setups[0].last().map(String::as_str), Some(lang));
+                assert_eq!(setups[0][7], GAME);
+                assert_eq!(setups[0][3], lang);
                 let shown = dto(&rig);
                 assert!(shown.installed && !shown.outdated, "{shown:?}");
                 assert_eq!(shown.mismatch, None);
@@ -3746,8 +5616,8 @@ mod tests {
                     Some(record_of(revision, GAME)),
                     TaskSeen::Present { running: true },
                     |c| {
-                        c.game_helper = true;
-                        c.game_launch_learned = Some(LEARNED.into());
+                        c.set_game_helper(true);
+                        c.set_game_launch_learned(Some(LEARNED.into()));
                     },
                 );
                 let shown = dto(&rig);
@@ -3765,7 +5635,7 @@ mod tests {
                 let setups = rig.fake.setups();
                 assert_eq!(setups.len(), 1, "{setups:?}");
                 assert_eq!(setups[0][1], "install");
-                assert_eq!(setups[0][3], LEARNED, "the learned launcher installed");
+                assert_eq!(setups[0][7], LEARNED, "the learned launcher installed");
                 let shown = dto(&rig);
                 assert!(!shown.outdated, "this build's helper with it: {shown:?}");
                 assert_eq!((shown.mismatch, shown.found_launch), (None, None));
@@ -3781,8 +5651,8 @@ mod tests {
                 Some(record_of(older(), GAME)),
                 TaskSeen::Present { running: true },
                 |c| {
-                    c.game_helper = true;
-                    c.game_launch_learned = Some(LEARNED.into());
+                    c.set_game_helper(true);
+                    c.set_game_launch_learned(Some(LEARNED.into()));
                 },
             );
             let shown = dto(&rig);
@@ -3798,7 +5668,7 @@ mod tests {
             assert_eq!(setups.len(), 1, "{setups:?}");
             assert_eq!(setups[0][1], "install");
             assert_eq!(
-                setups[0][3], GAME,
+                setups[0][7], GAME,
                 "the installed launch exe kept, not the learned one"
             );
             let shown = dto(&rig);
@@ -3811,8 +5681,8 @@ mod tests {
             );
             {
                 let config = lock(&rig.control.config);
-                assert_eq!(config.game_launch_exe, None);
-                assert_eq!(config.game_launch_learned.as_deref(), Some(LEARNED));
+                assert_eq!(config.game_launch_exe(), None);
+                assert_eq!(config.game_launch_learned(), Some(LEARNED));
             }
             // «Обновить» again: this build's is there, nothing to update.
             let helper = rig.helper.clone();
@@ -3831,7 +5701,7 @@ mod tests {
             );
             let setups = rig.fake.setups();
             assert_eq!(setups.len(), 2, "{setups:?}");
-            assert_eq!(setups[1][3], LEARNED);
+            assert_eq!(setups[1][7], LEARNED);
             let shown = dto(&rig);
             assert_eq!((shown.mismatch, shown.found_launch), (None, None));
         }
@@ -3844,8 +5714,8 @@ mod tests {
             for ask in [Ask::Update, Ask::ApplyFound] {
                 for unreadable in [false, true] {
                     let rig = rig(None, TaskSeen::Present { running: true }, |c| {
-                        c.game_helper = true;
-                        c.game_launch_learned = Some(LEARNED.into());
+                        c.set_game_helper(true);
+                        c.set_game_launch_learned(Some(LEARNED.into()));
                     });
                     if unreadable {
                         std::fs::write(rig.base.join("install").join(RECORD_FILE), b"{ half")
@@ -3863,7 +5733,7 @@ mod tests {
                         1,
                         "{ask:?}, unreadable: {unreadable}: {setups:?}"
                     );
-                    assert_eq!(setups[0][3], LEARNED, "{ask:?}, unreadable: {unreadable}");
+                    assert_eq!(setups[0][7], LEARNED, "{ask:?}, unreadable: {unreadable}");
                     let shown = dto(&rig);
                     assert!(shown.installed && !shown.outdated, "{shown:?}");
                     assert_eq!((shown.mismatch, shown.found_launch), (None, None));
@@ -3880,7 +5750,7 @@ mod tests {
                 Some(record_of(older(), GAME)),
                 TaskSeen::Present { running: false },
                 |c| {
-                    c.game_helper = true;
+                    c.set_game_helper(true);
                     c.game_only = true;
                 },
             );
@@ -3922,8 +5792,8 @@ mod tests {
                                 let _ = match round % 4 {
                                     0 => change.update(None, Ask::Update),
                                     1 => change.update(None, Ask::ApplyFound),
-                                    2 => change.set_enabled(false, None),
-                                    _ => change.set_enabled(true, None),
+                                    2 => change.set_rule(None, false, None),
+                                    _ => change.set_rule(None, true, None),
                                 };
                             }
                         }),

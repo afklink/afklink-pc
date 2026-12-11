@@ -759,12 +759,13 @@ pub(crate) fn screen_size() -> (i32, i32) {
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
 }
 
-/// Where the cursor is, in the calling thread's DPI awareness (the same view as [`screen_size`]);
-/// it fails while another desktop has the input.
+/// Where the cursor is, in physical pixels whatever the process's DPI awareness
+/// (`crate::physical`): the planner's pixels, which the ordering wait and the activation click
+/// compare it with, are. It fails while another desktop has the input.
 pub(crate) fn cursor_pos() -> Result<(i32, i32), String> {
     let mut point = POINT::default();
     // SAFETY: `point` is a live POINT we own.
-    unsafe { GetCursorPos(&mut point) }
+    crate::physical::in_physical_pixels(|| unsafe { GetCursorPos(&mut point) })
         .map(|()| (point.x, point.y))
         .map_err(|error| format!("GetCursorPos: {error}"))
 }
@@ -819,8 +820,9 @@ pub(crate) fn button_probe(game: usize, detail: bool) -> ButtonProbe {
     };
     let under = match cursor_pos() {
         Ok((x, y)) => {
-            // SAFETY: plain call.
-            let window = unsafe { WindowFromPoint(POINT { x, y }) };
+            // SAFETY: plain call; the point is physical, and so is this read.
+            let window =
+                crate::physical::in_physical_pixels(|| unsafe { WindowFromPoint(POINT { x, y }) });
             describe_window(window, game_window, game_pid)
         }
         Err(error) => format!("unreadable ({error})"),

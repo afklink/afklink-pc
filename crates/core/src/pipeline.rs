@@ -508,6 +508,11 @@ impl PipelineHealth {
                 // Nor which desktop has the input: the heartbeat task sets it from the PC's
                 // secure-desktop watch (`crate::secure_desktop`).
                 secure_desktop: None,
+                // Nor the session's places: the heartbeat task sets `pl` from them
+                // (`crate::places`), only while the session has them.
+                pl: None,
+                ps: None,
+                input_held: None,
             },
             verdict,
         )
@@ -563,8 +568,9 @@ enum Capture {
     /// capturer can hold (`watching`, the game capturer), alive and delivering nothing. Not a
     /// failure: no check, no stall evidence, no mode change until it ends; reported `ok`.
     Held { since: Instant, watching: bool },
-    /// Started again at `since` after a hold, waiting for its first frame. Reported `ok` and not
-    /// counted as a restart; checked like a running capture.
+    /// Started again at `since` after a hold, or replaced because the session's chosen monitor
+    /// changed (`crate::places`), waiting for its first frame. Not a failure: reported `ok`, not
+    /// counted as a restart nor toward [`MAX_CAPTURE_FAILURES`]; checked like a running capture.
     Resuming { since: Instant },
 }
 
@@ -738,25 +744,20 @@ impl Supervisor {
         }
         self.gather_pointer_evidence(now);
 
+        // The session's places first: a switch's deadline, and the capability — a policy change seen
+        // here withdraws them, so the capture replaced just below is made for the primary.
+        self.capture_source.places().tick(now);
+
         // The owner switched «only the game window» on or off (or bound another game) while this
         // session runs: the capture is replaced at once, before anything else here can make one of
-        // the old kind. Not a failure: the count of those starts over.
-        if let Some(from) = self.capture_source.take_change() {
-            tracing::info!(
-                from = %from.describe(),
-                to = %self.capture_source.mode().describe(),
-                frames_refused = std::mem::take(&mut self.refused_frames),
-                "capture mode changed during the session; replacing the capture"
-            );
-            self.capture_failures = 0;
-            self.forget_input_evidence();
-            self.restart_capture(
-                now,
-                PipelineCause::CaptureLost,
-                "capture mode changed",
-                frames,
-            );
-        }
+        // the old kind.
+        self.apply_mode_change(now, frames);
+
+        // The chosen monitor, if it changed, replaces the capture — at once, before anything below
+        // could restart the old one. A mode change that came meanwhile is taken right after it: a
+        // monitor capture is never made in game mode (`SessionCapture::make`).
+        self.apply_place_changes(now, frames);
+        self.apply_mode_change(now, frames);
 
         // Is the capture still running?
         if matches!(
@@ -791,9 +792,10 @@ impl Supervisor {
             }
         }
 
-        // A capture started again after a hold that has not shown its first frame in the time a
-        // fresh capture takes several times over. Not a failure — nothing says it failed — but the
-        // viewer is still looking at the picture from before the hold.
+        // A capture started again after a hold, or on the chosen monitor, that has not shown its first
+        // frame in the time a fresh capture takes several times over. Not a failure — nothing says
+        // it failed (a switch has its own deadline, `crate::places`) — but the viewer is still
+        // looking at the picture from before.
         if let Capture::Resuming { since } = self.capture {
             let waited = now.saturating_duration_since(since);
             if waited >= HOLD_FIRST_FRAME_WITHIN {
@@ -801,8 +803,9 @@ impl Supervisor {
                     waited_ms = waited.as_millis() as u64,
                     within_ms = HOLD_FIRST_FRAME_WITHIN.as_millis() as u64,
                     game_only = self.capture_source.mode().is_game(),
-                    "background hold over, but the capture started again has delivered no frame; \
-                     taken as running (a check or a stall restart answers it if it is not)"
+                    "the capture started again (after a hold, or on the chosen monitor) has \
+                     delivered no frame; taken as running (a check or a stall restart answers it \
+                     if it is not)"
                 );
                 self.capture = Capture::Running;
             }
@@ -846,10 +849,36 @@ impl Supervisor {
         self.publish();
     }
 
+    /// The session's capture mode changed since its capture was made: replace the capture at once.
+    /// Not a failure: the count of those starts over.
+    fn apply_mode_change(&mut self, now: Instant, frames: &Receiver<Frame>) {
+        if let Some(from) = self.capture_source.take_change() {
+            tracing::info!(
+                from = %from.describe(),
+                to = %self.capture_source.mode().describe(),
+                frames_refused = std::mem::take(&mut self.refused_frames),
+                "capture mode changed during the session; replacing the capture"
+            );
+            self.capture_failures = 0;
+            self.forget_input_evidence();
+            self.restart_capture(
+                now,
+                PipelineCause::CaptureLost,
+                "capture mode changed",
+                frames,
+            );
+        }
+    }
+
     /// A frame arrived from the capturer.
     pub fn frame_captured(&mut self, now: Instant) {
         self.health.note_capture(now);
         self.forget_input_evidence();
+        // A switch waits for this capture's first frame (`crate::places`).
+        let places = self.capture_source.places();
+        if places.switching() {
+            places.first_frame(self.capture_source.place_generation(), now);
+        }
         match self.capture {
             Capture::Settling { since, cause } => {
                 tracing::info!(
@@ -880,8 +909,8 @@ impl Supervisor {
                 tracing::debug!(
                     first_frame_ms = now.saturating_duration_since(since).as_millis() as u64,
                     game_only = self.capture_source.mode().is_game(),
-                    "background hold over: the capture started again delivered its first frame \
-                     (the keyframe the viewer resumes on)"
+                    "the capture started again (after a hold, or on the chosen monitor) delivered \
+                     its first frame (the keyframe the viewer resumes on)"
                 );
                 self.capture = Capture::Running;
                 self.capture_failures = 0;
@@ -957,6 +986,17 @@ impl Supervisor {
     /// a capture failure like any other, and the restart path takes over.
     fn end_hold(&mut self, now: Instant, since: Instant, watching: bool, frames: &Receiver<Frame>) {
         let changed = self.capture_source.take_change();
+        // The chosen monitor changed during the hold (a switch accepted while the page was hidden):
+        // the capture resumes on it, and the switch, if its deadline has not passed, ends on its
+        // keyframe.
+        let placed = self.capture_source.take_place_change();
+        if let Some(change) = &placed {
+            tracing::info!(
+                from = %change.from.describe(),
+                to = %change.to.describe(),
+                "the chosen monitor changed during the background hold; the capture resumes on it"
+            );
+        }
         if let Some(from) = &changed {
             tracing::info!(
                 from = %from.describe(),
@@ -970,7 +1010,7 @@ impl Supervisor {
         self.health.enter(Busy::CaptureRestart, now);
         let (result, how, stale) = {
             let mut current = lock(&self.capturer);
-            if watching && changed.is_none() && current.hold(false) {
+            if watching && changed.is_none() && placed.is_none() && current.hold(false) {
                 (Ok(()), "released", 0)
             } else {
                 current.stop();
@@ -999,6 +1039,7 @@ impl Supervisor {
                 // The viewer's decoder last saw the screen as it was before the hold.
                 self.pending_kf.store(true, Ordering::SeqCst);
                 self.capture = Capture::Resuming { since: done };
+                self.note_place_start(done);
                 self.next_check = done + CAPTURE_CHECK_EVERY;
                 self.forget_input_evidence();
                 tracing::debug!(
@@ -1014,9 +1055,19 @@ impl Supervisor {
                 tracing::warn!(
                     start_ms = took.as_millis() as u64,
                     held_ms,
+                    place_changed = placed.is_some(),
                     "background hold over, but the capture could not start again ({why}); the \
                      restart path takes over"
                 );
+                // A switch waiting on this capture is told, so its gate opens at once. Then the
+                // ordinary restart path, which makes the capture for the place and the mode in force.
+                if let Some(change) = &placed {
+                    self.capture_source.places().capture_start_failed(
+                        change.generation,
+                        &why,
+                        done,
+                    );
+                }
                 self.capture_failed(done, PipelineCause::CaptureLost, &why);
             }
         }
@@ -1194,6 +1245,7 @@ impl Supervisor {
                 self.capture = Capture::Settling { since: done, cause };
                 self.next_check = done + CAPTURE_CHECK_EVERY;
                 self.forget_input_evidence();
+                self.note_place_start(done);
                 tracing::info!(
                     cause = cause.as_str(),
                     took_ms,
@@ -1209,6 +1261,119 @@ impl Supervisor {
                     "capture restart attempt failed"
                 );
                 self.capture_failed(done, cause, &why);
+            }
+        }
+    }
+
+    /// A frame of this capture was encoded (`keyframe`: as a keyframe; `None`: the encoder made no
+    /// frame of it). A switch waiting for its keyframe at the encoder is answered on the first one
+    /// (`crate::places`); a frame that was none asks for one.
+    pub fn place_frame_encoded(&mut self, now: Instant, keyframe: Option<bool>) {
+        let places = self.capture_source.places();
+        if !places.switching() {
+            return;
+        }
+        let gen = self.capture_source.place_generation();
+        if places.keyframe_encoded(gen, keyframe == Some(true), now) {
+            self.pending_kf.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A capture just started at `done`: one that fell back to the primary in place of the chosen
+    /// monitor is told to the session's places (`crate::places`), with whether its own monitor list
+    /// was read without that monitor.
+    fn note_place_start(&self, done: Instant) {
+        let fell_back = lock(&self.capturer).fell_back();
+        if let Some(listed) = fell_back {
+            let gen = self.capture_source.place_generation();
+            tracing::debug!(
+                gen,
+                listed,
+                "the capture started on the primary: the chosen monitor is not connected"
+            );
+            self.capture_source
+                .places()
+                .capture_fell_back(gen, listed, done);
+        }
+    }
+
+    /// Replace the capture while the session's chosen monitor differs from the one it was made for
+    /// (`crate::places`), one change a look. Not a failure: not counted as a restart nor toward
+    /// [`MAX_CAPTURE_FAILURES`], reported `ok`. A start that fails ends the switch waiting on it: a
+    /// select goes back to its place, captured at once; otherwise the ordinary restart path takes
+    /// over. Every capture made here starts with a forced keyframe.
+    fn apply_place_changes(&mut self, now: Instant, frames: &Receiver<Frame>) {
+        let Some(change) = self.capture_source.take_place_change() else {
+            return;
+        };
+        tracing::info!(
+            from = %change.from.describe(),
+            to = %change.to.describe(),
+            gen = change.generation,
+            frames_refused = std::mem::take(&mut self.refused_frames),
+            "the chosen monitor changed; replacing the capture (not a restart)"
+        );
+        self.forget_input_evidence();
+        let began = Instant::now();
+        self.health.enter(Busy::CaptureRestart, now);
+        let (result, stale) = {
+            let mut current = lock(&self.capturer);
+            current.stop();
+            // The old monitor's frames still in the channel never reach the encoder.
+            let stale = frames.try_iter().count();
+            let result = match self.capture_source.make() {
+                Ok(mut fresh) => match fresh.start(self.frame_tx.clone(), self.target.clone()) {
+                    Ok(()) => {
+                        *current = fresh;
+                        Ok(())
+                    }
+                    Err(e) => Err(format!("start: {e:#}")),
+                },
+                Err(e) => Err(format!("create: {e:#}")),
+            };
+            (result, stale)
+        };
+        self.health.leave();
+        let took = began.elapsed();
+        let done = now + took;
+        match result {
+            Ok(()) => {
+                // The viewer's decoder has nothing of this monitor to predict from; a keyframe
+                // asked for meanwhile is answered by this one too.
+                self.pending_kf.store(true, Ordering::SeqCst);
+                self.capture = Capture::Resuming { since: done };
+                self.next_check = done + CAPTURE_CHECK_EVERY;
+                tracing::debug!(
+                    start_ms = took.as_millis() as u64,
+                    stale_frames_discarded = stale,
+                    "capture moved to the chosen monitor; the next frame is a keyframe"
+                );
+                self.note_place_start(done);
+            }
+            Err(why) if !self.capture_source.mode_current() => {
+                // The mode changed between the look and the start: no monitor capture was made
+                // (`SessionCapture::make`). The mode change is taken next, in this same poll.
+                tracing::debug!(
+                    start_ms = took.as_millis() as u64,
+                    "no capture of the chosen monitor: the capture mode changed meanwhile \
+                     ({why}); the new mode's capture follows"
+                );
+            }
+            Err(why) => {
+                tracing::debug!(
+                    start_ms = took.as_millis() as u64,
+                    stale_frames_discarded = stale,
+                    "the capture of the chosen monitor did not start: {why}"
+                );
+                let places = self.capture_source.places().clone();
+                if places.capture_start_failed(change.generation, &why, done) {
+                    // The failed select goes back to its place: captured now, so its first frame
+                    // is a forced keyframe and no stopped capture is left for the check below. Its
+                    // own failure has no switch left to end, so this recurses once at most.
+                    self.apply_place_changes(done, frames);
+                } else {
+                    self.capture_failed(done, PipelineCause::CaptureLost, &why);
+                }
             }
         }
     }
@@ -1303,7 +1468,8 @@ impl Supervisor {
             {
                 (PipelineState::Restarting, Some(PipelineCause::EncoderError))
             }
-            // A hold is on purpose, and the capture started after it is no restart.
+            // A hold is on purpose, and the capture started after it is no restart; nor is a
+            // capture moved to the monitor the viewer chose.
             Capture::Running | Capture::Held { .. } | Capture::Resuming { .. } => {
                 (PipelineState::Ok, None)
             }
@@ -1372,12 +1538,29 @@ pub(crate) mod fakes {
         backends: Arc<Backends>,
         mode: CaptureMode,
     ) -> (SessionCapture, Arc<CaptureModeCell>, Arc<GameStatus>) {
+        let (source, modes, status, _) = session_capture_with_places(backends, mode, false);
+        (source, modes, status)
+    }
+
+    /// The same, with the session's places on (`enabled`) or off, and the cell that holds them.
+    pub(crate) fn session_capture_with_places(
+        backends: Arc<Backends>,
+        mode: CaptureMode,
+        enabled: bool,
+    ) -> (
+        SessionCapture,
+        Arc<CaptureModeCell>,
+        Arc<GameStatus>,
+        Arc<crate::places::PlacesCell>,
+    ) {
         let modes = Arc::new(CaptureModeCell::new(mode));
         let status = Arc::new(GameStatus::new());
+        let places = Arc::new(crate::places::PlacesCell::new("s1", enabled, modes.clone()));
         (
-            SessionCapture::new(backends, modes.clone(), status.clone()),
+            SessionCapture::new(backends, modes.clone(), status.clone(), places.clone()),
             modes,
             status,
+            places,
         )
     }
 
@@ -1409,12 +1592,25 @@ pub(crate) mod fakes {
         /// Background holds asked of a running game capture (`true` to hold, `false` to release),
         /// in order. Monitor captures cannot hold, as the WGC one cannot.
         pub held_calls: Vec<bool>,
+        /// The monitor each monitor capturer was made for, in order (`crate::places`).
+        pub chosen: Vec<crate::places::MonitorChoice>,
+        /// What the running monitor capture captures; `None` while none runs.
+        pub showing: Option<crate::places::MonitorChoice>,
+        /// Monitors "not connected": a capture of one starts on the primary and says it fell back,
+        /// as the WGC one does.
+        pub unplugged: Vec<String>,
+        /// Starts of a capture of this monitor fail.
+        pub fail_monitor: Option<String>,
+        /// Run once by the next stop of a running capture: what else happens at that moment.
+        pub on_stop: Option<Box<dyn FnOnce() + Send>>,
     }
 
     pub(crate) struct FakeCapturer {
         world: Arc<Mutex<CaptureWorld>>,
         running: bool,
         kind: &'static str,
+        choice: crate::places::MonitorChoice,
+        fell_back: bool,
     }
 
     impl Capturer for FakeCapturer {
@@ -1428,20 +1624,46 @@ pub(crate) mod fakes {
                 w.fail_starts -= 1;
                 anyhow::bail!("no {} to capture right now", self.kind);
             }
+            if let crate::places::MonitorChoice::Monitor(id) = &self.choice {
+                if self.kind == "monitor" && w.fail_monitor.as_ref() == Some(id) {
+                    anyhow::bail!("this monitor cannot be captured");
+                }
+            }
             w.starts += 1;
             w.started_kinds.push(self.kind);
             w.sink = Some(sink);
             w.dead = false;
             self.running = true;
+            if self.kind == "monitor" {
+                self.fell_back = matches!(&self.choice,
+                    crate::places::MonitorChoice::Monitor(id) if w.unplugged.contains(id));
+                w.showing = Some(if self.fell_back {
+                    crate::places::MonitorChoice::Primary
+                } else {
+                    self.choice.clone()
+                });
+            }
             Ok(())
         }
         fn stop(&mut self) {
             if self.running {
-                let mut w = lock(&self.world);
-                w.stops += 1;
-                w.sink = None;
+                let hook = {
+                    let mut w = lock(&self.world);
+                    w.stops += 1;
+                    w.sink = None;
+                    if self.kind == "monitor" {
+                        w.showing = None;
+                    }
+                    w.on_stop.take()
+                };
                 self.running = false;
+                if let Some(hook) = hook {
+                    hook();
+                }
             }
+        }
+        fn fell_back(&self) -> Option<bool> {
+            self.fell_back.then_some(true)
         }
         fn check(&mut self) -> anyhow::Result<()> {
             if !self.running {
@@ -1501,8 +1723,13 @@ pub(crate) mod fakes {
             }
             w.encoded += 1;
             let is_keyframe = std::mem::take(&mut self.force_key) || w.encoded == 1;
+            let mut data = vec![0, 0, 0, 1, if is_keyframe { 0x65 } else { 0x41 }];
+            // A frame a test marked (its first byte not zero) carries the mark through.
+            if let Some(&mark) = frame.data.first().filter(|&&b| b != 0) {
+                data.push(mark);
+            }
             Ok(Some(EncodedFrame {
-                data: vec![0, 0, 0, 1, if is_keyframe { 0x65 } else { 0x41 }],
+                data,
                 is_keyframe,
                 timestamp_ms: frame.timestamp_ms,
             }))
@@ -1521,20 +1748,27 @@ pub(crate) mod fakes {
         let gw = capture.clone();
         let ew = encode.clone();
         Arc::new(Backends {
-            make_capturer: Box::new(move || {
-                lock(&cw).created += 1;
+            make_capturer: Box::new(move |choice| {
+                let mut w = lock(&cw);
+                w.created += 1;
+                w.chosen.push(choice.clone());
                 Ok(Box::new(FakeCapturer {
                     world: cw.clone(),
                     running: false,
                     kind: "monitor",
+                    choice: choice.clone(),
+                    fell_back: false,
                 }) as Box<dyn Capturer>)
             }),
+            list_monitors: None,
             make_game_capturer: Box::new(move |_request| {
                 lock(&gw).game_created += 1;
                 Ok(Box::new(FakeCapturer {
                     world: gw.clone(),
                     running: false,
                     kind: "game",
+                    choice: crate::places::MonitorChoice::Primary,
+                    fell_back: false,
                 }) as Box<dyn Capturer>)
             }),
             make_encoder: Box::new(move || {
@@ -1582,6 +1816,8 @@ mod tests {
         game: Arc<crate::game::GameStatus>,
         /// Where the background hold is published, as the session's hold cell does.
         target: Arc<QualityTarget>,
+        /// The session's places (off unless the rig was made with them on).
+        places: Arc<crate::places::PlacesCell>,
     }
 
     impl Rig {
@@ -1620,13 +1856,22 @@ mod tests {
 
     /// The same, reading the secure desktop from `secure`.
     fn rig_watching(mode: crate::game::CaptureMode, secure: crate::secure_desktop::View) -> Rig {
+        rig_with(mode, secure, false)
+    }
+
+    fn rig_with(
+        mode: crate::game::CaptureMode,
+        secure: crate::secure_desktop::View,
+        places_on: bool,
+    ) -> Rig {
         let t0 = Instant::now();
         let capture = Arc::new(Mutex::new(CaptureWorld::default()));
         let encode = Arc::new(Mutex::new(EncoderWorld::default()));
         let backends = fake_backends(&capture, &encode);
         let (tx, rx) = mpsc::channel();
         let target = Arc::new(QualityTarget::default());
-        let (source, modes, game) = session_capture(backends, mode);
+        let (source, modes, game, places) =
+            fakes::session_capture_with_places(backends, mode, places_on);
         let mut first = source.make().expect("first capturer");
         first
             .start(tx.clone(), target.clone())
@@ -1654,6 +1899,7 @@ mod tests {
             modes,
             game,
             target,
+            places,
         }
     }
 
@@ -2436,6 +2682,413 @@ mod tests {
         assert_eq!(lock(&r.capture).starts, 2, "retried after the backoff");
         r.frame(11_300);
         assert_eq!(r.state(), (PipelineState::Ok, None));
+    }
+
+    // ── Places: a switch of monitors on the encode thread (`crate::places`) ─────────────────────
+
+    const PRIMARY_ID: &str = "1a90f3e5aa00aa00aa00aa00aa00aa00";
+    const LEFT_ID: &str = "7d31c0a2bb00bb00bb00bb00bb00bb00";
+
+    fn left() -> crate::places::MonitorChoice {
+        crate::places::MonitorChoice::Monitor(LEFT_ID.into())
+    }
+
+    /// A session served places: the primary and a monitor left of it, `input` open.
+    fn places_rig() -> Rig {
+        use crate::places::MonitorFacts;
+        let r = rig_with(
+            crate::game::CaptureMode::Monitor,
+            crate::secure_desktop::View::detached(),
+            true,
+        );
+        let facts = |id: &str, n, x, primary| MonitorFacts {
+            id: id.into(),
+            id_stable: true,
+            number: n,
+            x,
+            y: 0,
+            w: 1920,
+            h: 1080,
+            primary,
+        };
+        r.places.set_list(
+            Ok(vec![
+                facts(LEFT_ID, 2, -1920, false),
+                facts(PRIMARY_ID, 1, 0, true),
+            ]),
+            r.at(0),
+        );
+        r.places.input_opened();
+        assert_eq!(r.places.take_outbox().len(), 1);
+        r
+    }
+
+    /// What the heartbeat says of the pipeline at `ms`: the fields the viewer reads as trouble.
+    fn beat(r: &Rig, ms: u64) -> (PipelineState, Option<PipelineCause>, u32) {
+        let (hb, _) = r.health.heartbeat(r.at(ms), 0, 1080, 60);
+        (hb.state, hb.cause, hb.restarts)
+    }
+
+    const HEALTHY: (PipelineState, Option<PipelineCause>, u32) = (PipelineState::Ok, None, 0);
+
+    /// The whole switch: the old capture's frames refused from the acceptance, the capture replaced
+    /// at the supervisor's next look on the chosen monitor, its first frame a keyframe, the answer
+    /// once it is encoded — and the heartbeat healthy all through: a switch is no restart.
+    #[test]
+    fn a_switch_replaces_the_capture_and_the_heartbeat_stays_healthy_all_through() {
+        let mut r = places_rig();
+        r.frame(50);
+        r.poll(60);
+        assert_eq!(beat(&r, 60), HEALTHY);
+        assert!(r.sup.admits_frame());
+        assert_eq!(
+            r.places.select(LEFT_ID, 1, r.at(70)),
+            crate::places::Selected::Accepted
+        );
+        assert!(
+            !r.sup.admits_frame(),
+            "no frame of the old monitor passes once the switch is accepted"
+        );
+        assert_eq!(beat(&r, 70), HEALTHY);
+        r.poll(100);
+        {
+            let w = lock(&r.capture);
+            assert_eq!(
+                w.chosen,
+                vec![crate::places::MonitorChoice::Primary, left()]
+            );
+            assert_eq!(w.showing, Some(left()));
+            assert_eq!(w.stops, 1, "the old capture stopped first");
+        }
+        assert!(r.kf.load(Ordering::SeqCst), "its first frame is a keyframe");
+        assert!(r.sup.admits_frame(), "the new capture's frames pass");
+        assert_eq!(beat(&r, 100), HEALTHY);
+        assert!(
+            r.places.take_outbox().is_empty(),
+            "no answer before its keyframe"
+        );
+        r.frame(120);
+        assert_eq!(beat(&r, 120), HEALTHY);
+        r.sup.place_frame_encoded(r.at(130), Some(true));
+        let sent = r.places.take_outbox();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0].re, sent[0].active.as_str(), sent[0].err),
+            (Some(1), LEFT_ID, None)
+        );
+        r.poll(400);
+        assert_eq!(beat(&r, 400), HEALTHY);
+        assert_eq!(r.health.restarts(), 0, "a switch is not a restart");
+        // The same encoder all through: its frames go on the session's one video stream (same
+        // m-line, payload type and SSRC); a new size there is the encoder's own IDR at that size.
+        assert_eq!(lock(&r.encode).created, 0, "no encoder made by a switch");
+    }
+
+    /// The answer a failed switch sends: at once, `failed`, back on the primary.
+    fn assert_failed_back_on_the_primary(r: &Rig, list: &[&str]) {
+        let sent = r.places.take_outbox();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let ids: Vec<&str> = sent[0]
+            .list
+            .iter()
+            .map(afklink_protocol::Place::id)
+            .collect();
+        assert_eq!(
+            (sent[0].re, sent[0].err, sent[0].active.as_str(), ids),
+            (
+                Some(1),
+                Some(afklink_protocol::PlaceRefusal::Failed),
+                PRIMARY_ID,
+                list.to_vec()
+            )
+        );
+        assert!(!r.places.switching(), "the gate opened with the answer");
+    }
+
+    /// A switch whose monitor cannot be captured fails: answered `failed` at once, and the place it
+    /// came from is captured again in the same look — its first frame a forced keyframe, which the
+    /// viewer waits for after any answer but `unknown`. The heartbeat says nothing of it.
+    #[test]
+    fn a_failed_switch_is_answered_at_once_and_resumes_on_a_forced_keyframe_of_its_place() {
+        let mut r = places_rig();
+        r.frame(50);
+        r.kf.store(false, Ordering::SeqCst);
+        lock(&r.capture).fail_monitor = Some(LEFT_ID.into());
+        r.places.select(LEFT_ID, 1, r.at(70));
+        r.poll(100);
+        assert_failed_back_on_the_primary(&r, &[LEFT_ID, PRIMARY_ID]);
+        {
+            let w = lock(&r.capture);
+            assert_eq!(
+                w.chosen,
+                vec![
+                    crate::places::MonitorChoice::Primary,
+                    left(),
+                    crate::places::MonitorChoice::Primary
+                ]
+            );
+            assert_eq!(w.showing, Some(crate::places::MonitorChoice::Primary));
+        }
+        assert!(
+            r.kf.load(Ordering::SeqCst),
+            "the next frame admitted is a forced keyframe of the place it is back on"
+        );
+        assert!(r.sup.admits_frame(), "the new capture's frames pass");
+        r.frame(120);
+        r.sup.place_frame_encoded(r.at(130), Some(true));
+        assert!(r.places.take_outbox().is_empty(), "answered once");
+        assert_eq!(beat(&r, 200), HEALTHY);
+        assert_eq!(r.sup.capture_failures, 0, "no failure toward the breaker");
+    }
+
+    /// A monitor not connected at the start: the capture falls back to the primary, which is a
+    /// failed switch, not a success on the wrong monitor — and the monitor leaves the list in the
+    /// same answer. The next look captures the place it is back on with a forced keyframe.
+    #[test]
+    fn a_switch_to_a_monitor_not_connected_fails_with_the_shorter_list() {
+        let mut r = places_rig();
+        r.frame(50);
+        lock(&r.capture).unplugged = vec![LEFT_ID.into()];
+        r.places.select(LEFT_ID, 1, r.at(70));
+        r.poll(100);
+        assert_failed_back_on_the_primary(&r, &[PRIMARY_ID]);
+        assert!(
+            !r.sup.admits_frame(),
+            "the fall-back capture's frames never pass"
+        );
+        r.kf.store(false, Ordering::SeqCst);
+        r.poll(110);
+        assert!(
+            r.kf.load(Ordering::SeqCst),
+            "a forced keyframe of the primary"
+        );
+        assert!(r.sup.admits_frame());
+        assert_eq!(beat(&r, 200), HEALTHY);
+    }
+
+    /// No first frame by the deadline: `failed` at once, the primary captured again in the same
+    /// look, healthy all along.
+    #[test]
+    fn a_switch_with_no_first_frame_in_time_fails_and_the_heartbeat_stays_healthy() {
+        let mut r = places_rig();
+        r.frame(50);
+        r.places.select(LEFT_ID, 1, r.at(70));
+        r.poll(100);
+        let limit = crate::places::SWITCH_WITHIN.as_millis() as u64;
+        r.poll(70 + limit / 2);
+        assert_eq!(beat(&r, 70 + limit / 2), HEALTHY);
+        assert!(r.places.take_outbox().is_empty());
+        r.poll(70 + limit);
+        assert_failed_back_on_the_primary(&r, &[LEFT_ID, PRIMARY_ID]);
+        assert_eq!(
+            lock(&r.capture).showing,
+            Some(crate::places::MonitorChoice::Primary),
+            "back on the place it came from"
+        );
+        assert!(r.kf.load(Ordering::SeqCst));
+        assert_eq!(beat(&r, 70 + limit), HEALTHY);
+        assert_eq!(r.health.restarts(), 0);
+    }
+
+    /// A switch across the background hold: nothing is captured while the page is hidden, the
+    /// deadline (the places task's look) answers `failed` at once, and the hold's end resumes on
+    /// the place active before.
+    #[test]
+    fn a_switch_across_the_hold_fails_by_its_deadline_and_the_resume_takes_the_place_in_force() {
+        let mut r = places_rig();
+        r.frame(50);
+        r.target.set_bg_hold(true);
+        r.poll(100);
+        assert_eq!(
+            r.places.select(LEFT_ID, 1, r.at(150)),
+            crate::places::Selected::Accepted
+        );
+        for ms in (200..=2_000).step_by(500) {
+            r.poll(ms);
+        }
+        assert_eq!(lock(&r.capture).created, 1, "nothing started while held");
+        r.places.tick(r.at(150) + crate::places::SWITCH_WITHIN);
+        assert_failed_back_on_the_primary(&r, &[LEFT_ID, PRIMARY_ID]);
+        r.target.set_bg_hold(false);
+        r.poll(30_100);
+        assert_eq!(
+            lock(&r.capture).chosen.last(),
+            Some(&crate::places::MonitorChoice::Primary)
+        );
+        assert!(r.kf.load(Ordering::SeqCst));
+        assert!(r.places.take_outbox().is_empty());
+        assert_eq!(beat(&r, 30_200), HEALTHY);
+    }
+
+    /// «Только игра» turned on between the supervisor's look at the chosen monitor and its capture's
+    /// start (here: as the old capture stops): no monitor capture is made; the game's window is
+    /// captured in the same look.
+    #[test]
+    fn game_only_on_between_the_look_and_the_start_makes_no_monitor_capture() {
+        let mut r = places_rig();
+        r.frame(50);
+        r.places.select(LEFT_ID, 1, r.at(70));
+        let modes = r.modes.clone();
+        lock(&r.capture).on_stop = Some(Box::new(move || {
+            modes.set(game_mode(), "test: on as the capture stops");
+        }));
+        r.poll(100);
+        let w = lock(&r.capture);
+        assert!(
+            !w.chosen.contains(&left()),
+            "no capture of the monitor: {:?}",
+            w.chosen
+        );
+        assert_eq!(
+            w.chosen,
+            vec![crate::places::MonitorChoice::Primary],
+            "the only monitor capture is the session's first"
+        );
+        assert_eq!(w.started_kinds.last().copied(), Some("game"));
+        drop(w);
+        assert_eq!(r.sup.capture_failures, 0, "no failure toward the breaker");
+        // The next look withdraws the session's places: the switch is dropped, the gate open.
+        r.poll(150);
+        assert!(!r.places.switching());
+        assert!(!lock(&r.capture).chosen.contains(&left()));
+    }
+
+    /// A switch accepted, then the page hidden, then «Только игра» on during the hold: the hold's end
+    /// captures the game's window only — never the monitor chosen before.
+    #[test]
+    fn a_switch_then_game_only_during_the_hold_resumes_on_the_game_window_only() {
+        let mut r = places_rig();
+        r.frame(50);
+        r.places.select(LEFT_ID, 1, r.at(70));
+        r.target.set_bg_hold(true);
+        r.poll(100);
+        r.modes.set(game_mode(), "test: on during the hold");
+        r.poll(1_000);
+        r.target.set_bg_hold(false);
+        r.poll(2_000);
+        r.poll(2_100);
+        let w = lock(&r.capture);
+        assert!(!w.chosen.contains(&left()), "{:?}", w.chosen);
+        assert_eq!(w.started_kinds.last().copied(), Some("game"));
+        assert!(w.showing.is_none(), "no monitor capture runs");
+    }
+
+    /// «Только игра» on, then off again: back on the primary, not on the monitor chosen before.
+    #[test]
+    fn game_only_on_then_off_returns_to_the_primary_not_the_earlier_choice() {
+        let mut r = places_rig();
+        r.frame(50);
+        r.places.select(LEFT_ID, 1, r.at(70));
+        r.poll(100);
+        r.frame(120);
+        r.sup.place_frame_encoded(r.at(130), Some(true));
+        assert_eq!(
+            r.places.capture_target().0,
+            crate::places::Target::Monitor(left())
+        );
+        r.modes.set(game_mode(), "test: on");
+        r.poll(400);
+        assert_eq!(lock(&r.capture).started_kinds.last().copied(), Some("game"));
+        r.modes.set(crate::game::CaptureMode::Monitor, "test: off");
+        r.poll(700);
+        assert_eq!(
+            lock(&r.capture).showing,
+            Some(crate::places::MonitorChoice::Primary)
+        );
+        assert_eq!(r.places.capture_target().0, crate::places::Target::PRIMARY);
+    }
+
+    /// «Только игра» turned on for this viewer mid-switch: the game's window is captured, the chosen
+    /// monitor never, and nothing is answered.
+    #[test]
+    fn a_withdrawal_mid_switch_captures_the_game_and_never_the_monitor() {
+        let mut r = places_rig();
+        r.frame(50);
+        r.places.select(LEFT_ID, 1, r.at(70));
+        r.modes.set(game_mode(), "test: on for this guest");
+        r.poll(100);
+        r.poll(400);
+        let w = lock(&r.capture);
+        assert_eq!(w.started_kinds.last().copied(), Some("game"));
+        assert!(
+            !w.chosen.contains(&left()),
+            "the monitor was never captured: {:?}",
+            w.chosen
+        );
+        drop(w);
+        assert!(r.places.take_outbox().is_empty());
+        assert!(!r.places.switching());
+    }
+
+    /// The new monitor's capture dies before its first frame: the ordinary restart brings back the
+    /// chosen monitor (not the previous one), and the switch completes on its frame.
+    #[test]
+    fn a_capture_lost_mid_switch_restarts_on_the_chosen_monitor() {
+        let mut r = places_rig();
+        r.frame(50);
+        r.places.select(LEFT_ID, 1, r.at(70));
+        r.poll(100);
+        lock(&r.capture).dead = true;
+        r.poll(400);
+        assert_eq!(
+            lock(&r.capture).chosen,
+            vec![crate::places::MonitorChoice::Primary, left(), left()]
+        );
+        r.frame(450);
+        r.sup.place_frame_encoded(r.at(460), Some(true));
+        let sent = r.places.take_outbox();
+        assert_eq!(
+            (sent[0].re, sent[0].active.as_str(), sent[0].err),
+            (Some(1), LEFT_ID, None)
+        );
+    }
+
+    /// The session's monitor unplugged: its capture dies, the restart falls back to the primary,
+    /// held input is released, and once the primary's keyframe is encoded one `pl` carries both the
+    /// shorter list and the primary as active.
+    #[test]
+    fn the_sessions_monitor_unplugged_is_one_pl_with_the_shorter_list() {
+        let mut r = places_rig();
+        r.frame(50);
+        r.places.select(LEFT_ID, 1, r.at(70));
+        r.poll(100);
+        r.frame(120);
+        r.sup.place_frame_encoded(r.at(130), Some(true));
+        assert_eq!(r.places.take_outbox().len(), 1);
+        {
+            let mut w = lock(&r.capture);
+            w.unplugged = vec![LEFT_ID.into()];
+            w.dead = true;
+        }
+        r.poll(400);
+        assert!(
+            r.places.switching(),
+            "input gated until the primary is shown"
+        );
+        assert!(r.places.take_release(), "held input released");
+        r.poll(420);
+        assert_eq!(
+            lock(&r.capture).showing,
+            Some(crate::places::MonitorChoice::Primary)
+        );
+        assert!(
+            r.places.take_outbox().is_empty(),
+            "the pl goes with the keyframe"
+        );
+        r.frame(450);
+        r.sup.place_frame_encoded(r.at(460), Some(true));
+        let sent = r.places.take_outbox();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let ids: Vec<&str> = sent[0]
+            .list
+            .iter()
+            .map(afklink_protocol::Place::id)
+            .collect();
+        assert_eq!(
+            (sent[0].re, sent[0].active.as_str(), ids),
+            (None, PRIMARY_ID, vec![PRIMARY_ID])
+        );
+        assert!(!r.places.switching());
     }
 
     #[test]

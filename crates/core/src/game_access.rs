@@ -29,6 +29,7 @@ use afklink_transport::BindingInfo;
 
 use crate::config::Config;
 use crate::game::{CaptureMode, CaptureModeCell, GameBinding};
+use crate::places::PlacesCell;
 use crate::sync::lock;
 
 /// The PC's game-only settings, as config.json has them.
@@ -38,28 +39,79 @@ pub struct GamePolicy {
     pub game_only: bool,
     /// «Только для гостей» (`Config::game_only_for_guests`).
     pub for_guests: bool,
-    /// The game shown (`Config::game`).
-    pub binding: Option<GameBinding>,
+    /// The games of the list, in the owner's order (`Config::games`); none when it cannot be read.
+    /// The first is the game the mode shows ([`Self::binding`]).
+    pub games: Vec<ListedGame>,
+}
+
+/// A game of the list as the policy knows it: what its windows are matched on, and its window
+/// places by id, in order; and what places show of it, which never moves a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedGame {
+    pub binding: GameBinding,
+    pub slots: Vec<String>,
+    pub shown: GameShown,
+}
+
+/// What places show of a game (`crate::places`): the names the owner typed — never logged — and
+/// whether its rule for a closed window is «launch» (the setting; whether the PC can launch it is
+/// the desktop app's to say).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GameShown {
+    pub name: Option<String>,
+    pub launch: bool,
+    /// The slots' names, by position in [`ListedGame::slots`].
+    pub slot_names: Vec<Option<String>>,
 }
 
 impl GamePolicy {
     pub fn from_config(config: &Config) -> Self {
+        let games = match config.games() {
+            crate::config::GamesRead::List(games) => games
+                .iter()
+                .map(|g| ListedGame {
+                    binding: g.binding().clone(),
+                    slots: g.windows().iter().map(|w| w.id().to_string()).collect(),
+                    shown: GameShown {
+                        name: g.name().map(str::to_string),
+                        launch: g.rule() == crate::config::GameRule::Launch,
+                        slot_names: g
+                            .windows()
+                            .iter()
+                            .map(|w| w.name().map(str::to_string))
+                            .collect(),
+                    },
+                })
+                .collect(),
+            crate::config::GamesRead::Unreadable => Vec::new(),
+        };
         Self {
             game_only: config.game_only,
             for_guests: config.game_only_for_guests,
-            binding: config.game.clone(),
+            games,
         }
+    }
+
+    /// The game the mode shows: the first of the list (`Config::game`).
+    pub fn binding(&self) -> Option<&GameBinding> {
+        self.games.first().map(|g| &g.binding)
     }
 
     /// The capture mode of a session game-only applies to (`applies`), or does not.
     pub fn mode(&self, applies: bool) -> CaptureMode {
         if applies {
             CaptureMode::GameWindow {
-                binding: self.binding.clone(),
+                binding: self.binding().cloned(),
             }
         } else {
             CaptureMode::Monitor
         }
+    }
+
+    /// What decides the sessions: all of it but what places show of the games.
+    fn deciding(&self) -> (bool, bool, Vec<(&GameBinding, &[String])>) {
+        let games = self.games.iter().map(|g| (&g.binding, g.slots.as_slice()));
+        (self.game_only, self.for_guests, games.collect())
     }
 
     /// For log lines.
@@ -68,9 +120,7 @@ impl GamePolicy {
             "game-only {}, «Только для гостей» {}, game {}",
             if self.game_only { "on" } else { "off" },
             if self.for_guests { "on" } else { "off" },
-            self.binding
-                .as_ref()
-                .map_or("none", GameBinding::shown_name)
+            self.binding().map_or("none", GameBinding::shown_name)
         )
     }
 }
@@ -267,6 +317,8 @@ struct Entry {
     /// A signed session's role from its key record (spec §3.4 step 10): the server's roles never
     /// move it. `None`: the server's word, as before device keys.
     pinned: Option<ViewerRole>,
+    /// The session's places, where they are served ([`GameAccess::set_places`]).
+    places: Option<Arc<PlacesCell>>,
 }
 
 /// A signed session's role from its key record ([`GameAccess::open_pinned`]).
@@ -285,11 +337,26 @@ pub struct HelperSessions {
     pub live: usize,
     /// Of them, connected: the viewer receives.
     pub connected: usize,
-    /// Connected, with game-only applied: what the helper may act for, by id (sorted).
+    /// Connected, with game-only applied: what the helper may act for, by id (sorted). With places
+    /// served: connected and armed, on a game slot, whatever the role and the mode.
     pub game_only: Vec<String>,
     /// Game-only applied, not connected yet: the helper waits for them, by id (sorted). An attempt
     /// that never connects never lets it act.
     pub game_only_connecting: Vec<String>,
+    /// The window the helper is asked to bring forward: the active slot's window of a session of
+    /// `game_only`, when the slot is filled (several: the first by id). `None` without places.
+    pub front: Option<HelperFront>,
+    /// Positions, in the settings' list, of the games a launch is wanted for: an armed session's
+    /// active place is a closed slot of that game (sorted, each once). Empty without places.
+    pub launch: Vec<usize>,
+}
+
+/// The window the helper is asked to bring forward: the active slot's window of an armed game-only
+/// session on the first game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelperFront {
+    pub hwnd: isize,
+    pub pid: u32,
 }
 
 struct Inner {
@@ -297,6 +364,9 @@ struct Inner {
     /// The server's list as the orchestrator last told it: who has which role.
     bindings: Vec<BindingInfo>,
     sessions: HashMap<String, Entry>,
+    /// What [`GameAccess::helper_sessions`] last said where places are served — the sessions
+    /// acted for, `front`, `launch` — for its line on a change.
+    helper_said: Option<(Vec<String>, Option<HelperFront>, Vec<usize>)>,
 }
 
 /// Each live session's game-only decision and the cell that carries it; shared by the orchestrator
@@ -338,6 +408,7 @@ impl GameAccess {
                 policy,
                 bindings: Vec::new(),
                 sessions: HashMap::new(),
+                helper_said: None,
             }),
         }
     }
@@ -348,12 +419,14 @@ impl GameAccess {
     }
 
     /// Put the owner's settings in force (`why`: what changed them) and decide every live session
-    /// again. True when they changed.
+    /// again. True when they changed. What places show of the games ([`GameShown`]) is no change
+    /// here: it is taken quietly and decides no session.
     pub fn set_policy(&self, policy: GamePolicy, why: &str) -> bool {
         let mut inner = lock(&self.inner);
-        if inner.policy == policy {
+        if inner.policy.deciding() == policy.deciding() {
+            inner.policy = policy;
             tracing::debug!(
-                policy = %policy.describe(),
+                policy = %inner.policy.describe(),
                 why,
                 "game access: settings unchanged; nothing to re-evaluate"
             );
@@ -464,6 +537,7 @@ impl GameAccess {
                 cell: cell.clone(),
                 role_cell: Arc::new(RoleCell::with_key(role, pin.is_some_and(|p| p.owner_key))),
                 pinned: pin.map(|p| p.role),
+                places: None,
             },
         );
         if replaced.is_some() {
@@ -478,17 +552,28 @@ impl GameAccess {
     /// Session `session_id` ended: not decided any more, nor counted for the game helper.
     pub fn close(&self, session_id: &str) {
         let mut inner = lock(&self.inner);
-        match inner.sessions.remove(session_id) {
+        let removed = inner.sessions.remove(session_id);
+        let live = inner.sessions.len();
+        // The last session served places takes the games' claims with it: no look is left to.
+        let orphaned = removed
+            .as_ref()
+            .and_then(|e| e.places.as_ref()?.table())
+            .filter(|_| inner.sessions.values().all(|s| s.places.is_none()));
+        drop(inner);
+        match removed {
             Some(e) => tracing::debug!(
                 session = session_id,
                 applied = e.applies,
-                live = inner.sessions.len(),
+                live,
                 "game access: the session ended"
             ),
             None => tracing::trace!(
                 session = session_id,
                 "game access: an end for a session never decided (it failed before its capture)"
             ),
+        }
+        if let Some(table) = orphaned {
+            (0..crate::config::GAMES_MAX).for_each(|g| table.release_claim(g));
         }
     }
 
@@ -561,7 +646,30 @@ impl GameAccess {
         self.helper_sessions().game_only
     }
 
+    /// Session `session_id` is served places (`cell`): from now on the game helper acts for the
+    /// sessions armed on a game slot ([`Self::helper_sessions`]). Only where places are on.
+    pub fn set_places(&self, session_id: &str, cell: Arc<PlacesCell>) {
+        let mut inner = lock(&self.inner);
+        match inner.sessions.get_mut(session_id) {
+            Some(e) => e.places = Some(cell),
+            None => tracing::debug!(
+                session = session_id,
+                "game access: places for a session not decided here; the helper does not act for it"
+            ),
+        }
+    }
+
     /// The live sessions as the game helper's signal reads them, in one look ([`HelperSessions`]).
+    ///
+    /// Where places are served, the helper acts for every connected session that is armed and on a
+    /// game slot (`crate::places::PlacesCell::armed_slot`), whatever its role; `front` is the window
+    /// of the owner's own session (the role decided here, pinned or the server's), else of the first by
+    /// id; `launch` the games of those on a closed slot, each found by the slot's id in the list in
+    /// force now — a slot left out of it asks for nothing. The window table's claims follow
+    /// `launch` here and nowhere else: a game's wanted slot claimed, every other game's claim
+    /// released. Two armed sessions on two closed slots of one game: the first by id gets the
+    /// claim. The table is the cells' own; the last of them to end releases every claim
+    /// ([`Self::close`]).
     pub fn helper_sessions(&self) -> HelperSessions {
         let inner = lock(&self.inner);
         let mut seen = HelperSessions {
@@ -580,6 +688,61 @@ impl GameAccess {
         }
         seen.game_only.sort_unstable();
         seen.game_only_connecting.sort_unstable();
+        let Some(table) = inner
+            .sessions
+            .values()
+            .find_map(|e| e.places.as_ref()?.table())
+        else {
+            return seen;
+        };
+        let mut cells: Vec<(String, bool, Arc<PlacesCell>)> = inner
+            .sessions
+            .iter()
+            .filter(|(_, e)| e.connected)
+            .filter_map(|(id, e)| Some((id.clone(), e.role.is_owner(), e.places.clone()?)))
+            .collect();
+        let games: Vec<Vec<String>> = inner.policy.games.iter().map(|g| g.slots.clone()).collect();
+        // The cells and the table are read outside this lock.
+        drop(inner);
+        cells.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let now = std::time::Instant::now();
+        let armed: Vec<(String, bool, crate::places::ArmedSlot)> = cells
+            .into_iter()
+            .filter_map(|(id, owner, cell)| Some((id, owner, cell.armed_slot(now)?)))
+            .collect();
+        seen.game_only = armed.iter().map(|(id, ..)| id.clone()).collect();
+        let mut owners_first = armed.iter().filter(|(_, owner, _)| *owner).chain(&armed);
+        seen.front = owners_first.find_map(|(.., a)| {
+            let (hwnd, pid) = a.window?;
+            Some(HelperFront {
+                hwnd: isize::try_from(hwnd).ok()?,
+                pid,
+            })
+        });
+        for (.., a) in armed.iter().filter(|(.., a)| a.closed) {
+            let Some(game) = games.iter().position(|slots| slots.contains(&a.slot)) else {
+                continue;
+            };
+            if !seen.launch.contains(&game) {
+                table.claim(&a.slot);
+                seen.launch.push(game);
+            }
+        }
+        seen.launch.sort_unstable();
+        for game in (0..crate::config::GAMES_MAX).filter(|g| !seen.launch.contains(g)) {
+            table.release_claim(game);
+        }
+        let said = (seen.game_only.clone(), seen.front, seen.launch.clone());
+        let mut inner = lock(&self.inner);
+        if inner.helper_said.as_ref() != Some(&said) {
+            tracing::debug!(
+                sessions = ?seen.game_only,
+                front = seen.front.is_some(),
+                launch = ?seen.launch,
+                "game access: the helper acts for the sessions armed on a game slot"
+            );
+            inner.helper_said = Some(said);
+        }
         seen
     }
 
@@ -589,6 +752,7 @@ impl GameAccess {
             policy,
             bindings,
             sessions,
+            ..
         } = inner;
         if sessions.is_empty() {
             tracing::debug!(cause, "game access: no live session to re-evaluate");
@@ -662,8 +826,16 @@ mod tests {
         GamePolicy {
             game_only,
             for_guests,
-            binding: Some(binding()),
+            games: listed(binding()),
         }
+    }
+
+    fn listed(binding: GameBinding) -> Vec<ListedGame> {
+        vec![ListedGame {
+            binding,
+            slots: vec!["slot-1".to_string()],
+            shown: Default::default(),
+        }]
     }
 
     fn game() -> CaptureMode {
@@ -767,9 +939,13 @@ mod tests {
         assert_eq!(owner.current().0, CaptureMode::Monitor);
         assert_eq!(guest.current().0, game());
         assert_eq!(access.game_only_sessions(), ["s-guest"]);
-        // The same settings again move nothing.
+        // The same settings again move nothing; nor does a game's name or rule, which is taken.
         let generation = owner.generation();
         assert!(!access.set_policy(policy(true, true), "test: again"));
+        let mut renamed = policy(true, true);
+        renamed.games[0].shown.name = Some("Lineage".into());
+        assert!(!access.set_policy(renamed.clone(), "test: renamed"));
+        assert_eq!(access.policy(), renamed);
         assert_eq!(owner.generation(), generation);
 
         // The guest becomes the owner (`owner_changed`): the roles swap, and so do the modes.
@@ -796,7 +972,7 @@ mod tests {
         let other = GameBinding::new(r"C:\Other\game.exe", "Window");
         access.set_policy(
             GamePolicy {
-                binding: Some(other.clone()),
+                games: listed(other.clone()),
                 ..policy(true, true)
             },
             "test: another game",
@@ -872,6 +1048,8 @@ mod tests {
                 connected: 0,
                 game_only: Vec::new(),
                 game_only_connecting: vec!["s-guest".to_string()],
+                front: None,
+                launch: Vec::new(),
             }
         );
         assert!(access.game_only_sessions().is_empty());
@@ -888,6 +1066,8 @@ mod tests {
                 connected: 2,
                 game_only: vec!["s-guest".to_string()],
                 game_only_connecting: Vec::new(),
+                front: None,
+                launch: Vec::new(),
             }
         );
         // An attempt that never connects, then ends: never one the helper acts for.
@@ -930,8 +1110,17 @@ mod tests {
         access.set_roles(&list, "agent_ready");
         let cell = access.open("s", 2, &list);
         let status = Arc::new(GameStatus::new());
-        let mut capture = SessionCapture::new(backends, cell.clone(), status.clone());
-        let input = InputScopeSource::new(cell.clone(), status.clone());
+        let mut capture = SessionCapture::new(
+            backends,
+            cell.clone(),
+            status.clone(),
+            Arc::new(crate::places::PlacesCell::disabled("s1")),
+        );
+        let input = InputScopeSource::new(
+            cell.clone(),
+            status.clone(),
+            Arc::new(crate::places::PlacesCell::disabled("s1")),
+        );
         assert!(capture.mode().is_game() && status.is_active());
         assert!(matches!(input.scope(), InputScope::Game(_)));
         assert!(capture.admits_frames());

@@ -53,6 +53,8 @@ windows = { workspace = true, features = [
 [dev-dependencies]
 # The reconnect test in `agent.rs` runs the real signaling client against a local WebSocket backend.
 tokio-tungstenite = { workspace = true }
+# Paused time for the places task's tests (`tokio::time::advance`).
+tokio = { workspace = true, features = ["test-util"] }
 futures-util = { workspace = true }
 
 [lints]

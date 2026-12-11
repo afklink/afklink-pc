@@ -560,7 +560,8 @@ impl GameGuard {
     /// the front or stops being shown (a held key would auto-repeat into the other window).
     fn look(&mut self, scope: &InputScope, host: &mut dyn GuardHost, now: Instant) -> (Look, bool) {
         let next = match scope {
-            InputScope::Desktop => Look::Desktop,
+            // Another monitor than the primary is the desktop's too: nothing to confine.
+            InputScope::Desktop | InputScope::Monitor(_) => Look::Desktop,
             InputScope::Game(GameScope {
                 window: None,
                 state,

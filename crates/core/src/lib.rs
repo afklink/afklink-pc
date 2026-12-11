@@ -35,6 +35,8 @@ pub mod pairing;
 pub mod paths;
 pub mod person_name;
 pub mod pipeline;
+pub mod places;
+pub mod pointer_precision;
 pub mod qr;
 pub mod quality;
 pub mod quality_policy;
@@ -55,7 +57,7 @@ pub mod viewer_report;
 
 pub use agent::{
     Agent, AgentCommand, AgentControl, AgentEvent, AgentState, Backends, ExitEnding, HwReader,
-    PauseKept, SessionInfo, EXIT_END_BUDGET, START_STEP_BUDGET,
+    ListCheck, PauseKept, SessionInfo, EXIT_END_BUDGET, START_STEP_BUDGET,
 };
 pub use config::Config;
 pub use goodbye::{GoodbyeOutcome, GoodbyeReason, GOODBYE_BUDGET};

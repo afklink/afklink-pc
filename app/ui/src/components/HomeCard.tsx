@@ -85,6 +85,7 @@ export function HomeCard({
       <GameRowView
         row={home.game}
         gameName={home.game_name}
+        moreGames={home.places?.more_games ?? null}
         helperUpdate={home.game_helper_update}
         onOpen={() => onOpen("game")}
         onChanged={onChanged}
@@ -261,10 +262,14 @@ function DriverRowView({
  *
  * `helperUpdate` (`HomeDto.game_helper_update`): the game helper is on and outdated — the line under
  * the row (`HelperUpdateLine`), whatever the row shows; the row's switch and name stay.
+ *
+ * `moreGames` (`HomeDto.places`, list mode only; null without it): the row and its switch say «Показывать
+ * только игры», and with games after the first the name's line is «{name} и ещё {n}» (`GamesMore`).
  */
 function GameRowView({
   row,
   gameName,
+  moreGames,
   helperUpdate,
   onOpen,
   onChanged,
@@ -272,6 +277,7 @@ function GameRowView({
 }: {
   row: GameRow;
   gameName: string | null;
+  moreGames: number | null;
   helperUpdate: boolean;
   onOpen: () => void;
   onChanged: () => void;
@@ -311,20 +317,26 @@ function GameRowView({
   };
 
   const choosing = row === "choose" || row === "no_game";
-  const sub =
-    row === "on"
-      ? (gameName ?? "")
-      : row === "no_game"
-        ? t("app.gameOnlyNoGame")
-        : t("app.homeGameOnlyOff");
+  const list = moreGames !== null;
+  const more = row === "on" && gameName !== null && (moreGames ?? 0) > 0;
+  const sub = more ? (
+    <GamesMore name={gameName ?? ""} n={moreGames ?? 0} />
+  ) : row === "on" ? (
+    (gameName ?? "")
+  ) : row === "no_game" ? (
+    t("app.gameOnlyNoGame")
+  ) : (
+    t("app.homeGameOnlyOff")
+  );
+  const toggleLabel = t(list ? "app.gamesToggle" : "app.gameOnlyToggle");
 
   return (
     <>
       <CardRow
-        title={t("app.homeGameOnlyTitle")}
-        about={t("app.gameOnlyAbout")}
+        title={t(list ? "app.homeGamesTitle" : "app.homeGameOnlyTitle")}
+        about={t(list ? "app.gamesToggleAbout" : "app.gameOnlyAbout")}
         sub={sub}
-        subIsName={row === "on"}
+        subIsName={row === "on" && !more}
         // «При подключении будет чёрный экран» is the one line that says why the viewer will see
         // black: it takes a second line rather than lose its end in the 340 px window.
         subWraps={row === "no_game"}
@@ -340,8 +352,8 @@ function GameRowView({
           ) : (
             <Switch
               checked={row === "on"}
-              aria-label={t("app.gameOnlyToggle")}
-              title={t("app.gameOnlyToggle")}
+              aria-label={toggleLabel}
+              title={toggleLabel}
               // Its 36×32 press zone is the primitive's own: a press a little above or below the
               // track is the switch's, not the row's (which would open Settings).
               onCheckedChange={toggle}
@@ -351,6 +363,22 @@ function GameRowView({
       />
       {picking ? <WindowPicker onPick={choose} onClose={() => setPicking(false)} /> : null}
     </>
+  );
+}
+
+/**
+ * «{name} и ещё {n}» (`app.homeGamesMore`): the first game's name cut in the middle when the row is
+ * narrow, the words after it whole — the ellipsis cuts the name only.
+ */
+export function GamesMore({ name, n }: { name: string; n: number }) {
+  const t = useT();
+  const [before = "", after = ""] = t("app.homeGamesMore", { n }).split("{name}");
+  return (
+    <span className="flex min-w-0" translate="no">
+      {before ? <span className="shrink-0 whitespace-pre">{before}</span> : null}
+      <MiddleEllipsis text={name} logAs="the first game's exe on the main card" />
+      <span className="shrink-0 whitespace-pre">{after}</span>
+    </span>
   );
 }
 

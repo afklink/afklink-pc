@@ -162,6 +162,8 @@ impl HidCursor {
                 HidCursorPlan::Absolute(px, py)
             }
             Plan::Absolute { .. } => return None,
+            // Planned only on another monitor than the primary, which this host never sets.
+            Plan::Desktop { .. } | Plan::Place { .. } => return None,
             Plan::Relative { cx, cy } => HidCursorPlan::Relative(cx, cy),
             Plan::Nothing if self.sync.mode() == Some(Mode::Point) => {
                 let (x, y) = intended?;

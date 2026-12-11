@@ -13,6 +13,8 @@ import { AccessScreen } from "./components/AccessScreen";
 import { AutostartCard } from "./components/AutostartCard";
 import { ConnectionNotice, REFUSAL_TEXT, refusalOffersRetry } from "./components/ConnectionNotice";
 import { EndSessionButton } from "./components/EndSessionButton";
+import { GamePage } from "./components/GamePage";
+import { GameName, type GamePageOpen } from "./components/GamesSettings";
 import { HomeCard, type HomeRow } from "./components/HomeCard";
 import { JournalScreen } from "./components/JournalScreen";
 import { KillBar } from "./components/KillBar";
@@ -39,8 +41,11 @@ import {
 } from "./tauri";
 import { useAgentStatus } from "./useAgentStatus";
 
-/** The window's views: the main one, and the screens behind it, each with a way back. */
-type View = "main" | "settings" | "access" | "journal";
+/**
+ * The window's views: the main one, and the screens behind it, each with a way back — a game's page
+ * (list mode only) behind Settings.
+ */
+type View = "main" | "settings" | "access" | "journal" | "game";
 
 /** What opened a screen, so focus can go back to it on the way out. */
 type Opener = HomeRow | "gear";
@@ -100,6 +105,10 @@ export function App() {
   // says the list moved (`trusted_rev`); null keeps today's look.
   const { trusted, reload: reloadTrusted } = useTrusted(`${view}#${status?.trusted_rev ?? "-"}`);
   const [settingsFocus, setSettingsFocus] = useState<SettingsFocus | null>(null);
+  // The game's page: its position and the list as its last command answered — the page renders
+  // from it, and its title is the game's name.
+  const [page, setPage] = useState<GamePageOpen | null>(null);
+  const pageGame = page?.dto.games?.[page.at];
   const [wantPairing, setWantPairing] = useState(false);
   const panel = status?.pairing_panel ?? "closed";
   const backRef = useRef<HTMLButtonElement>(null);
@@ -181,9 +190,19 @@ export function App() {
   };
 
   const back = () => {
+    // A game's page goes back to the list in Settings; every other screen to the main view.
+    const to = view === "game" ? "settings" : "main";
     // biome-ignore lint/suspicious/noConsole: the owner's navigation, once per press
-    console.debug(`[view] ${view} → main (back)`);
-    setView("main");
+    console.debug(`[view] ${view} → ${to} (back)`);
+    if (to === "settings") setSettingsFocus("gameOnly");
+    setView(to);
+  };
+
+  const openGame = (open: GamePageOpen) => {
+    // biome-ignore lint/suspicious/noConsole: the owner's navigation, once per press
+    console.debug(`[view] ${view} → game ${open.at + 1} of ${open.dto.games?.length ?? 0}`);
+    setPage(open);
+    setView("game");
   };
 
   // A view switch unmounts the button that was pressed, and focus would fall to <body>: it goes to
@@ -225,16 +244,29 @@ export function App() {
           rowRef={rowRef}
         />
       ) : (
-        <Screen title={t(SCREEN_TITLE[view])} onBack={back} backRef={backRef}>
-          <ScreenBody
-            view={view}
-            status={status}
-            trusted={trusted}
-            settingsFocus={settingsFocus}
-            onRefresh={refresh}
-            onTrustedChanged={reloadTrusted}
-            onShowCode={openPairing}
-          />
+        <Screen
+          title={
+            view !== "game" ? t(SCREEN_TITLE[view]) : pageGame ? <GameName game={pageGame} /> : null
+          }
+          onBack={back}
+          backRef={backRef}
+        >
+          {view === "game" ? (
+            page === null ? null : (
+              <GamePage key={page.at} open={page} onOpen={setPage} onClose={back} />
+            )
+          ) : (
+            <ScreenBody
+              view={view}
+              status={status}
+              trusted={trusted}
+              settingsFocus={settingsFocus}
+              onRefresh={refresh}
+              onTrustedChanged={reloadTrusted}
+              onShowCode={openPairing}
+              onOpenGame={openGame}
+            />
+          )}
         </Screen>
       )}
 
@@ -244,7 +276,7 @@ export function App() {
 }
 
 /** Each screen's title in its top row. */
-const SCREEN_TITLE: Record<Exclude<View, "main">, TranslationKey> = {
+const SCREEN_TITLE: Record<Exclude<View, "main" | "game">, TranslationKey> = {
   settings: "app.settings",
   access: "app.access",
   journal: "app.journal",
@@ -259,18 +291,27 @@ function ScreenBody({
   onRefresh,
   onTrustedChanged,
   onShowCode,
+  onOpenGame,
 }: {
-  view: Exclude<View, "main">;
+  view: Exclude<View, "main" | "game">;
   status: StatusDto;
   trusted: TrustedDto | null;
   settingsFocus: SettingsFocus | null;
   onRefresh: () => void;
   onTrustedChanged: () => void;
   onShowCode: () => void;
+  onOpenGame: (open: GamePageOpen) => void;
 }) {
   switch (view) {
     case "settings":
-      return <SettingsView status={status} onRefresh={onRefresh} focus={settingsFocus} />;
+      return (
+        <SettingsView
+          status={status}
+          onRefresh={onRefresh}
+          focus={settingsFocus}
+          onOpenGame={onOpenGame}
+        />
+      );
     case "access":
       return (
         <AccessScreen
@@ -312,7 +353,7 @@ function Screen({
   backRef,
   children,
 }: {
-  title: string;
+  title: ReactNode;
   onBack: () => void;
   backRef: RefObject<HTMLButtonElement | null>;
   children: ReactNode;

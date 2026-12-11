@@ -53,8 +53,11 @@ impl GuardHost for SystemGuard<'_> {
     }
 
     fn screen(&mut self) -> (i32, i32) {
-        // SAFETY: plain metric queries; no pointers involved.
-        unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+        // SAFETY: plain metric queries; no pointers involved. Physical pixels, like the game's
+        // client area and the planner's pixels (`crate::physical`).
+        crate::physical::in_physical_pixels(|| unsafe {
+            (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+        })
     }
 
     fn set_foreground(&mut self, window: usize) -> Result<bool, String> {
@@ -63,9 +66,12 @@ impl GuardHost for SystemGuard<'_> {
     }
 
     fn window_at(&mut self, px: i32, py: i32) -> Result<WindowAt, String> {
-        // SAFETY: plain call with a point by value. In the agent's per-monitor DPI awareness the
-        // point is in physical pixels, like the cursor and the planner's targets.
-        let window = unsafe { WindowFromPoint(POINT { x: px, y: py }) };
+        // SAFETY: plain call with a point by value. The point is in physical pixels, like the cursor
+        // and the planner's targets: read so whatever the process's DPI awareness
+        // (`crate::physical`), on any monitor.
+        let window = crate::physical::in_physical_pixels(|| unsafe {
+            WindowFromPoint(POINT { x: px, y: py })
+        });
         if window.0.is_null() {
             return Err(format!("WindowFromPoint({px}, {py}): no window there"));
         }

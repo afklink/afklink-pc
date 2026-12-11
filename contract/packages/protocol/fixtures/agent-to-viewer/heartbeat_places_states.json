@@ -1,0 +1,18 @@
+{
+  "t": "hb",
+  "seq": 233,
+  "state": "ok",
+  "since_capture_ms": 16,
+  "since_encode_ms": 17,
+  "still": false,
+  "h": 900,
+  "fps": 60,
+  "restarts": 0,
+  "rel_exact": true,
+  "pl": 9,
+  "ps": {
+    "gw-90d3f61a": "closed",
+    "w-c41f0a9e": "minimized"
+  },
+  "input_held": "elevated"
+}

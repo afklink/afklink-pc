@@ -61,6 +61,14 @@ pub trait Capturer: Send {
         let _ = held;
         false
     }
+
+    /// The last start captures the primary in place of the chosen monitor, which was not connected
+    /// (`crate::places`): `Some(listed)`, `listed` when that start read the monitor list and the
+    /// monitor was not in it (rather than the list being unreadable). `None` for a capturer that
+    /// captures what it was asked or cannot choose (the default). Never blocks.
+    fn fell_back(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// H.264 encoder. MVP impl: `OpenH264Encoder` (software, Constrained Baseline).
@@ -160,6 +168,13 @@ pub trait InputInjector: Send + Sync {
     /// empty default suits a backend that opened nothing.
     fn end_session(&self) {}
 
+    /// A share of the process's pointer-precision hold (`crate::pointer_precision`) for a session
+    /// whose input opens, kept until it ends. `None` (the default): this injector moves no real
+    /// pointer (the bench's no-op, a media-only session, the tests' fakes).
+    fn hold_pointer_precision(&self) -> Option<crate::pointer_precision::PrecisionGuard> {
+        None
+    }
+
     /// Release every button and key this injector is currently holding down.
     ///
     /// Called on session end, on the kill switch, and after an input silence timeout —
@@ -211,13 +226,23 @@ pub trait InputInjector: Send + Sync {
     /// driver — see `afklink_input`'s game guard. The default, for an injector that cannot confine
     /// anything (the bench's no-op, test doubles), fails closed: in game scope only releases go
     /// through, so nothing it cannot confine is ever injected and nothing it holds can stick.
+    ///
+    /// [`InputScope::Monitor`] — a monitor other than the primary — needs an injector that maps the
+    /// pointer onto it; the default cannot, and fails closed the same way: only releases go through.
     fn inject_scoped(&self, event: &InputMessage, scope: &InputScope) -> anyhow::Result<()> {
         match scope {
             InputScope::Desktop => self.inject(event),
-            InputScope::Game(_) if is_release(event) => self.inject(event),
+            InputScope::Game(_) | InputScope::Monitor(_) if is_release(event) => self.inject(event),
             InputScope::Game(_) => {
                 tracing::trace!(
                     "input dropped: game-only mode, and this injector cannot confine input"
+                );
+                Ok(())
+            }
+            InputScope::Monitor(_) => {
+                tracing::trace!(
+                    "input dropped: the session is on a monitor other than the primary, and this \
+                     injector cannot map input onto it"
                 );
                 Ok(())
             }
@@ -237,7 +262,7 @@ pub trait InputInjector: Send + Sync {
     /// on the desktop it may hold anything — so an injector that overrides that overrides this too.
     fn press_may_hold(&self, event: &InputMessage, scope: &InputScope) -> bool {
         let _ = event;
-        !matches!(scope, InputScope::Game(_))
+        matches!(scope, InputScope::Desktop)
     }
 
     /// Game-only mode, between the viewer's events: is the game's window the foreground window?
@@ -268,9 +293,9 @@ pub trait InputInjector: Send + Sync {
     /// (`crate::own_windows`). The process id is compared with this process's there, nothing
     /// more: no process is opened for it.
     ///
-    /// [`WindowTarget::UnderPress`] is judged where a press sent now would land — the pixel the
-    /// move just sent is taking the cursor to, as game-only mode's press check judges it — and by
-    /// the top-level window there (a child window another process draws into ours, WebView2's, is
+    /// [`WindowTarget::UnderPress`] and [`WindowTarget::UnderCursor`] are judged at a pixel (where
+    /// a press sent now would land; where the cursor is or a move just sent is taking it, as
+    /// game-only mode's press check judges it) and by the top-level window there (a child window another process draws into ours, WebView2's, is
     /// ours; [`WindowOwner::no_activate`] is that top-level window's `WS_EX_NOACTIVATE`). Called for
     /// every press, key-down, wheel and text of a guest's session and a few times a second between
     /// them, so cheap: window-manager reads only. `None` when it cannot be read — no window there, a
@@ -292,11 +317,11 @@ pub trait InputInjector: Send + Sync {
 /// The window an input event would reach, as [`InputInjector::window_owner`] reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowOwner {
-    /// The process that owns it (its top-level window's, for [`WindowTarget::UnderPress`]).
+    /// The process that owns it (its top-level window's, under a pixel).
     pub pid: u32,
     /// Its top-level window has `WS_EX_NOACTIVATE`: clicking it does not bring it forward — the
     /// on-screen keyboard is one, and what it types goes to the window that has the front. Read for
-    /// [`WindowTarget::UnderPress`] only; false otherwise.
+    /// a pixel only; false otherwise.
     pub no_activate: bool,
     /// Its top-level window's handle (`HWND` as an integer; 0 when not read): which of AFKLink's
     /// windows it is, for the trust windows' guard (`crate::own_windows::TrustWindows`).
@@ -308,10 +333,13 @@ pub struct WindowOwner {
 pub enum WindowTarget {
     /// The foreground window: where keys, text and combos go.
     Foreground,
-    /// The window under the pixel a mouse button pressed now would land on: where a press and the
-    /// wheel go, whichever window has the front — a click on a window behind brings it forward and
-    /// lands on it.
+    /// The window under the pixel a mouse button pressed now would land on, whichever window has
+    /// the front — a click on a window behind brings it forward and lands on it.
     UnderPress,
+    /// The window under the cursor — where it is, or where a move just sent is taking it: where the
+    /// wheel and Mouse Keys act. The same as [`Self::UnderPress`] unless a press waits to land
+    /// elsewhere (a HID placement onto another monitor on its way to its pixel).
+    UnderCursor,
 }
 
 impl WindowTarget {
@@ -320,6 +348,7 @@ impl WindowTarget {
         match self {
             Self::Foreground => "foreground",
             Self::UnderPress => "under_press",
+            Self::UnderCursor => "under_cursor",
         }
     }
 }
@@ -387,20 +416,37 @@ pub fn is_release(event: &InputMessage) -> bool {
 /// Where a session's input may go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputScope {
-    /// Game-only mode is off: the primary monitor, as always.
+    /// Game-only mode is off and the session is on the primary monitor: as always.
     Desktop,
     /// Game-only mode is on: the game's window and nothing else.
     Game(GameScope),
+    /// Game-only mode is off and the session's active place is this monitor, which is not the
+    /// primary (`crate::places`): `m`, `r.x/y` and `r.dx/dy` are fractions of it, and a pointer the
+    /// injector moves stays on it. Set per event from the one read that also passed the event
+    /// through the switch's gate ([`crate::places::PlacesCell::input_target`]), so no event is mapped
+    /// with the rectangle of a place it was not sent for.
+    Monitor(MonitorTarget),
 }
 
 impl InputScope {
     /// The game's window when the scope is the game's and the window can take input.
     pub fn game_window(&self) -> Option<GameInputWindow> {
         match self {
-            Self::Desktop => None,
+            Self::Desktop | Self::Monitor(_) => None,
             Self::Game(game) => game.window,
         }
     }
+}
+
+/// A monitor other than the primary, as input maps onto it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorTarget {
+    /// The number the viewer knows it by (1-based), for the log.
+    pub number: u32,
+    /// Its rectangle on the virtual desktop: physical pixels, origin at the primary monitor's
+    /// top-left corner, right and bottom exclusive — the space `GetCursorPos` answers in under a
+    /// per-monitor-v2 DPI context, and the one the monitor list reads.
+    pub rect: ScreenRect,
 }
 
 /// The game window as input sees it.
@@ -453,17 +499,21 @@ impl GameFocus {
     }
 }
 
-/// One reading of the OS cursor, in the captured screen's own pixels.
+/// One reading of the OS cursor, in physical pixels.
 ///
 /// Raw integers rather than fractions, so "has it moved" is an exact comparison and the
 /// normalization lives in one place (the agent's cursor reporter).
+///
+/// Physical pixels whatever the process's DPI awareness: the injector reads the cursor and the
+/// screen in a per-monitor-v2 DPI context, so the position agrees with the monitor list's rectangles
+/// (`crate::cursor_report::on_monitor` rebases it onto another monitor by them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorSample {
-    /// Position relative to the captured screen's top-left corner. May lie outside
-    /// `0..width` / `0..height` when the cursor is on another monitor.
+    /// Position relative to the primary monitor's top-left corner (the virtual desktop's origin).
+    /// May lie outside `0..width` / `0..height` when the cursor is on another monitor.
     pub x: i32,
     pub y: i32,
-    /// The captured screen's size in the same pixels. Non-positive means unknown.
+    /// The primary monitor's size in the same pixels. Non-positive means unknown.
     pub width: i32,
     pub height: i32,
     /// The OS says the cursor is drawn (an application can hide it, and touch input suppresses
