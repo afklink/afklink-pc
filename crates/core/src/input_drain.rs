@@ -174,6 +174,10 @@ pub(crate) enum Admit {
     Pass,
     /// Part of a backlog: not injected, counted.
     Drop,
+    /// Input that would inject, while a switch of monitors is in progress (`crate::places`, rule
+    /// 6b): not injected, counted by the switch. Decided by the caller after [`InputDrain::admit`]
+    /// passed it, at the same one point.
+    Switching,
 }
 
 impl InputDrain {
@@ -374,6 +378,9 @@ fn kind(m: &InputMessage) -> &'static str {
         InputMessage::Visibility { .. } => "vis",
         InputMessage::ClipboardSync { .. } => "cb_sync",
         InputMessage::ClipboardSet(_) => "cb_set",
+        InputMessage::PlaceSelect { .. } => "pls",
+        InputMessage::PlacesQuery => "plq",
+        InputMessage::WindowListQuery { .. } => "wlq",
     }
 }
 

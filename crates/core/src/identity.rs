@@ -100,6 +100,29 @@ impl Identity {
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
         self.signing.sign(msg).to_bytes().to_vec()
     }
+
+    /// The key this installation's monitor ids are derived with (`afklink_capture::monitors`): stable
+    /// for as long as the device key is, so a monitor keeps its id across sessions and restarts, and
+    /// unrelated between two PCs.
+    ///
+    /// SHA-256 over `len(label) as u64 LE || label || secret`, the label [`MONITOR_ID_SALT_LABEL`]: a
+    /// one-way, domain-separated value. Neither the device key nor anything that signs with it leaves
+    /// here; a monitor id, which a viewer sees, reveals nothing of either.
+    pub fn monitor_id_salt(&self) -> Vec<u8> {
+        monitor_id_salt_of(&self.signing.to_bytes())
+    }
+}
+
+/// The domain-separation label of [`Identity::monitor_id_salt`]. A new label is a new set of ids for
+/// every monitor of every PC: change it only on purpose.
+pub const MONITOR_ID_SALT_LABEL: &[u8] = b"afklink-monitor-id-v1";
+
+fn monitor_id_salt_of(secret: &[u8; 32]) -> Vec<u8> {
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    ctx.update(&(MONITOR_ID_SALT_LABEL.len() as u64).to_le_bytes());
+    ctx.update(MONITOR_ID_SALT_LABEL);
+    ctx.update(secret);
+    ctx.finish().as_ref().to_vec()
 }
 
 #[cfg(test)]
@@ -113,6 +136,28 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
             .collect()
+    }
+
+    /// The monitor-id key is 32 bytes, the same for the same device key, different for another,
+    /// and none of the secret's bytes in order: a one-way value, not the key itself.
+    #[test]
+    fn the_monitor_id_salt_is_derived_one_way_and_per_device() {
+        let a = Identity::generate();
+        let b = Identity::generate();
+        let salt = a.monitor_id_salt();
+        assert_eq!(salt.len(), 32);
+        assert_eq!(salt, a.monitor_id_salt(), "stable for one device key");
+        assert_ne!(salt, b.monitor_id_salt(), "unrelated between two PCs");
+        assert_ne!(salt.as_slice(), a.signing.to_bytes().as_slice());
+        // A pure function of the secret: every monitor id a viewer may remember rests on it.
+        assert_eq!(
+            monitor_id_salt_of(&[7u8; 32]),
+            monitor_id_salt_of(&[7u8; 32])
+        );
+        assert_ne!(
+            monitor_id_salt_of(&[7u8; 32]),
+            monitor_id_salt_of(&[8u8; 32])
+        );
     }
 
     /// The contract's challenge vector: an identity loaded from its seed, in

@@ -1,0 +1,69 @@
+{
+  "t": "pl",
+  "rev": 9,
+  "active": "gw-4b9e21c0",
+  "list": [
+    {
+      "kind": "monitor",
+      "id": "mon-1a90f3e5",
+      "n": 1,
+      "w": 3600,
+      "h": 2400,
+      "x": 0,
+      "y": 0,
+      "primary": true
+    },
+    {
+      "kind": "monitor",
+      "id": "mon-7d31c0a2",
+      "n": 2,
+      "w": 1920,
+      "h": 1080,
+      "x": -1920,
+      "y": 312
+    },
+    {
+      "kind": "game",
+      "id": "gw-4b9e21c0",
+      "g": 1,
+      "n": 1,
+      "name": "Основа",
+      "w": 1600,
+      "h": 900
+    },
+    {
+      "kind": "game",
+      "id": "gw-90d3f61a",
+      "g": 1,
+      "n": 2,
+      "name": "Бафер",
+      "w": 1280,
+      "h": 720
+    },
+    {
+      "kind": "game",
+      "id": "gw-2e7c5d48",
+      "g": 2,
+      "n": 1
+    },
+    {
+      "kind": "window",
+      "id": "w-c41f0a9e",
+      "w": 1366,
+      "h": 768
+    }
+  ],
+  "games": [
+    {
+      "g": 1,
+      "name": "Lineage II",
+      "rule": "launch"
+    },
+    {
+      "g": 2,
+      "rule": "none"
+    }
+  ],
+  "wl": true,
+  "re": 5
+}

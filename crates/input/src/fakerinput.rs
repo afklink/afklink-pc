@@ -51,14 +51,14 @@ use afklink_core::traits::InputInjector;
 #[cfg(windows)]
 use afklink_core::traits::{
     CursorSample, CursorShape, DriverPresence, GameFocus, GameScope, InputReach, InputScope,
-    WindowOwner, WindowTarget,
+    MonitorTarget, WindowOwner, WindowTarget,
 };
 use afklink_protocol::{InputMessage, WheelMode};
 use anyhow::{bail, ensure, Result};
 
-#[cfg(windows)]
-use super::cursor_sync::Space;
-use super::cursor_sync::{CursorLook, Elevation, Plan, RelEvent, RelPath, WheelTally};
+use super::cursor_sync::{
+    CursorLook, Elevation, Placement, Plan, RelEvent, RelPath, Space, WheelTally,
+};
 use super::game_guard::Reach;
 #[cfg(windows)]
 use super::game_guard::{sendinput_reaches, system::SystemGuard, Activation, GameGuard, GuardHost};
@@ -95,6 +95,9 @@ mod click_probe;
 mod mouse_kernel;
 #[cfg(all(test, windows))]
 mod mouse_probe;
+// Live checks on another monitor than the primary (ignored: they move the real cursor).
+#[cfg(all(test, windows))]
+mod monitor_live;
 #[cfg(windows)]
 pub(crate) mod platform;
 pub(crate) mod typing;
@@ -896,13 +899,49 @@ const ORDER_POLL: Duration = Duration::from_micros(500);
 /// aware sees scaled coordinates, rounded.
 const ORDER_NEAR_PX: i32 = 1;
 
-/// An absolute report (an `m`, a point move) written and not yet seen to have moved the cursor.
+/// An absolute report (an `m`, a point move) written and not yet seen to have moved the cursor — or,
+/// on a monitor other than the primary, the relative placement standing in for it (`place`): the
+/// one record of a pending placement — its pixel, when it began, its steps — whose looks the
+/// planner answers without keeping any of it (`CursorSync::place`).
 #[derive(Clone, Copy, Debug)]
 struct Unseen {
     px: i32,
     py: i32,
     at: Instant,
+    /// A HID placement on another monitor: the steps written so far, the first one's included.
+    place: Option<u32>,
 }
+
+/// What a button right after an absolute move (or a placement) does ([`HidRuntime::wait_for_position`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrderWait {
+    /// It goes now.
+    Go,
+    /// It waits at the head of the queue; the worker brings it back.
+    Queued,
+    /// A placement on another monitor did not bring the cursor onto its pixel within its bounds: a
+    /// press does not go (it would click elsewhere); a release goes all the same.
+    Refuse,
+}
+
+/// The input target's line ([`SessionInputBackend::note_target`]) can change at the move rate (two
+/// sessions on different monitors take turns): said at most this often, with a count of the rest.
+#[cfg(windows)]
+const SAY_EVERY: Duration = Duration::from_secs(1);
+
+/// The most steps of a HID placement on a monitor other than the primary, the first one included:
+/// each one corrects what the last left (Windows' acceleration learned from it), and with the model
+/// right two do (the first, and one for the rounding).
+const PLACE_MAX_STEPS: u32 = 12;
+/// The longest a button waits for a HID placement, from its first step: a step shows 1.6–1.8 ms
+/// after its write (measured) and is looked at every 0.5 ms, so a dozen steps take about 30 ms;
+/// a step Windows did not apply (the cursor at the desktop's edge) counts as shown after 40 ms.
+/// Past it a press is a look only: the cursor seen on the pixel, it goes; not, it is refused.
+const PLACE_MAX_WAIT: Duration = Duration::from_millis(80);
+/// Why an `m` goes as relative HID steps.
+const POSITION_HID_PLACED: &str = "target allowed, another monitor than the primary: relative \
+                                   reports closed on the cursor (the absolute report reaches the \
+                                   primary only)";
 
 /// Where HID input may go on this desktop.
 ///
@@ -958,7 +997,10 @@ pub(crate) trait SendInputPath {
     /// One `m` on the HID path: the pixel `(x, y)` falls in and the screen it is on — the planner's,
     /// as for a point move, which keeps its books for it — or `None` when the screen size is
     /// unknown.
-    fn plan_abs(&self, x: f64, y: f64, now: Instant) -> Option<(i32, i32, i32, i32)>;
+    fn plan_abs(&self, x: f64, y: f64, now: Instant) -> Option<Plan>;
+    /// A HID placement's look onto pixel `target` of another monitor (`CursorSync::place`): there
+    /// yet, a step still showing, or the next step when `step`.
+    fn place(&self, target: (i32, i32), step: bool, now: Instant) -> Placement;
     /// A button transition waited `waited` for an absolute move (an `m`, a point move) to show (or
     /// gave up): the planner's per-second line counts it.
     fn order_waited(&self, waited: Duration, timed_out: bool, now: Instant);
@@ -1015,8 +1057,12 @@ impl SendInputPath for SendInputInjector {
         SendInputInjector::note_input(self, now)
     }
 
-    fn plan_abs(&self, x: f64, y: f64, now: Instant) -> Option<(i32, i32, i32, i32)> {
+    fn plan_abs(&self, x: f64, y: f64, now: Instant) -> Option<Plan> {
         SendInputInjector::plan_abs(self, x, y, RelPath::Hid, now)
+    }
+
+    fn place(&self, target: (i32, i32), step: bool, now: Instant) -> Placement {
+        SendInputInjector::place(self, target, step, now)
     }
 
     fn order_waited(&self, waited: Duration, timed_out: bool, now: Instant) {
@@ -1098,6 +1144,10 @@ struct HidRuntime<D, H> {
     /// The last absolute report (an `m`, a point move), until the cursor is seen there: a button
     /// going down or up right after it waits for it (see `wait_for_position`).
     unseen: Option<Unseen>,
+    /// The screen the viewer's picture is: the primary (`None`), or the session's active monitor
+    /// when it is another one, set with every event ([`FakerInputInjector::inject_confined`]). The
+    /// camera's counts are its size; `m` and point moves onto it go as relative placements.
+    monitor: Option<Space>,
     /// When the button waiting for it first waited (for the per-second line's longest wait).
     order_wait_since: Option<Instant>,
     /// The cursor was unreadable for that check once already (said at `debug` once).
@@ -1154,6 +1204,9 @@ impl std::fmt::Display for QueueGate {
 /// FakerInput rejections/failures, throttled like [`WRITE_WARN`].
 static REJECT_WARN: WarnThrottle = WarnThrottle::new();
 
+/// Placements on another monitor that did not converge, throttled like [`WRITE_WARN`].
+static PLACE_WARN: WarnThrottle = WarnThrottle::new();
+
 fn note_rejected(error: &anyhow::Error) {
     if let Some(suppressed) = REJECT_WARN.should_warn() {
         tracing::warn!(%error, suppressed, "FakerInput rejected or failed input");
@@ -1172,6 +1225,7 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             stepped_wheel_at: None,
             position_path: PathLog::new("position (m)"),
             unseen: None,
+            monitor: None,
             order_wait_since: None,
             order_blind_said: false,
             typist: Typist::default(),
@@ -1182,6 +1236,17 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             queue_gate: QueueGate::Desktop,
             watch: ButtonWatch::default(),
             lines: crate::line_gate::LineGate::new(),
+        }
+    }
+
+    /// The screen the viewer's picture is, from the event's scope. A change forgets the absolute
+    /// move or placement a button would wait for: it was made for the other screen. A session's own
+    /// change of place or of game-only mode released everything held and dropped the queue first;
+    /// the change is said where the scope is (the input target's `info` line).
+    fn set_monitor(&mut self, monitor: Option<Space>) {
+        if self.monitor != monitor {
+            self.monitor = monitor;
+            self.forget_order_wait();
         }
     }
 
@@ -1731,6 +1796,8 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                 InputMessage::Move { .. } => {
                     self.note_position_path(Via::SendInput, "the device is unusable", now);
                 }
+                // No placement is pending here: the one there was went when the device failed
+                // (`forget_order_wait`), and none starts without the driver.
                 _ => {}
             }
             return self.host.sendinput().inject(event);
@@ -1789,15 +1856,29 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                 }
                 match self.target(now) {
                     Target::Allowed => {
-                        if self.wait_for_position(event, now) {
+                        match self.wait_for_position(event, now) {
                             // Queued: it goes once the absolute move before it shows.
-                            return Ok(());
+                            OrderWait::Queued => return Ok(()),
+                            OrderWait::Refuse => bail!(
+                                "press refused: the cursor could not be placed on its pixel of \
+                                 the other monitor"
+                            ),
+                            OrderWait::Go => {}
                         }
                         self.hid_button(*b, true, now)?;
                         // A new press: its release waits out the minimum hold.
                         self.pressed_at
                             .insert(Press::Button(*b), PressHold::new(now));
                         Ok(())
+                    }
+                    // `SendInput` would press where the cursor is now, short of the pixel the press
+                    // was judged at: not while a placement is on its way there.
+                    _ if self.placement_pending() => {
+                        self.cancel_placement("a press the driver may not send now");
+                        bail!(
+                            "press refused: a placement on another monitor is on its way and \
+                             the driver may not finish it now"
+                        )
                     }
                     _ => self.host.sendinput().inject(event),
                 }
@@ -1877,7 +1958,10 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                     now,
                 ),
                 // The SendInput path asks the same planner itself.
-                _ => self.host.sendinput().inject(event),
+                _ => {
+                    self.cancel_placement("a move by SendInput");
+                    self.host.sendinput().inject(event)
+                }
             },
             // The absolute position follows the target like any move: report 4 where HID may go,
             // today's SendInput event elsewhere (which tells the same planner itself).
@@ -1890,6 +1974,7 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                         "HID target unknown"
                     };
                     self.note_position_path(Via::SendInput, reason, now);
+                    self.cancel_placement("an m by SendInput");
                     self.host.sendinput().inject(event)
                 }
             },
@@ -1907,13 +1992,81 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             x.is_finite() && y.is_finite(),
             "non-finite absolute position"
         );
-        let Some((px, py, width, height)) = self.host.sendinput().plan_abs(x, y, now) else {
-            bail!("primary screen size unavailable");
+        match self.host.sendinput().plan_abs(x, y, now) {
+            Some(Plan::Absolute {
+                px,
+                py,
+                width,
+                height,
+            }) => {
+                self.note_position_path(Via::Hid, POSITION_HID, now);
+                let result = self.state.position(px, py, width, height);
+                self.absolute_written(&result, (px, py), now, "the HID absolute report (m) failed");
+                result
+            }
+            // Another monitor: relative steps toward its pixel, closed on the cursor before a button
+            // may go ([`Self::wait_for_position`]).
+            Some(Plan::Place { cx, cy, px, py }) => {
+                self.note_position_path(Via::Hid, POSITION_HID_PLACED, now);
+                self.write_placement((cx, cy), (px, py), now)
+            }
+            Some(Plan::Nothing) => {
+                // Already there: a button after it needs no wait for this one, nor for one before.
+                self.cancel_placement("an m onto where the cursor already is");
+                self.note_position_path(Via::Hid, POSITION_HID_PLACED, now);
+                Ok(())
+            }
+            // An `m` on HID plans only the three above: refused, nothing waited for.
+            Some(other) => {
+                if cfg!(debug_assertions) {
+                    unreachable!("no HID plan for an absolute position: {other:?}");
+                }
+                self.cancel_placement("an m with no HID plan");
+                bail!("no HID plan for an absolute position: {other:?}")
+            }
+            None if self.monitor.is_some() => {
+                // No placement without a cursor to close on; none before it is waited for either.
+                self.cancel_placement("an m with an unreadable cursor");
+                bail!("absolute position on another monitor: the cursor is unreadable")
+            }
+            None => bail!("primary screen size unavailable"),
+        }
+    }
+
+    /// A placement's first step: written — or none, a step still on its way (`(0, 0)`: the planner
+    /// keeps the placement pending; nothing is written) — and remembered as what a button waits for.
+    fn write_placement(
+        &mut self,
+        (cx, cy): (i32, i32),
+        pixel: (i32, i32),
+        now: Instant,
+    ) -> Result<()> {
+        let result = if (cx, cy) == (0, 0) {
+            Ok(())
+        } else {
+            self.state.movement(cx, cy)
         };
-        self.note_position_path(Via::Hid, POSITION_HID, now);
-        let result = self.state.position(px, py, width, height);
-        self.absolute_written(&result, (px, py), now, "the HID absolute report (m) failed");
+        self.placement_written(&result, pixel, now);
         result
+    }
+
+    /// The first step of a HID placement on another monitor was written, or failed. Written, it is
+    /// remembered as the move a button waits for — the placement's loop runs in that wait; failed,
+    /// nothing is expected of it.
+    fn placement_written(&mut self, result: &Result<()>, (px, py): (i32, i32), now: Instant) {
+        if result.is_ok() {
+            self.unseen = Some(Unseen {
+                px,
+                py,
+                at: now,
+                place: Some(1),
+            });
+        } else {
+            self.unseen = None;
+            self.host
+                .sendinput()
+                .rel_failed("the HID placement's report failed");
+        }
     }
 
     /// An absolute report (an `m`, or a point move of `r`) was written, or its write failed. Written,
@@ -1928,7 +2081,12 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
         failed: &'static str,
     ) {
         if result.is_ok() {
-            self.unseen = Some(Unseen { px, py, at: now });
+            self.unseen = Some(Unseen {
+                px,
+                py,
+                at: now,
+                place: None,
+            });
         } else {
             self.unseen = None;
             self.host.sendinput().rel_failed(failed);
@@ -1945,10 +2103,13 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
     /// order, moves too. Never on the caller's thread: the queue's worker waits. A button long after
     /// the move, or one when the cursor is already there, goes at once; so does one when the cursor
     /// cannot be read, or while the queue is being sent at once.
-    fn wait_for_position(&mut self, event: &InputMessage, now: Instant) -> bool {
+    fn wait_for_position(&mut self, event: &InputMessage, now: Instant) -> OrderWait {
         let Some(unseen) = self.unseen else {
-            return false;
+            return OrderWait::Go;
         };
+        if let Some(steps) = unseen.place {
+            return self.wait_for_placement(event, unseen, steps, now);
+        }
         let age = now.saturating_duration_since(unseen.at);
         let cursor = match self.host.cursor_pos() {
             Ok(cursor) => cursor,
@@ -1968,7 +2129,7 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                     );
                 }
                 self.finish_order_wait(now, false);
-                return false;
+                return OrderWait::Go;
             }
         };
         let there = (cursor.0 - unseen.px).abs() <= ORDER_NEAR_PX
@@ -1980,7 +2141,7 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                 "button after an absolute move: the cursor is there; it goes"
             );
             self.finish_order_wait(now, false);
-            return false;
+            return OrderWait::Go;
         }
         if age >= ORDER_WAIT_MAX {
             match self.order_wait_since {
@@ -2004,7 +2165,7 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             }
             let timed_out = self.order_wait_since.is_some();
             self.finish_order_wait(now, timed_out);
-            return false;
+            return OrderWait::Go;
         }
         if !self.defer_taps {
             // The queue is being sent at once (`flush_unpaced`): nothing may wait.
@@ -2012,7 +2173,7 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                 "button after an absolute move: the queue is sent at once; not waiting"
             );
             self.finish_order_wait(now, false);
-            return false;
+            return OrderWait::Go;
         }
         let first = self.order_wait_since.is_none();
         let since = *self.order_wait_since.get_or_insert(now);
@@ -2028,7 +2189,131 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             "button after an absolute move waits for it to show"
         );
         self.typist.wait_front(event.clone(), at, now);
-        true
+        OrderWait::Queued
+    }
+
+    /// [`Self::wait_for_position`] after a HID placement on a monitor other than the primary: the
+    /// placement's closed loop, worked at the head of the queue by its worker (never on the
+    /// caller's thread). Each look asks the planner whether the cursor is on the pixel yet (within
+    /// [`crate::cursor_sync::CursorSync::place_tolerance`]); while a step is still showing it looks
+    /// again in [`ORDER_POLL`], else it writes the next step — at most [`PLACE_MAX_STEPS`] in all
+    /// and [`PLACE_MAX_WAIT`] from the first. There: the button goes (a placement that needed more
+    /// than its first step is said at `debug` with its steps and error). Not there within the
+    /// bounds, the cursor unreadable, or the queue sent at once (nothing may wait): the press is
+    /// refused (`warn`, throttled) and the cursor is left where it is.
+    fn wait_for_placement(
+        &mut self,
+        event: &InputMessage,
+        unseen: Unseen,
+        steps: u32,
+        now: Instant,
+    ) -> OrderWait {
+        let age = now.saturating_duration_since(unseen.at);
+        let in_time = age < PLACE_MAX_WAIT && self.defer_taps;
+        let may_step = in_time && steps < PLACE_MAX_STEPS;
+        let target = (unseen.px, unseen.py);
+        let look = self.host.sendinput().place(target, may_step, now);
+        // A press does not go; a release goes all the same (`Self::release_held`): nothing may stay
+        // down.
+        let outcome = if matches!(event, InputMessage::Down { .. }) {
+            "the press is refused"
+        } else {
+            "the release goes where the cursor is"
+        };
+        let give_up = |why: &str, error: Option<(i32, i32)>| {
+            if let Some(suppressed) = PLACE_WARN.should_warn() {
+                tracing::warn!(
+                    px = target.0,
+                    py = target.1,
+                    steps,
+                    error = ?error,
+                    waited_ms = %format!("{:.1}", age.as_secs_f64() * 1000.0),
+                    suppressed,
+                    "placement on another monitor did not converge ({why}): {outcome}; the cursor \
+                     is left where it is"
+                );
+            }
+        };
+        match look {
+            Placement::There { error } => {
+                if steps > 1 || self.order_wait_since.is_some() {
+                    tracing::debug!(
+                        px = target.0,
+                        py = target.1,
+                        steps,
+                        error = ?error,
+                        waited_ms = %format!("{:.1}", age.as_secs_f64() * 1000.0),
+                        "placement on another monitor: the cursor is there; the button goes"
+                    );
+                }
+                self.finish_order_wait(now, false);
+                OrderWait::Go
+            }
+            Placement::Off {
+                step: Some((cx, cy)),
+                ..
+            } => {
+                if let Err(error) = self.state.movement(cx, cy) {
+                    self.host
+                        .sendinput()
+                        .rel_failed("the HID placement's report failed");
+                    give_up("a step's report failed", None);
+                    tracing::debug!(%error, "placement on another monitor: a step's report failed");
+                    self.finish_order_wait(now, true);
+                    return OrderWait::Refuse;
+                }
+                self.unseen = Some(Unseen {
+                    place: Some(steps + 1),
+                    ..unseen
+                });
+                self.queue_placement_look(event, unseen.at, now);
+                OrderWait::Queued
+            }
+            Placement::InFlight if in_time => {
+                self.queue_placement_look(event, unseen.at, now);
+                OrderWait::Queued
+            }
+            Placement::InFlight => {
+                give_up(
+                    if self.defer_taps {
+                        "a step did not show in time"
+                    } else {
+                        "the queue is sent at once"
+                    },
+                    None,
+                );
+                self.finish_order_wait(now, true);
+                OrderWait::Refuse
+            }
+            Placement::Off { error, step: None } => {
+                give_up(
+                    if !self.defer_taps {
+                        "the queue is sent at once"
+                    } else if steps >= PLACE_MAX_STEPS {
+                        "the most steps were sent"
+                    } else if !in_time {
+                        "its time is up"
+                    } else {
+                        "no whole count gets nearer"
+                    },
+                    Some(error),
+                );
+                self.finish_order_wait(now, true);
+                OrderWait::Refuse
+            }
+            Placement::Unreadable => {
+                give_up("the cursor is unreadable", None);
+                self.finish_order_wait(now, true);
+                OrderWait::Refuse
+            }
+        }
+    }
+
+    /// The button waits at the head of the queue for the placement's next look.
+    fn queue_placement_look(&mut self, event: &InputMessage, first: Instant, now: Instant) {
+        self.order_wait_since.get_or_insert(now);
+        let at = (now + ORDER_POLL).min(first + PLACE_MAX_WAIT).max(now);
+        self.typist.wait_front(event.clone(), at, now);
     }
 
     /// The button stops waiting for the absolute move (it showed, the time is up, or the cursor
@@ -2041,6 +2326,29 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                 timed_out,
                 now,
             );
+        }
+    }
+
+    /// The pixel of the HID placement on another monitor on its way, if one is: a press now lands
+    /// there or not at all (what the guard of AFKLink's own windows judges a press at).
+    fn placement_target(&self) -> Option<(i32, i32)> {
+        self.unseen
+            .filter(|u| u.place.is_some())
+            .map(|u| (u.px, u.py))
+    }
+
+    /// A HID placement on another monitor is on its way, a press would wait for it.
+    fn placement_pending(&self) -> bool {
+        self.placement_target().is_some()
+    }
+
+    /// The pending placement ends without a press waiting for it (a later move took its place, or
+    /// a press that cannot wait for it): forgotten, so no later press is taken to it, and nothing
+    /// judged where it was going.
+    fn cancel_placement(&mut self, why: &'static str) {
+        if self.placement_pending() {
+            self.unseen = None;
+            tracing::trace!(why, "HID router: the pending placement is cancelled");
         }
     }
 
@@ -2062,13 +2370,34 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
         // For a press the button watch looks at: the moves made while it is held, by kind.
         match plan {
             Plan::Camera => self.watch.moved(false),
-            Plan::Relative { .. } => self.watch.moved(true),
-            Plan::Absolute { .. } | Plan::Nothing => {}
+            Plan::Relative { .. } | Plan::Place { .. } => self.watch.moved(true),
+            Plan::Absolute { .. } | Plan::Desktop { .. } | Plan::Nothing => {}
+        }
+        // Any move but a new placement ends a pending one (`Plan::Place` replaces it below).
+        if !matches!(plan, Plan::Place { .. }) {
+            self.cancel_placement("a later move");
         }
         match plan {
             Plan::Camera => {
-                let (width, height) = self.host.screen_size();
+                // The picture's screen: the primary as always, or the active monitor's size.
+                let (width, height) = match self.monitor {
+                    Some(m) => (m.width, m.height),
+                    None => self.host.screen_size(),
+                };
                 self.state.relative(event.dx, event.dy, width, height)
+            }
+            // A point move onto another monitor: relative steps, closed on the cursor before a
+            // click right after it goes (the desktop game mode's press is a point move, then `d`).
+            Plan::Place { cx, cy, px, py } => self.write_placement((cx, cy), (px, py), now),
+            // Planned for `SendInput` only: the absolute report cannot reach another monitor.
+            Plan::Desktop { .. } => {
+                if cfg!(debug_assertions) {
+                    unreachable!("an absolute move on another monitor planned for HID");
+                }
+                self.host
+                    .sendinput()
+                    .rel_failed("an absolute move on another monitor reached the HID path");
+                bail!("an absolute move on another monitor cannot go by HID")
             }
             Plan::Absolute {
                 px,
@@ -2118,7 +2447,11 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             }
         }
         // A drag's end right after its last `m`: the button comes up where the `m` put the cursor.
-        if matches!(press, Press::Button(_)) && self.wait_for_position(event, now) {
+        // A release refused by a placement that did not converge goes all the same: nothing may
+        // stay down.
+        if matches!(press, Press::Button(_))
+            && self.wait_for_position(event, now) == OrderWait::Queued
+        {
             return Ok(());
         }
         self.pressed_at.remove(&press);
@@ -2652,16 +2985,28 @@ impl FakerInputInjector {
         result
     }
 
+    /// The pixel of the HID placement on another monitor on its way, if one is
+    /// ([`HidRuntime::placement_target`]), under the router's lock.
+    fn placement_target(&self) -> Option<(i32, i32)> {
+        lock(&self.shared.rt).placement_target()
+    }
+
     /// One event, with where the typing worker may send what it queues ([`QueueGate`]): in
     /// game-only mode, game text and the input queued behind it go only while the game's window
     /// has the front.
-    pub(crate) fn inject_confined(&self, event: &InputMessage, gate: QueueGate) -> Result<()> {
+    pub(crate) fn inject_confined(
+        &self,
+        event: &InputMessage,
+        gate: QueueGate,
+        monitor: Option<Space>,
+    ) -> Result<()> {
         if matches!(event, InputMessage::ReleaseAll) {
             self.release_all();
             return Ok(());
         }
         let mut rt = lock(&self.shared.rt);
         rt.confine_to(gate);
+        rt.set_monitor(monitor);
         let changes = Self::changes(&rt);
         let result = rt.admit(event, Instant::now());
         if let Err(error) = &result {
@@ -2769,6 +3114,11 @@ struct HidSlot {
     /// Why the last wheel not marked `game` went by SendInput without the device, as said; a new
     /// reason (an elevated window took the front, game-only mode) is said again.
     wheel_noted: Option<&'static str>,
+    /// Where input was last mapped and by which path, as said at `info` ([`SessionInputBackend::note_target`]).
+    target_noted: Option<(Option<MonitorTarget>, &'static str)>,
+    /// When the target's line was last said, and the changes not said since (at most one a second).
+    target_said_at: Option<Instant>,
+    target_quiet: u32,
 }
 
 #[cfg(windows)]
@@ -2996,7 +3346,7 @@ impl SessionInputBackend {
     fn note_wheel_without_driver(&self, slot: &mut HidSlot, scope: &InputScope, now: Instant) {
         let (reason, foreground) = match scope {
             InputScope::Game(_) => (WHEEL_GAME_ONLY_NO_DRIVER, None),
-            InputScope::Desktop => {
+            InputScope::Desktop | InputScope::Monitor(_) => {
                 let elevation = self.fallback.foreground_elevation(now);
                 match Reach::of(elevation.as_ref(), false) {
                     Reach::ElevatedNoDriver => (WHEEL_ELEVATED_NO_DRIVER, elevation.map(|e| e.exe)),
@@ -3038,6 +3388,132 @@ impl SessionInputBackend {
         }
     }
 }
+
+#[cfg(windows)]
+impl SessionInputBackend {
+    /// One `info` line when where input maps changes — the primary, the game's window, or another
+    /// monitor (its number and rectangle) — with the path the pointer takes there: the driver's
+    /// absolute report or its relative placement, `SendInput` onto the primary or over the whole
+    /// virtual desktop. Nothing per event: the slot keeps what was said.
+    fn note_target(&self, slot: &mut HidSlot, scope: &InputScope) {
+        let monitor = match scope {
+            InputScope::Monitor(target) => Some(*target),
+            _ => None,
+        };
+        let path = match (scope, slot.backend.is_some()) {
+            (InputScope::Monitor(_), true) => {
+                "hid: relative reports closed on the cursor (sendinput where hid may not go)"
+            }
+            (InputScope::Monitor(_), false) => {
+                "sendinput: absolute events over the whole virtual desktop"
+            }
+            (InputScope::Game(_), _) => "the game's window (game-only mode)",
+            (InputScope::Desktop, true) => {
+                "hid: the absolute report (sendinput where hid may not go)"
+            }
+            (InputScope::Desktop, false) => "sendinput: absolute events onto the primary",
+        };
+        if slot.target_noted == Some((monitor, path)) {
+            return;
+        }
+        slot.target_noted = Some((monitor, path));
+        // Two sessions on different monitors take turns at the move rate: at most one line a
+        // second, with how many changes it did not say.
+        let now = Instant::now();
+        if slot
+            .target_said_at
+            .is_some_and(|at| now.saturating_duration_since(at) < SAY_EVERY)
+        {
+            slot.target_quiet = slot.target_quiet.saturating_add(1);
+            return;
+        }
+        slot.target_said_at = Some(now);
+        let unsaid = std::mem::take(&mut slot.target_quiet);
+        match monitor {
+            Some(target) => tracing::info!(
+                monitor = target.number,
+                rect = %target.rect,
+                path,
+                changes_unsaid = unsaid,
+                "input target: another monitor than the primary"
+            ),
+            None => tracing::info!(
+                path,
+                changes_unsaid = unsaid,
+                "input target: the primary monitor"
+            ),
+        }
+    }
+}
+
+/// A monitor target as the planner's screen.
+#[cfg(windows)]
+fn target_space(target: &MonitorTarget) -> Space {
+    let r = target.rect;
+    let size = |v: i64| i32::try_from(v).unwrap_or(0);
+    Space {
+        left: r.left,
+        top: r.top,
+        width: size(r.width()),
+        height: size(r.height()),
+    }
+}
+
+/// Input that lands where the pointer is: moves, presses and the wheel. Releases, keys and text go
+/// to whatever holds them or has the focus, wherever the pointer is.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn positional(event: &InputMessage) -> bool {
+    matches!(
+        event,
+        InputMessage::Move { .. }
+            | InputMessage::Rel { .. }
+            | InputMessage::Down { .. }
+            | InputMessage::Wheel { .. }
+    )
+}
+
+/// Whether an event onto the monitor `space` is refused because that monitor is gone: a positional
+/// one, when no monitor has that very rectangle now (`found`: the one at its centre, read only for
+/// a positional event). Checked for every event, whatever path it takes and whatever came before
+/// it: a press with no fresh `m` would otherwise land wherever Windows left the cursor.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn refused_off_monitor(
+    event: &InputMessage,
+    space: Space,
+    found: impl FnOnce() -> Option<Space>,
+) -> bool {
+    positional(event) && !super::monitor_still_there(space, found())
+}
+
+/// The monitor that holds the centre of `space` now, in physical pixels.
+#[cfg(windows)]
+fn monitor_at_centre(space: Space) -> Option<Space> {
+    let centre = (
+        (i64::from(space.left) + i64::from(space.width) / 2) as i32,
+        (i64::from(space.top) + i64::from(space.height) / 2) as i32,
+    );
+    crate::physical::monitor_at(centre.0, centre.1)
+        .and_then(|(l, t, r, b)| Space::from_edges(l, t, r, b))
+}
+
+/// A positional event onto a monitor that is gone: refused, said at `warn` (throttled).
+#[cfg(windows)]
+fn refuse_off_monitor(target: &MonitorTarget) -> Result<()> {
+    if let Some(suppressed) = MONITOR_GONE_WARN.should_warn() {
+        tracing::warn!(
+            monitor = target.number,
+            rect = %target.rect,
+            suppressed,
+            "input onto another monitor refused: no monitor has that rectangle now (unplugged or \
+             re-arranged); nothing moved or clicked"
+        );
+    }
+    bail!("the session's monitor is not on the desktop any more")
+}
+
+/// Positional input refused because the session's monitor is gone, throttled like [`WRITE_WARN`].
+#[cfg(windows)]
+static MONITOR_GONE_WARN: WarnThrottle = WarnThrottle::new();
 
 #[cfg(windows)]
 impl InputInjector for SessionInputBackend {
@@ -3098,10 +3574,15 @@ impl InputInjector for SessionInputBackend {
             |b| self.fallback.holds_button(b),
             |code| self.fallback.holds_key(code),
         );
-        // Where `m` and `r.x/y` point, and where the cursor is kept: the game's client area, or the
-        // primary monitor. A window not shown takes only releases, which need no space.
+        // Where `m` and `r.x/y` point, and where the cursor is kept: the game's client area, the
+        // primary monitor, or the session's active monitor when it is another one. A window not
+        // shown takes only releases, which need no space.
+        let monitor = match scope {
+            InputScope::Monitor(target) => Some(target_space(target)),
+            InputScope::Desktop | InputScope::Game(_) => None,
+        };
         match scope {
-            InputScope::Desktop => self.fallback.set_space(None, now),
+            InputScope::Desktop | InputScope::Monitor(_) => self.fallback.set_space(None, now),
             InputScope::Game(game) => {
                 if let Some(window) = game.window {
                     let c = window.client;
@@ -3110,15 +3591,27 @@ impl InputInjector for SessionInputBackend {
                 }
             }
         }
+        self.fallback.set_monitor(monitor);
+        self.note_target(&mut slot, scope);
+        // Before anything lands on another monitor: is it still there, with that rectangle? A move,
+        // a press or a wheel onto one that is gone (unplugged, re-arranged, before the session's
+        // places saw it) is refused — nothing is clicked elsewhere; releases, keys and text pass.
+        if let InputScope::Monitor(target) = scope {
+            let space = target_space(target);
+            if refused_off_monitor(event, space, || monitor_at_centre(space)) {
+                drop(slot);
+                return refuse_off_monitor(target);
+            }
+        }
         let gate = match scope {
-            InputScope::Desktop => QueueGate::Desktop,
+            InputScope::Desktop | InputScope::Monitor(_) => QueueGate::Desktop,
             InputScope::Game(game) => game
                 .window
                 .map_or(QueueGate::Closed, |window| QueueGate::Game(window.hwnd)),
         };
         match slot.backend.as_ref() {
             Some(backend) => {
-                let result = backend.inject_confined(event, gate);
+                let result = backend.inject_confined(event, gate, monitor);
                 // Through the driver, a press reaches an administrator's window as a physical one
                 // would (where the router sends it by `SendInput` instead — the secure desktop, IME
                 // text — the window in front is not what blocks it).
@@ -3239,10 +3732,15 @@ impl InputInjector for SessionInputBackend {
     }
 
     /// The process owning the foreground window, or the top-level window under the pixel a press
-    /// sent now would land on (the planner's target, as game-only mode's press check reads it) and
-    /// whether that top-level window never takes the front (`WS_EX_NOACTIVATE`): for the guard on
-    /// AFKLink's own windows (`afklink_core`'s `own_windows`). Window-manager reads only — no
-    /// lock but the planner's for the press target, nothing opened.
+    /// (or the wheel, or Mouse Keys) sent now acts at and whether that top-level window never takes
+    /// the front (`WS_EX_NOACTIVATE`): for the guard on AFKLink's own windows (`afklink_core`'s
+    /// `own_windows`). The cursor — where it is, or where a move of ours on its way puts it (the
+    /// planner's press target, as game-only mode's press check reads it) — for the wheel and Mouse
+    /// Keys; for a press, the pixel of the HID placement it waits for when one is on its way (it
+    /// lands there or not at all), else the same. Window-manager reads; for the placement the slot's
+    /// lock, held while the router's is taken (hid → rt, the order `inject_scoped` takes them), both
+    /// let go before the planner's is taken for the press target; never across a wait; nothing
+    /// opened.
     fn window_owner(&self, target: WindowTarget) -> Option<WindowOwner> {
         let mut host = SystemGuard {
             fallback: &self.fallback,
@@ -3255,8 +3753,19 @@ impl InputInjector for SessionInputBackend {
                 0 => (0, false, 0),
                 window => (host.window_pid(window), false, window),
             },
-            WindowTarget::UnderPress => {
-                let (x, y) = host.press_target()?;
+            WindowTarget::UnderCursor | WindowTarget::UnderPress => {
+                let placing = if target == WindowTarget::UnderPress {
+                    let slot = lock(&self.hid);
+                    slot.backend
+                        .as_ref()
+                        .and_then(FakerInputInjector::placement_target)
+                } else {
+                    None
+                };
+                let (x, y) = match placing {
+                    Some(pixel) => pixel,
+                    None => host.press_target()?,
+                };
                 match host.window_at(x, y) {
                     // The top-level window's process: WebView2 draws our windows' content in a
                     // child window of its own process, and that child is ours.
@@ -3378,6 +3887,11 @@ impl InputInjector for SessionInputBackend {
             }
             None => tracing::debug!(backend = "sendinput", "last input session ended"),
         }
+    }
+
+    /// Either path moves the real pointer by relative counts, which Windows accelerates alike.
+    fn hold_pointer_precision(&self) -> Option<afklink_core::pointer_precision::PrecisionGuard> {
+        Some(crate::pointer_precision::process_hold().acquire())
     }
 }
 

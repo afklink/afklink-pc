@@ -12,7 +12,9 @@ use anyhow::Result;
 use crate::game_input::InputScopeSource;
 use crate::own_windows::{Admit, OwnWindowGuard};
 use crate::owner_hotkeys::HotkeyGuard;
-use crate::traits::{InputInjector, InputScope};
+use crate::places::InputTarget;
+use crate::pointer_precision::PrecisionGuard;
+use crate::traits::{GameScope, InputInjector, InputScope};
 
 /// Transfer a potentially blocking driver operation off a Tokio worker, including gate waits.
 /// Synchronous callers and current-thread mock runtimes execute directly.
@@ -137,6 +139,11 @@ pub(crate) struct InputSession {
     /// The owner's hotkeys are not pressed through this session (`crate::owner_hotkeys`); `None`:
     /// none are bound in this process (the CLI, the tests' sessions).
     hotkeys: Option<Arc<HotkeyGuard>>,
+    /// This session's share of the pointer-precision hold (`crate::pointer_precision`): taken when
+    /// its input opens, dropped once it can inject no more ([`Self::close_gate`], right after its
+    /// refusal, before anything that may wait on the driver) — or, on any other exit, dropped with
+    /// the session.
+    precision: Mutex<Option<PrecisionGuard>>,
 }
 
 impl InputSession {
@@ -157,8 +164,14 @@ impl InputSession {
 
     fn build(injector: Arc<dyn InputInjector>, scope: Option<Arc<InputScopeSource>>) -> Self {
         // `begin_session` opens the OS device on the first session (driver enumeration and a HID
-        // handle open), which is blocking driver work, so it goes off the async worker.
-        blocking(|| injector.begin_session());
+        // handle open), which is blocking driver work, so it goes off the async worker. So does the
+        // pointer-precision hold's take (a registry read, a marker file, one system call) — first,
+        // so the planner's first settings read in `begin_session` sees the setting it will work with.
+        let precision = blocking(|| {
+            let precision = injector.hold_pointer_precision();
+            injector.begin_session();
+            precision
+        });
         Self {
             injector,
             refused: AtomicBool::new(false),
@@ -173,6 +186,7 @@ impl InputSession {
             scope,
             own: None,
             hotkeys: None,
+            precision: Mutex::new(precision),
         }
     }
 
@@ -384,7 +398,38 @@ impl InputSession {
 
     /// False means teardown won the gate (or the session is refused); the queued event must not be
     /// acknowledged.
+    #[cfg(test)]
     pub(crate) fn inject(&self, event: &InputMessage) -> Result<bool> {
+        self.inject_to(event, InputTarget::Desktop)
+    }
+
+    /// The scope one event is handed over with: the session's scope now (game-only mode's first,
+    /// then its place's: `crate::game_input::InputScopeSource::scope`), with what the event was
+    /// admitted for (`admitted`, read with the switch's gate: `crate::places::PlacesCell::
+    /// input_target`) — the active monitor when it is not the primary; and an event admitted for a
+    /// game's window whose scope is no game scope any more (the place moved since) gets one that
+    /// passes nothing but releases, never the desktop. Else the desktop as always.
+    fn scope_for(&self, admitted: InputTarget) -> InputScope {
+        let scope = self
+            .scope
+            .as_ref()
+            .map_or(InputScope::Desktop, |scope| scope.scope());
+        match (scope, admitted) {
+            (InputScope::Desktop, InputTarget::Monitor(target)) => InputScope::Monitor(target),
+            (
+                InputScope::Desktop | InputScope::Monitor(_),
+                InputTarget::Window | InputTarget::Discard,
+            ) => InputScope::Game(GameScope {
+                state: afklink_protocol::GameWindowState::Absent,
+                window: None,
+            }),
+            (scope, _) => scope,
+        }
+    }
+
+    /// [`Self::inject`] with what the event's own admission read (`admitted`): the session's active
+    /// place when it is a monitor other than the primary, or a game's window.
+    pub(crate) fn inject_to(&self, event: &InputMessage, admitted: InputTarget) -> Result<bool> {
         if self.is_refused() {
             tracing::debug!("queued input discarded: its session is refused (its end is decided)");
             return Ok(false);
@@ -397,10 +442,7 @@ impl InputSession {
                 return Ok(false);
             }
             // Read per event: the owner's switch and the game's window take effect at once.
-            let scope = self
-                .scope
-                .as_ref()
-                .map_or(InputScope::Desktop, |scope| scope.scope());
+            let scope = self.scope_for(admitted);
             let may_hold = self.injector.press_may_hold(event, &scope);
             if state.pressed.over_cap(event, may_hold) {
                 // A flood is a hot path: the first refusal of a session is warned, the rest are
@@ -460,10 +502,16 @@ impl InputSession {
     /// The first half of [`Self::close`]: the gate closes — no event of this session is injected
     /// once this returns — and what the session holds is released. True when this call closed it;
     /// its injector session is then still open, for [`Self::end_injector_session`]. False when the
-    /// gate was already closed (by another close: that one ends the injector session).
+    /// gate was already closed (by another close: that one ends the injector session). Every
+    /// session's teardown comes here first: the session's share of the pointer-precision hold ends
+    /// at its start.
     pub(crate) fn close_gate(&self) -> bool {
         self.refuse("its gate closes");
         blocking(|| {
+            // Refused: its input is over. The share goes before the gate's lock and the driver's
+            // release, either of which may wait on a stuck driver.
+            let share = crate::sync::lock(&self.precision).take();
+            drop(share);
             let mut state = self.state();
             if !self.is_open() {
                 tracing::debug!("input session gate already closed");
@@ -998,6 +1046,130 @@ mod tests {
         );
     }
 
+    /// Each session with input takes one share of the pointer-precision hold when its input opens
+    /// and gives it back once when it ends — or when it is dropped without an end (a panic); an
+    /// injector that moves no real pointer takes none.
+    #[test]
+    fn each_session_with_input_holds_pointer_precision_once_from_open_to_end() {
+        use crate::pointer_precision::tests::{calls, rig, FakePc, ON};
+        use crate::pointer_precision::{PointerPrecisionHold, PrecisionGuard};
+        /// `share`: whether it moves a real pointer (takes a share); the live value its
+        /// `begin_session` saw — when the planner's first settings read happens.
+        struct Pointer {
+            hold: Arc<PointerPrecisionHold>,
+            pc: FakePc,
+            share: bool,
+            seen_at_begin: Mutex<Vec<[i32; 3]>>,
+        }
+        impl InputInjector for Pointer {
+            fn inject(&self, _: &InputMessage) -> Result<()> {
+                Ok(())
+            }
+            fn begin_session(&self) {
+                let live = crate::sync::lock(&self.pc).live;
+                self.seen_at_begin.lock().unwrap().push(live);
+            }
+            fn release_all(&self) {}
+            fn hold_pointer_precision(&self) -> Option<PrecisionGuard> {
+                self.share.then(|| self.hold.acquire())
+            }
+        }
+        let (hold, pc) = rig(ON);
+        let pointer = |share| {
+            Arc::new(Pointer {
+                hold: hold.clone(),
+                pc: pc.clone(),
+                share,
+                seen_at_begin: Mutex::new(Vec::new()),
+            })
+        };
+        let injector = pointer(true);
+        let first = InputSession::new(injector.clone());
+        assert_eq!(calls(&pc), ["stored", "write_marker", "set_live [0, 0, 0]"]);
+        assert_eq!(
+            *injector.seen_at_begin.lock().unwrap(),
+            [[0, 0, 0]],
+            "switched off before the injector's session (the planner's first read) begins"
+        );
+        let second = InputSession::new(injector.clone());
+        first.inject(&key()).unwrap();
+        first.close();
+        first.close();
+        drop(first);
+        assert!(calls(&pc).is_empty(), "the second session still holds");
+        second.close();
+        assert_eq!(
+            calls(&pc),
+            ["stored", "set_live [6, 10, 1]", "delete_marker"]
+        );
+        drop(second);
+        assert!(calls(&pc).is_empty(), "given back once");
+
+        // A session whose task ended without its close: dropped, it gives its share back.
+        let abandoned = InputSession::new(injector.clone());
+        assert_eq!(calls(&pc).len(), 3);
+        drop(abandoned);
+        assert_eq!(
+            calls(&pc),
+            ["stored", "set_live [6, 10, 1]", "delete_marker"]
+        );
+
+        // No real pointer (the bench's no-op, a media-only session): the same PC, no share taken.
+        let plain = InputSession::new(pointer(false));
+        plain.inject(&key()).unwrap();
+        plain.close();
+        assert!(calls(&pc).is_empty(), "nothing asked of the PC");
+        assert_eq!(crate::sync::lock(&pc).live, ON);
+    }
+
+    /// The share ends as the session's teardown begins, even while the injector's end of the
+    /// session never returns (a driver stuck in its release).
+    #[test]
+    fn the_pointer_precision_share_ends_before_a_stuck_injector_end() {
+        use crate::pointer_precision::tests::{calls, rig, ON};
+        use crate::pointer_precision::{PointerPrecisionHold, PrecisionGuard};
+        struct Stuck {
+            hold: Arc<PointerPrecisionHold>,
+            entered: Barrier,
+            resume: Barrier,
+        }
+        impl InputInjector for Stuck {
+            fn inject(&self, _: &InputMessage) -> Result<()> {
+                Ok(())
+            }
+            fn release_all(&self) {}
+            fn end_session(&self) {
+                self.entered.wait();
+                self.resume.wait();
+            }
+            fn hold_pointer_precision(&self) -> Option<PrecisionGuard> {
+                Some(self.hold.acquire())
+            }
+        }
+        let (hold, pc) = rig(ON);
+        let injector = Arc::new(Stuck {
+            hold,
+            entered: Barrier::new(2),
+            resume: Barrier::new(2),
+        });
+        let session = Arc::new(InputSession::new(injector.clone()));
+        calls(&pc);
+        let closing = {
+            let session = session.clone();
+            std::thread::spawn(move || session.close())
+        };
+        injector.entered.wait();
+        assert_eq!(
+            calls(&pc),
+            ["stored", "set_live [6, 10, 1]", "delete_marker"],
+            "given back while the injector's end is still stuck"
+        );
+        injector.resume.wait();
+        closing.join().unwrap();
+        drop(session);
+        assert!(calls(&pc).is_empty(), "given back once");
+    }
+
     struct BlockingInjector {
         entered: Barrier,
         resume: Barrier,
@@ -1075,6 +1247,7 @@ mod tests {
         let scope = Arc::new(InputScopeSource::new(
             modes.clone(),
             Arc::new(GameStatus::new()),
+            Arc::new(crate::places::PlacesCell::disabled("s")),
         ));
         let recorder = Arc::new(Recorder::default());
         let session = InputSession::with_scope(recorder.clone(), scope);
@@ -1241,6 +1414,7 @@ mod tests {
         let scope = Arc::new(InputScopeSource::new(
             modes.clone(),
             Arc::new(GameStatus::new()),
+            Arc::new(crate::places::PlacesCell::disabled("s")),
         ));
         let recorder = Arc::new(Recorder::default());
         let session = InputSession::with_scope(recorder.clone(), scope);
@@ -1340,7 +1514,11 @@ mod tests {
         let modes = Arc::new(CaptureModeCell::new(CaptureMode::GameWindow {
             binding: Some(GameBinding::new(r"C:\Game\Game.exe", "GameWindow")),
         }));
-        let scope = Arc::new(InputScopeSource::new(modes, Arc::new(GameStatus::new())));
+        let scope = Arc::new(InputScopeSource::new(
+            modes,
+            Arc::new(GameStatus::new()),
+            Arc::new(crate::places::PlacesCell::disabled("s")),
+        ));
         let injector = Arc::new(Confining::default());
         let session = InputSession::with_scope(injector.clone(), scope);
         session.inject(&key()).unwrap();
@@ -1352,6 +1530,89 @@ mod tests {
             ["-2", "0KeyW"],
             "both released all the same"
         );
+    }
+
+    /// The scope each event is handed over with: the desktop without a monitor; the monitor the
+    /// event's admission read when it is not the primary; and game-only mode's whatever the places
+    /// said — a stale monitor never escapes the game's confinement. An injector that cannot map onto
+    /// a monitor (the trait's default) lets only releases through there, and says no press can hold.
+    #[test]
+    fn the_scope_is_the_events_monitor_and_game_scope_always_wins() {
+        use crate::game::{CaptureMode, CaptureModeCell, GameBinding, GameStatus, ScreenRect};
+        use crate::traits::MonitorTarget;
+        #[derive(Default)]
+        struct Scopes(Mutex<Vec<String>>);
+        impl InputInjector for Scopes {
+            fn inject(&self, _: &InputMessage) -> Result<()> {
+                Ok(())
+            }
+            fn release_all(&self) {}
+            fn inject_scoped(&self, _: &InputMessage, scope: &InputScope) -> Result<()> {
+                let s = match scope {
+                    InputScope::Desktop => "desktop".to_string(),
+                    InputScope::Monitor(t) => format!("monitor {} {}", t.number, t.rect),
+                    InputScope::Game(_) => "game".to_string(),
+                };
+                self.0.lock().unwrap().push(s);
+                Ok(())
+            }
+        }
+        let left = MonitorTarget {
+            number: 2,
+            rect: ScreenRect {
+                left: -2560,
+                top: 0,
+                right: 0,
+                bottom: 1440,
+            },
+        };
+        let modes = Arc::new(CaptureModeCell::new(CaptureMode::Monitor));
+        let source = Arc::new(InputScopeSource::new(
+            modes.clone(),
+            Arc::new(GameStatus::new()),
+            Arc::new(crate::places::PlacesCell::disabled("s")),
+        ));
+        let injector = Arc::new(Scopes::default());
+        let session = InputSession::with_scope(injector.clone(), source);
+        let m = InputMessage::Move { x: 0.5, y: 0.5 };
+        session.inject_to(&m, InputTarget::Desktop).unwrap();
+        session.inject_to(&m, InputTarget::Monitor(left)).unwrap();
+        modes.set(
+            CaptureMode::GameWindow {
+                binding: Some(GameBinding::new(r"C:\Game\Game.exe", "GameWindow")),
+            },
+            "test: game-only on",
+        );
+        session.inject_to(&m, InputTarget::Monitor(left)).unwrap();
+        assert_eq!(
+            *injector.0.lock().unwrap(),
+            ["desktop", "monitor 2 [-2560,0,0,1440]", "game"]
+        );
+
+        // The trait's default on a monitor: releases only, and no press holds.
+        #[derive(Default)]
+        struct Plain(Log);
+        impl InputInjector for Plain {
+            fn inject(&self, event: &InputMessage) -> Result<()> {
+                self.0.push(event);
+                Ok(())
+            }
+            fn release_all(&self) {}
+        }
+        let plain = Arc::new(Plain::default());
+        let session = InputSession::new(plain.clone());
+        session
+            .inject_to(&key(), InputTarget::Monitor(left))
+            .unwrap();
+        session
+            .inject_to(&InputMessage::Down { b: 0 }, InputTarget::Monitor(left))
+            .unwrap();
+        session
+            .inject_to(&InputMessage::Up { b: 0 }, InputTarget::Monitor(left))
+            .unwrap();
+        assert_eq!(plain.0.take(), ["-0"], "only the release went");
+        assert!(!plain.press_may_hold(&key(), &InputScope::Monitor(left)));
+        assert!(plain.press_may_hold(&key(), &InputScope::Desktop));
     }
 
     /// Two codes the PC has as one key (Enter and NumpadEnter share VK_RETURN): down one, down the

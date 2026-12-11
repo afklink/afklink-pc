@@ -1,6 +1,7 @@
 //! Screen capture via Windows.Graphics.Capture (the `windows-capture` crate).
 //!
-//! Captures the primary monitor, or one game window, in the user's own session (no SYSTEM
+//! Captures one monitor (the primary unless another is chosen), or one game window, in the user's
+//! own session (no SYSTEM
 //! service). Frames are delivered as BGRA8 (tightly packed) to a channel. A DXGI Desktop
 //! Duplication implementation (dirty rects, secure desktop) would fit behind the same
 //! [`Capturer`] trait.
@@ -8,13 +9,20 @@
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
-use afklink_core::game::{GameCaptureRequest, GameCapturer};
+use afklink_core::game::{GameCaptureRequest, GameCapturer, WindowSource};
+use afklink_core::places::{MonitorChoice, MonitorFacts, MonitorLister};
 use afklink_core::quality::QualityTarget;
 use afklink_core::traits::Capturer;
 use afklink_core::types::Frame;
 use anyhow::Result;
 
 pub mod pace;
+
+/// The monitors of this PC with a stable id each, and the choice of the monitor a capture starts
+/// on. See the module.
+pub mod monitors;
+
+pub use monitors::{CaptureTarget, CapturedMonitor, MonitorId, MonitorInfo};
 
 /// The WGC session's optional properties (cursor, border, secondary windows): each set only where
 /// this Windows has it, so a property Windows 10 lacks never stops a capture. Every WGC start goes
@@ -61,6 +69,19 @@ pub fn game_capturer(request: &GameCaptureRequest) -> Box<dyn Capturer> {
     }
 }
 
+/// The window list the PC-wide window table is refreshed with (`afklink_core::game::WindowTable`,
+/// only where places are on): the Win32 one; elsewhere than Windows none can be read.
+pub fn window_source() -> Box<dyn WindowSource> {
+    #[cfg(windows)]
+    {
+        Box::new(game::Win32Windows::new())
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(unsupported::NoWindows)
+    }
+}
+
 /// Elsewhere than Windows there is no window to find: the game is absent, the frames black.
 #[cfg(not(windows))]
 mod unsupported {
@@ -73,6 +94,12 @@ mod unsupported {
 
     impl WindowSource for NoWindows {
         fn windows(&mut self, _binding: &GameBinding) -> Result<Vec<WindowInfo>, String> {
+            Err("window capture is only available on Windows".into())
+        }
+        fn windows_of(
+            &mut self,
+            _bindings: &[GameBinding],
+        ) -> Result<afklink_core::game::TableRead, String> {
             Err("window capture is only available on Windows".into())
         }
         fn geometry(&mut self, _hwnd: usize) -> Result<WindowGeometry, String> {
@@ -89,29 +116,118 @@ mod unsupported {
     }
 }
 
+/// The capturer of the monitor a session chose (`afklink_core::places`), its ids keyed by `salt`.
+/// The primary is captured exactly as before monitors could be chosen ([`WgcCapturer::new`]: no
+/// list read); a chosen monitor through [`WgcCapturer::with_target`], which falls back to the
+/// primary when it is not connected at the start and says so ([`Capturer::fell_back`]).
+///
+/// # Errors
+/// The chosen id is not a monitor id (it came from this crate's own list, so this does not happen;
+/// refused rather than captured as something else).
+pub fn monitor_capturer(choice: &MonitorChoice, salt: &[u8]) -> Result<WgcCapturer> {
+    match choice {
+        MonitorChoice::Primary => Ok(WgcCapturer::new()),
+        MonitorChoice::Monitor(id) => match MonitorId::parse(id) {
+            Some(id) => Ok(WgcCapturer::with_target(
+                CaptureTarget::Monitor(id),
+                salt.to_vec(),
+            )),
+            None => Err(anyhow::anyhow!("not a monitor id: {id:?}")),
+        },
+    }
+}
+
+/// This PC's monitors for the sessions' places (`afklink_core::places`), ids keyed by `salt`: what
+/// [`monitors::enumerate`] reads, without the names. Blocking, as it is: call it on a thread of its
+/// own, never on an async worker and never under a lock another thread waits on.
+pub fn monitor_lister(salt: Vec<u8>) -> MonitorLister {
+    Arc::new(move || {
+        Ok(monitors::enumerate(&salt)?
+            .into_iter()
+            .map(|m| MonitorFacts {
+                id: m.id.as_str().to_string(),
+                id_stable: m.id_stable,
+                number: m.number,
+                x: m.rect.left,
+                y: m.rect.top,
+                w: m.rect.width(),
+                h: m.rect.height(),
+                primary: m.primary,
+            })
+            .collect())
+    })
+}
+
 /// Hand-run probes for the "game window only" mode: ignored tests, built only into this crate's
 /// test binary. See `probe/mod.rs`.
 #[cfg(all(test, windows))]
 mod probe;
 
-/// Windows.Graphics.Capture-backed capturer.
+/// Windows.Graphics.Capture-backed capturer of one monitor.
 ///
 /// Frames are delivered already scaled to fit `(max_w, max_h)`. That is deliberate and is where
 /// the scale belongs: capture and encode run on separate threads, so the pipeline runs at the
 /// speed of the slower one, and doing the scale here both balances the two and removes a copy
 /// of the full-resolution frame. See `wgc::Handler` for the measurements.
+///
+/// [`WgcCapturer::new`] captures the primary monitor, as every capture did before monitors could be
+/// chosen. [`WgcCapturer::with_target`] captures a chosen one, falling back to the primary when it is
+/// not connected at the start ([`CapturedMonitor::fell_back`]). `start` is blocking (the monitor
+/// list and the WGC start, tens of ms): call it on a thread of its own, never on an async worker.
 pub struct WgcCapturer {
+    target: CaptureTarget,
+    /// The key of the monitor ids; `None` for [`WgcCapturer::new`], which never reads ids.
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "read by the Windows capture start")
+    )]
+    salt: Option<Vec<u8>>,
+    /// What the last start captures; `None` before a start and after `stop`.
+    captured: Option<CapturedMonitor>,
     #[cfg(windows)]
     control: Option<wgc::Control>,
 }
 
 impl WgcCapturer {
+    /// A capturer of the primary monitor.
     #[must_use]
     pub fn new() -> Self {
         WgcCapturer {
+            target: CaptureTarget::Primary,
+            salt: None,
+            captured: None,
             #[cfg(windows)]
             control: None,
         }
+    }
+
+    /// A capturer of `target`, the monitor ids keyed by `salt` (see [`monitors::enumerate`]).
+    ///
+    /// Its `start` reads the monitor list, whose display-configuration calls have no timeout and can
+    /// block for as long as a display mode change takes: start it on a thread of its own, and do not
+    /// hold a lock another thread waits on meanwhile.
+    #[must_use]
+    pub fn with_target(target: CaptureTarget, salt: Vec<u8>) -> Self {
+        WgcCapturer {
+            target,
+            salt: Some(salt),
+            captured: None,
+            #[cfg(windows)]
+            control: None,
+        }
+    }
+
+    /// What this capturer was asked to capture.
+    #[must_use]
+    pub fn target(&self) -> &CaptureTarget {
+        &self.target
+    }
+
+    /// What the last start captures (monitor and whether it fell back); `None` before a start and
+    /// after `stop`. A capture that ended by itself (`check` errs) keeps it, naming what closed.
+    #[must_use]
+    pub fn captured(&self) -> Option<&CapturedMonitor> {
+        self.captured.as_ref()
     }
 }
 
@@ -125,8 +241,10 @@ impl Capturer for WgcCapturer {
     fn start(&mut self, sink: Sender<Frame>, target: Arc<QualityTarget>) -> Result<()> {
         #[cfg(windows)]
         {
-            let control = wgc::start(sink, target)?;
+            let chosen = wgc::choose(&self.target, self.salt.as_deref())?;
+            let control = wgc::start(sink, target, &chosen)?;
             self.control = Some(control);
+            self.captured = Some(chosen.captured);
             Ok(())
         }
         #[cfg(not(windows))]
@@ -143,6 +261,16 @@ impl Capturer for WgcCapturer {
                 wgc::stop(control);
             }
         }
+        self.captured = None;
+    }
+
+    /// The last start captures the primary because the chosen monitor was not connected; `true`
+    /// when that came from the monitor list it read (the monitor is not in it).
+    fn fell_back(&self) -> Option<bool> {
+        self.captured
+            .as_ref()
+            .filter(|c| c.fell_back)
+            .map(|c| c.monitor.is_some())
     }
 
     /// Whether the WGC thread is still running. See [`Capturer::check`].

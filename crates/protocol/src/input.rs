@@ -334,6 +334,21 @@ pub enum InputMessage {
     /// `malformed` rather than lost. Never logged: a clipboard can hold a password.
     #[serde(rename = "cb_set")]
     ClipboardSet(crate::clipboard::ClipboardChunk),
+    /// Switch to the place `id` (`placeSelectSchema`; the rules are in [`crate::places`]). `s` is the
+    /// viewer's own sequence number for this select, from 1 in a session; the agent's `pl` that
+    /// answers it carries it as `re`. Sent only after a heartbeat in this session said `pl`, and
+    /// after the viewer's `ra`. Not input: the session's places decide (`afklink_core::places`).
+    /// [`Self::parse`] refuses an id outside the place id pattern and an `s` of 0.
+    #[serde(rename = "pls")]
+    PlaceSelect { id: String, s: u32 },
+    /// Send the current `pl` again (`placesQuerySchema`). Same gate as `pls`. Not input either.
+    #[serde(rename = "plq")]
+    PlacesQuery,
+    /// Send the PC's other windows (`windowListQuerySchema`): answered by a `wl` with `s` as its
+    /// `re`. Sent only while the viewer's `pl` says `wl`. Not input either; [`Self::parse`] refuses
+    /// an `s` of 0.
+    #[serde(rename = "wlq")]
+    WindowListQuery { s: u32 },
 }
 
 /// The viewer's decoder and video element, as it reports them once a second.
@@ -530,6 +545,9 @@ impl InputMessage {
             Self::Quality { .. } | Self::Visibility { .. } => true,
             // Clipboard sync: a setting, and a chunk whose loss corrupts the text.
             Self::ClipboardSync { .. } | Self::ClipboardSet(_) => true,
+            // Places: a request the viewer waits on with its input off; a lost one leaves it
+            // waiting for a switch that never comes, or for a list that never comes.
+            Self::PlaceSelect { .. } | Self::PlacesQuery | Self::WindowListQuery { .. } => true,
             // Samples. The next one is along in a moment and supersedes this one.
             Self::Move { .. }
             | Self::Rel { .. }
@@ -560,6 +578,20 @@ impl InputMessage {
     /// 0 or 1, and its `code` and `key` at most [`KEY_FIELD_MAX_UNITS`] each (`keySchema`): the
     /// agent keeps what a session holds by them, so their size is the contract's, not the sender's.
     pub fn validate(&self) -> Result<(), &'static str> {
+        // A select names a place by an id of the contract's pattern and carries the viewer's
+        // sequence number from 1 (`placeSelectSchema`): anything else is not a select the agent
+        // could answer, and is refused whole before it reaches the session's places.
+        if let Self::PlaceSelect { id, s } = self {
+            if !crate::places::is_place_id(id) {
+                return Err("pls: id is 1..64 of [A-Za-z0-9_-]");
+            }
+            if *s == 0 {
+                return Err("pls: s is at least 1");
+            }
+        }
+        if let Self::WindowListQuery { s: 0 } = self {
+            return Err("wlq: s is at least 1");
+        }
         if let Self::Key { d, code, key, .. } = self {
             if *d > 1 {
                 return Err("k: d is 1 (down) or 0 (up)");
@@ -1122,6 +1154,56 @@ mod tests {
         assert!(k(&emoji, None).is_err());
         assert!(InputMessage::parse(r#"{"t":"k","d":0,"code":"KeyA"}"#).is_ok());
         assert!(InputMessage::parse(r#"{"t":"k","d":2,"code":"KeyA"}"#).is_err());
+    }
+
+    /// A select names a place by an id of the contract's pattern and numbers itself from 1; a query
+    /// carries nothing. Both ride the reliable channel and must arrive. Anything else is refused whole.
+    #[test]
+    fn place_select_and_query_parse_strictly() {
+        assert_eq!(
+            InputMessage::parse(r#"{"t":"pls","id":"mon-7d31c0a2","s":3}"#).unwrap(),
+            InputMessage::PlaceSelect {
+                id: "mon-7d31c0a2".into(),
+                s: 3
+            }
+        );
+        assert_eq!(
+            InputMessage::parse(r#"{"t":"plq"}"#).unwrap(),
+            InputMessage::PlacesQuery
+        );
+        assert_eq!(
+            InputMessage::parse(r#"{"t":"wlq","s":2}"#).unwrap(),
+            InputMessage::WindowListQuery { s: 2 }
+        );
+        assert!(InputMessage::parse(r#"{"t":"wlq","s":0}"#).is_err());
+        assert!(InputMessage::parse(r#"{"t":"wlq"}"#).is_err());
+        let long = format!(r#"{{"t":"pls","id":"{}","s":1}}"#, "a".repeat(65));
+        for bad in [
+            r#"{"t":"pls","id":"mon-1","s":0}"#,
+            r#"{"t":"pls","id":"mon-1","s":-1}"#,
+            r#"{"t":"pls","id":"mon-1","s":4294967296}"#,
+            r#"{"t":"pls","id":"mon-1","s":1.5}"#,
+            r#"{"t":"pls","id":"","s":1}"#,
+            r#"{"t":"pls","id":"mon 1","s":1}"#,
+            r#"{"t":"pls","id":"../mon","s":1}"#,
+            r#"{"t":"pls","id":"монитор","s":1}"#,
+            r#"{"t":"pls","id":7,"s":1}"#,
+            r#"{"t":"pls","s":1}"#,
+            r#"{"t":"pls","id":"mon-1"}"#,
+            long.as_str(),
+        ] {
+            assert!(InputMessage::parse(bad).is_err(), "accepted {bad}");
+        }
+        for m in [
+            InputMessage::PlaceSelect {
+                id: "a".into(),
+                s: 1,
+            },
+            InputMessage::PlacesQuery,
+        ] {
+            assert_eq!(m.channel().label(), CHANNEL_INPUT, "{m:?}");
+            assert!(m.must_arrive(), "{m:?}");
+        }
     }
 
     /// Both ride the reliable channel, and neither is required: a lost report is one sample, a lost

@@ -32,8 +32,9 @@ use std::time::{Duration, Instant};
 
 use afklink_core::game::{
     client_crop, Admit, CaptureGeometry, ClientCrop, Crop, CropRefusal, DpiAwareness, GameBinding,
-    GateSend, OwnRects, Retained, ScreenRect, WindowCapture, WindowCaptureBackend,
-    WindowCaptureContext, WindowDpi, WindowGeometry, WindowInfo, WindowSource,
+    GateSend, OtherWindow, OtherWindows, OwnRects, Retained, ScreenRect, TableRead, WindowCapture,
+    WindowCaptureBackend, WindowCaptureContext, WindowDpi, WindowGeometry, WindowInfo,
+    WindowSource,
 };
 use afklink_core::scale::Scaler;
 use afklink_core::sync::lock;
@@ -41,7 +42,7 @@ use afklink_core::types::Frame;
 use windows::core::{BOOL, PWSTR};
 use windows::Graphics::Capture::GraphicsCaptureItem;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_FILES, HANDLE, HWND, LPARAM, POINT, RECT,
+    CloseHandle, ERROR_NO_MORE_FILES, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -51,8 +52,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::HiDpi::GetThreadDpiAwarenessContext;
@@ -63,9 +64,9 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetClientRect, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER,
-    WS_EX_TOOLWINDOW,
+    EnumWindows, GetClassNameW, GetClientRect, GetWindow, GetWindowLongW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    GWL_EXSTYLE, GW_OWNER, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
 };
 use windows_capture::capture::{CaptureControl, Context as WgcContext, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame as WgcFrame;
@@ -722,6 +723,20 @@ fn exe_path(pid: u32) -> Result<String, String> {
     Ok(String::from_utf16_lossy(&buffer[..len as usize]))
 }
 
+/// When a process started (FILETIME units), through a handle opened for
+/// `PROCESS_QUERY_LIMITED_INFORMATION` only and closed before this returns.
+fn start_time(pid: u32) -> Result<u64, String> {
+    // SAFETY: a plain call; the handle is owned below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .map_err(|e| format!("OpenProcess(QUERY_LIMITED_INFORMATION): {}", error_text(&e)))?;
+    let process = Owned(process);
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the four out-structures are live for the call.
+    unsafe { GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user) }
+        .map_err(|e| format!("GetProcessTimes: {}", error_text(&e)))?;
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
 /* ── The finder's window list ──────────────────────────────────────────────────────────────── */
 
 /// The window list the finder reads, on the game capture's thread.
@@ -766,6 +781,82 @@ impl Win32Windows {
             })
             .clone()
     }
+
+    /// The windows of `bindings`' classes and of the processes named like their exes. `table`:
+    /// for the window table — no title read, the process start time read once per process, those
+    /// processes listed (pid, exe file name); the caller sets the DPI context.
+    fn read(&mut self, bindings: &[GameBinding], table: bool) -> Result<TableRead, String> {
+        if !table && !self.dpi_ready {
+            per_monitor_dpi_for_this_thread("game finder");
+            self.dpi_ready = true;
+        }
+        let exe_files: HashSet<String> = bindings
+            .iter()
+            .map(|b| b.exe_file_name().to_lowercase())
+            .collect();
+        let names = process_names()?;
+        let named_like: HashSet<u32> = names
+            .iter()
+            .filter(|(_, name)| exe_files.contains(&name.to_lowercase()))
+            .map(|(pid, _)| *pid)
+            .collect();
+        // A process that is gone takes its path with it (a pid can be reused).
+        self.paths.retain(|pid, _| named_like.contains(pid));
+
+        let mut starts: HashMap<u32, Option<u64>> = HashMap::new();
+        let mut out = Vec::new();
+        for hwnd in top_level_windows()? {
+            let pid = window_pid(hwnd);
+            if pid == 0 || pid == self.own_pid {
+                continue;
+            }
+            let class = class_name(hwnd);
+            let exe_like = named_like.contains(&pid);
+            if !exe_like && !bindings.iter().any(|b| b.class_matches(&class)) {
+                continue;
+            }
+            let exe_path = exe_like.then(|| self.path_of(pid));
+            let h = hwnd_of(hwnd);
+            out.push(WindowInfo {
+                hwnd,
+                pid,
+                class,
+                title: if table { String::new() } else { title(hwnd) },
+                exe_name: names.get(&pid).cloned().unwrap_or_default(),
+                exe_path,
+                // SAFETY: plain calls; a gone window reads false.
+                visible: unsafe { IsWindowVisible(h) }.as_bool(),
+                // SAFETY: as above.
+                minimized: unsafe { IsIconic(h) }.as_bool(),
+                cloaked: cloaked(hwnd),
+                area: area(drawn_bounds(hwnd)),
+                // A start time that cannot be read ranks the window last.
+                started: (table && exe_like)
+                    .then(|| {
+                        *starts.entry(pid).or_insert_with(|| {
+                            start_time(pid)
+                                .map_err(|e| {
+                                    tracing::trace!(pid, "window table: no start time: {e}")
+                                })
+                                .ok()
+                        })
+                    })
+                    .flatten(),
+            });
+        }
+        let processes = if table {
+            named_like
+                .iter()
+                .map(|&pid| (pid, names[&pid].clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(TableRead {
+            windows: out,
+            processes,
+        })
+    }
 }
 
 impl Default for Win32Windows {
@@ -776,53 +867,77 @@ impl Default for Win32Windows {
 
 impl WindowSource for Win32Windows {
     fn windows(&mut self, binding: &GameBinding) -> Result<Vec<WindowInfo>, String> {
-        if !self.dpi_ready {
-            per_monitor_dpi_for_this_thread("game finder");
-            self.dpi_ready = true;
-        }
-        let exe_file = binding.exe_file_name().to_lowercase();
-        let names = process_names()?;
-        let named_like: HashSet<u32> = names
-            .iter()
-            .filter(|(_, name)| name.to_lowercase() == exe_file)
-            .map(|(pid, _)| *pid)
-            .collect();
-        // A process that is gone takes its path with it (a pid can be reused).
-        self.paths.retain(|pid, _| named_like.contains(pid));
+        self.read(std::slice::from_ref(binding), false)
+            .map(|read| read.windows)
+    }
 
-        let mut out = Vec::new();
-        for hwnd in top_level_windows()? {
-            let pid = window_pid(hwnd);
-            if pid == 0 || pid == self.own_pid {
-                continue;
-            }
-            let class = class_name(hwnd);
-            let exe_like = named_like.contains(&pid);
-            if !exe_like && !binding.class_matches(&class) {
-                continue;
-            }
-            let exe_path = exe_like.then(|| self.path_of(pid));
-            let h = hwnd_of(hwnd);
-            out.push(WindowInfo {
-                hwnd,
-                pid,
-                class,
-                title: title(hwnd),
-                exe_name: names.get(&pid).cloned().unwrap_or_default(),
-                exe_path,
-                // SAFETY: plain calls; a gone window reads false.
-                visible: unsafe { IsWindowVisible(h) }.as_bool(),
-                // SAFETY: as above.
-                minimized: unsafe { IsIconic(h) }.as_bool(),
-                cloaked: cloaked(hwnd),
-                area: area(drawn_bounds(hwnd)),
-            });
+    /// In physical pixels for the walk only: the thread's own context is restored (a blocking
+    /// pool's thread is not left changed).
+    fn windows_of(&mut self, bindings: &[GameBinding]) -> Result<TableRead, String> {
+        with_physical_dpi(|| self.read(bindings, true))
+    }
+
+    /// The picker's filter, front to back, in physical pixels; a window whose size cannot be read is
+    /// left out. Every window of the same walk is alive, filtered or not.
+    fn other_windows(&mut self) -> Result<OtherWindows, String> {
+        let walked = top_level_windows()?;
+        let alive = walked
+            .iter()
+            .map(|&hwnd| (hwnd, window_pid(hwnd)))
+            .collect();
+        let (choices, _) = picker_walk(false, walked)?;
+        with_physical_dpi(|| {
+            let listed = choices
+                .into_iter()
+                .filter_map(|c| {
+                    // SAFETY: a plain call; a gone window reads false.
+                    let minimized = unsafe { IsIconic(hwnd_of(c.hwnd)) }.as_bool();
+                    let (w, h) = picture_size(c.hwnd, minimized)?;
+                    Some(OtherWindow {
+                        hwnd: c.hwnd,
+                        pid: c.pid,
+                        title: c.title,
+                        exe_name: c.exe_name,
+                        w,
+                        h,
+                        minimized,
+                    })
+                })
+                .collect();
+            Ok(OtherWindows { listed, alive })
+        })
+    }
+
+    fn window_info(&mut self, hwnd: usize) -> Option<WindowInfo> {
+        let pid = window_pid(hwnd);
+        if pid == 0 {
+            return None;
         }
-        Ok(out)
+        let h = hwnd_of(hwnd);
+        Some(WindowInfo {
+            hwnd,
+            pid,
+            class: class_name(hwnd),
+            title: String::new(),
+            exe_name: String::new(),
+            exe_path: None,
+            // SAFETY: plain calls; a gone window reads false.
+            visible: unsafe { IsWindowVisible(h) }.as_bool(),
+            // SAFETY: as above.
+            minimized: unsafe { IsIconic(h) }.as_bool(),
+            cloaked: cloaked(hwnd),
+            area: area(drawn_bounds(hwnd)),
+            started: None,
+        })
     }
 
     fn geometry(&mut self, hwnd: usize) -> Result<WindowGeometry, String> {
-        let (geometry, own_unread) = window_geometry(hwnd)?;
+        // A thread the finder's own walk never made per-monitor aware (a slot's capture): scoped.
+        let (geometry, own_unread) = if self.dpi_ready {
+            window_geometry(hwnd)?
+        } else {
+            window_geometry_physical(hwnd)?
+        };
         self.own_note
             .note("game finder", hwnd, own_unread.as_deref());
         Ok(geometry)
@@ -855,15 +970,33 @@ const UNTITLED_MIN_AREA: u64 = 320 * 240;
 
 /// The windows the desktop app's picker offers: visible, on this desktop, not owned by another
 /// window, not a tool window, not the shell's, not this app's own — each with its exe's full path
-/// (a window whose path cannot be read cannot be bound, and is left out).
+/// (a window whose path cannot be read cannot be bound, and is left out). By program and title.
 pub fn list_windows() -> Result<Vec<WindowChoice>, String> {
+    let (mut out, unreadable) = picker_walk(true, top_level_windows()?)?;
+    out.sort_by(|a, b| {
+        (a.exe_name.to_lowercase(), a.title.to_lowercase())
+            .cmp(&(b.exe_name.to_lowercase(), b.title.to_lowercase()))
+    });
+    tracing::debug!(
+        listed = out.len(),
+        left_out_unreadable = unreadable,
+        "game picker: windows listed"
+    );
+    Ok(out)
+}
+
+/// The picker's filter ([`list_windows`]), front to back, and how many windows were left out for
+/// an exe path that could not be read — each said at debug for the owner's picker (`picker`), at
+/// trace for `wl`, which walks every second while a session keeps a picked window. `walked`: the
+/// top-level windows, front to back.
+fn picker_walk(picker: bool, walked: Vec<usize>) -> Result<(Vec<WindowChoice>, u32), String> {
     // SAFETY: a plain call.
     let own_pid = unsafe { GetCurrentProcessId() };
     let names = process_names()?;
     let mut paths: HashMap<u32, Result<String, String>> = HashMap::new();
     let mut out = Vec::new();
     let mut unreadable = 0u32;
-    for hwnd in top_level_windows()? {
+    for hwnd in walked {
         let h = hwnd_of(hwnd);
         // SAFETY: plain calls; a gone window reads false / 0.
         let visible = unsafe { IsWindowVisible(h) }.as_bool();
@@ -898,7 +1031,7 @@ pub fn list_windows() -> Result<Vec<WindowChoice>, String> {
                 class,
                 title,
             }),
-            Err(e) => {
+            Err(e) if picker => {
                 unreadable += 1;
                 tracing::debug!(
                     pid,
@@ -906,18 +1039,37 @@ pub fn list_windows() -> Result<Vec<WindowChoice>, String> {
                     "game picker: a window left out, its exe path could not be read: {e}"
                 );
             }
+            Err(e) => {
+                unreadable += 1;
+                tracing::trace!(
+                    pid,
+                    class = %class,
+                    "game picker: a window left out, its exe path could not be read: {e}"
+                );
+            }
         }
     }
-    out.sort_by(|a, b| {
-        (a.exe_name.to_lowercase(), a.title.to_lowercase())
-            .cmp(&(b.exe_name.to_lowercase(), b.title.to_lowercase()))
-    });
-    tracing::debug!(
-        listed = out.len(),
-        left_out_unreadable = unreadable,
-        "game picker: windows listed"
-    );
-    Ok(out)
+    Ok((out, unreadable))
+}
+
+/// A window's picture size for `wl`: its client area, physical pixels; while minimized, its
+/// restored rectangle's. `None` when it cannot be read.
+fn picture_size(hwnd: usize, minimized: bool) -> Option<(u32, u32)> {
+    let r = if minimized {
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: a live WINDOWPLACEMENT with its length set.
+        unsafe { GetWindowPlacement(hwnd_of(hwnd), &mut placement) }.ok()?;
+        screen_rect(placement.rcNormalPosition)
+    } else {
+        window_geometry(hwnd).ok()?.0.client
+    };
+    Some((
+        u32::try_from(r.width()).ok()?,
+        u32::try_from(r.height()).ok()?,
+    ))
 }
 
 /* ── The WGC window capture ────────────────────────────────────────────────────────────────── */

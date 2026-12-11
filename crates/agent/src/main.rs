@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use tokio::sync::broadcast;
 
-use afklink_capture::WgcCapturer;
+use afklink_core::agent::MonitorCapturerFactory;
 use afklink_core::build_info::BuildInfo;
 use afklink_core::logging::StartupFilter;
 use afklink_core::traits::{Capturer, Encoder as _, InputInjector};
@@ -72,18 +72,22 @@ fn init_tracing(config: Option<&Config>) {
     startup.log_summary();
 }
 
-/// A capturer factory: the corpus when `--capture-corpus` was given, the screen otherwise.
-fn capturer_factory(opts: &Options) -> Box<dyn Fn() -> Result<Box<dyn Capturer>> + Send + Sync> {
+/// A capturer factory: the corpus when `--capture-corpus` was given (whatever monitor is chosen),
+/// the chosen monitor of the screen otherwise, its ids keyed by `salt`.
+fn capturer_factory(opts: &Options, salt: Arc<Vec<u8>>) -> MonitorCapturerFactory {
     match &opts.capture_corpus {
         Some(path) => {
             let path = path.clone();
-            Box::new(move || Ok(Box::new(CorpusCapturer::new(path.clone())) as Box<dyn Capturer>))
+            Box::new(move |_| Ok(Box::new(CorpusCapturer::new(path.clone())) as Box<dyn Capturer>))
         }
-        None => Box::new(|| Ok(Box::new(WgcCapturer::new()) as Box<dyn Capturer>)),
+        None => Box::new(move |choice| {
+            Ok(Box::new(afklink_capture::monitor_capturer(choice, &salt)?) as Box<dyn Capturer>)
+        }),
     }
 }
 
-fn build_backends(opts: &Options) -> Backends {
+/// `salt`: the key of the monitor ids (`Identity::monitor_id_salt`), never the device key itself.
+fn build_backends(opts: &Options, salt: Vec<u8>) -> Backends {
     let injector: Arc<dyn InputInjector> = if opts.no_input {
         tracing::debug!(reason = "--no-input", "input injection disabled");
         Arc::new(NoopInjector::new())
@@ -100,7 +104,13 @@ fn build_backends(opts: &Options) -> Backends {
         "backends"
     );
     Backends {
-        make_capturer: capturer_factory(opts),
+        // The monitor list for the sessions' places — none under `--capture-corpus`, whose picture
+        // is no monitor of this PC.
+        list_monitors: match opts.capture_corpus {
+            Some(_) => None,
+            None => Some(afklink_capture::monitor_lister(salt.clone())),
+        },
+        make_capturer: capturer_factory(opts, Arc::new(salt)),
         // «Only the game window» when config.json turns it on — the game's window from the screen
         // even under `--capture-corpus`, which stands in for the monitor only.
         make_game_capturer: Box::new(|request| Ok(afklink_capture::game_capturer(request))),
@@ -170,7 +180,10 @@ async fn main() -> Result<()> {
     }
 
     if opts.selftest {
-        let capturer = capturer_factory(&opts)()?;
+        // The primary, as always: its capture reads no monitor id, so it needs no key.
+        let capturer = capturer_factory(&opts, Arc::new(Vec::new()))(
+            &afklink_core::places::MonitorChoice::Primary,
+        )?;
         return tokio::task::spawn_blocking(move || selftest(capturer)).await?;
     }
 
@@ -301,6 +314,10 @@ async fn run_agent(config: Config, opts: Options) -> Result<()> {
         bench = opts.bench_mode(),
         "afklink-agent starting"
     );
+    // The game list as this load left it (migrated, unreadable, repaired): read before the log.
+    if let Some(loaded) = config.games_loaded() {
+        loaded.log();
+    }
 
     println!("AFKLink agent");
     println!("  device_id : {}", config.device_id);
@@ -341,7 +358,8 @@ async fn run_agent(config: Config, opts: Options) -> Result<()> {
     // Which way to the server — the configured address or the RU entry — remembered in the data
     // directory beside config.json, as the desktop app does (`afklink_core::entry`).
     let entry = Arc::new(afklink_core::entry::Entry::open_default(&config.server_url));
-    let (agent, control) = Agent::new(config, identity, build_backends(&opts));
+    let salt = identity.monitor_id_salt();
+    let (agent, control) = Agent::new(config, identity, build_backends(&opts, salt));
     let agent = match events {
         Some(queue) => agent.with_event_queue(queue),
         None => agent,
@@ -359,6 +377,8 @@ async fn run_agent(config: Config, opts: Options) -> Result<()> {
         }
     };
     let agent = agent.with_entry(entry);
+    // The window list for the window table of the places (read only where places are on).
+    let agent = agent.with_window_source(Arc::new(afklink_capture::window_source));
     // `replaced` stops the CLI: another process with this identity holds the backend connection,
     // and the CLI has no Retry button to wait on. Its exit is the clear stop (see the end of this
     // function); the desktop app waits for its owner instead.

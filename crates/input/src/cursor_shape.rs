@@ -258,8 +258,9 @@ mod system {
     /// scale, and the DPIs it and its monitor draw at.
     fn under(at: (i32, i32)) -> Result<CursorWindow, String> {
         let point = POINT { x: at.0, y: at.1 };
+        // The sample's position is physical (`crate::physical`): so is the read of what is there.
         // SAFETY: plain call.
-        let hwnd = unsafe { WindowFromPoint(point) };
+        let hwnd = crate::physical::in_physical_pixels(|| unsafe { WindowFromPoint(point) });
         if hwnd.0.is_null() {
             return Err(format!("no window at {},{}", at.0, at.1));
         }
@@ -326,13 +327,16 @@ mod system {
         }
     }
 
-    /// The monitor's effective DPI as this thread sees it (per-monitor aware: its own); 0 unknown.
+    /// The monitor's effective DPI (its own: read per-monitor aware, at a physical point); 0
+    /// unknown.
     fn monitor_dpi(point: POINT) -> u32 {
-        // SAFETY: plain call.
-        let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
         let (mut x, mut y) = (0u32, 0u32);
-        // SAFETY: two live u32 outputs.
-        match unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) } {
+        // SAFETY: plain calls; two live u32 outputs.
+        let read = crate::physical::in_physical_pixels(|| unsafe {
+            let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y)
+        });
+        match read {
             Ok(()) => x,
             Err(error) => {
                 tracing::debug!(%error, "cursor shape: the monitor's DPI is unreadable");

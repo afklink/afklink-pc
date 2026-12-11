@@ -2,17 +2,15 @@
 //! windows, the launch, the focus, and closing a hung game.
 
 use std::mem::size_of;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::core::{BOOL, HSTRING, PWSTR};
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows::Win32::Foundation::{
-    CloseHandle, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_ELEVATION_REQUIRED,
-    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0,
-    WAIT_TIMEOUT, WIN32_ERROR, WPARAM,
+    CloseHandle, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+    ERROR_NO_MORE_FILES, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -53,14 +51,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SW_RESTORE, WM_CLOSE, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
+use crate::launch::{Start, Started};
 use crate::log::{unix_ms, HelperLog, Level, Log};
-use crate::record::{file_name, same_path, Record, RunLevel};
+use crate::record::{file_name, read_games, same_path, task_level, Record, RunLevel};
 use crate::supervisor::{
-    all_suspended, focus_ladder, front_allows, is_afklink, over_game, slow_tick, Above, Answer,
-    CloseRequest, ClosedWindow, Cover, Covering, Desktop, FocusOutcome, FocusSteps, Foreground,
-    FrontProcess, GameProcess, GameWindow, HelperState, LaunchError, Lift, NotUndone, Observation,
-    Rect, ShownWindow, Signal, StateFile, Supervisor, TerminateOutcome, POLL, STATE_FORMAT,
-    TERMINATE_EXIT_CODE, UNASSIGNED_VK,
+    all_suspended, choose_window, focus_ladder, front_allows, is_afklink, over_game, slow_tick,
+    Above, Answer, Candidate, CloseRequest, ClosedWindow, Cover, Covering, Desktop, FocusOutcome,
+    FocusSteps, Foreground, FrontProcess, GameProcess, GameWindow, HelperState, LaunchError, Lift,
+    NotUndone, Observation, Rect, ShownWindow, Signal, StateFile, Supervisor, TerminateOutcome,
+    POLL, STATE_FORMAT, TERMINATE_EXIT_CODE, UNASSIGNED_VK,
 };
 use crate::{RECORD_FILE, SIGNAL_NAME, STATE_FILE, STATE_REFRESH, USER_DIR};
 
@@ -74,7 +73,7 @@ const EXIT_NO_COM: i32 = 5;
 /// the following ticks.
 const TERMINATE_WAIT: Duration = Duration::from_millis(500);
 
-struct Handle(HANDLE);
+pub(crate) struct Handle(pub(crate) HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: each Handle owns one open kernel handle; a failed close leaves nothing to do.
@@ -197,14 +196,34 @@ fn integrity_name(rid: u32) -> String {
 /// The app's signal, opened and closed again on every tick: holding it would keep the object alive
 /// after the app is gone, and the signal must fail closed.
 fn read_signal() -> Signal {
+    read_event(SIGNAL_NAME)
+}
+
+/// Whether the app names `window` of `pid` ([`crate::front_name`]).
+pub(crate) fn front_named(pid: u32, window: usize) -> Result<bool, String> {
+    name_exists(&crate::front_name(pid, window))
+}
+
+/// Whether an event of the app's exists under `name`: opened for SYNCHRONIZE and closed at once,
+/// never waited on — a wait could consume another program's auto-reset event behind a redirected
+/// name. Another kind of object under the name: not read.
+fn name_exists(name: &str) -> Result<bool, String> {
+    let name = HSTRING::from(name);
     // SAFETY: a named object in this session's namespace, opened for waiting only.
-    match unsafe {
-        OpenEventW(
-            SYNCHRONIZATION_SYNCHRONIZE,
-            false,
-            &HSTRING::from(SIGNAL_NAME),
-        )
-    } {
+    match unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &name) } {
+        Ok(handle) => {
+            drop(Handle(handle));
+            Ok(true)
+        }
+        Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// A named event of this session's `Local\` namespace, opened for waiting only and tested.
+fn read_event(name: &str) -> Signal {
+    // SAFETY: a named object in this session's namespace, opened for waiting only.
+    match unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(name)) } {
         Ok(handle) => {
             let handle = Handle(handle);
             // SAFETY: a zero timeout on the handle just opened: a test, not a wait.
@@ -382,8 +401,9 @@ fn pid_of(hwnd: HWND) -> (u32, u32) {
 struct Search<'a> {
     record: &'a Record,
     pids: &'a [u32],
-    foreground: HWND,
-    window: Option<HWND>,
+    /// Their visible windows of the bound class, in Windows' order: the game's window is chosen
+    /// among them ([`choose_window`]).
+    candidates: Vec<Candidate>,
     /// Their visible windows of another class, with their pid and class: what the game shows when
     /// its window is not up ([`Observation::shown`]).
     others: Vec<(HWND, u32, String)>,
@@ -398,11 +418,15 @@ unsafe extern "system" fn find_window(hwnd: HWND, data: LPARAM) -> BOOL {
         return BOOL(1);
     }
     let class = class_of(hwnd);
-    if !search.record.class_matches(&class) {
+    if search.record.class_matches(&class) {
+        // Whether the app names it is asked after the walk.
+        search.candidates.push(Candidate {
+            window: hwnd.0 as usize,
+            pid,
+            named: Ok(false),
+        });
+    } else {
         search.others.push((hwnd, pid, class));
-    } else if search.window.is_none() || hwnd == search.foreground {
-        // The one in front, if two match: no switching between two of the game's windows.
-        search.window = Some(hwnd);
     }
     BOOL(1)
 }
@@ -427,7 +451,7 @@ unsafe extern "system" fn list_owned(hwnd: HWND, data: LPARAM) -> BOOL {
 struct WindowsDesktop {
     session: u32,
     automation: Option<IUIAutomation>,
-    child: Option<Child>,
+    launched: Option<Started>,
     /// The game's processes whose integrity level has been said ([`Self::note_integrity`]).
     integrity_noted: Vec<u32>,
 }
@@ -455,7 +479,7 @@ impl WindowsDesktop {
         Ok(Self {
             session,
             automation,
-            child: None,
+            launched: None,
             integrity_noted: Vec::new(),
         })
     }
@@ -588,22 +612,32 @@ impl Desktop for WindowsDesktop {
         read_signal()
     }
 
+    fn launch_signal(&mut self, index: usize) -> Signal {
+        match name_exists(&crate::launch_name(index)) {
+            Ok(true) => Signal::Allowed,
+            Ok(false) => Signal::Absent,
+            Err(e) => Signal::Unreadable(e),
+        }
+    }
+
     fn now(&mut self) -> Instant {
         Instant::now()
     }
 
     fn observe(&mut self, record: &Record) -> Result<Observation, String> {
-        let launched_exit = match self.child.as_mut().map(|c| (c.id(), c.try_wait())) {
-            None | Some((_, Ok(None))) => None,
-            Some((pid, Ok(Some(status)))) => {
-                self.child = None;
-                Some((pid, status.code()))
-            }
-            Some((pid, Err(_))) => {
-                self.child = None;
-                Some((pid, None))
-            }
-        };
+        let (launched_exit, launched_exit_note) =
+            match self.launched.as_mut().map(|s| (s.id(), s.try_wait())) {
+                None | Some((_, Ok(None))) => (None, None),
+                Some((pid, Ok(Some((code, note))))) => {
+                    self.launched = None;
+                    (Some((pid, code)), note)
+                }
+                // Not known to have exited, nor to run: a look that failed; the process let go.
+                Some((pid, Err(e))) => {
+                    self.launched = None;
+                    return Err(format!("the process the helper started (pid {pid}): {e}"));
+                }
+            };
         let names = [
             file_name(&record.launch_exe).to_lowercase(),
             file_name(&record.window_exe).to_lowercase(),
@@ -662,8 +696,7 @@ impl Desktop for WindowsDesktop {
         let mut search = Search {
             record,
             pids: &game_pids,
-            foreground: front,
-            window: None,
+            candidates: Vec::new(),
             others: Vec::new(),
         };
         // SAFETY: the callback reads windows and the live Search only.
@@ -674,12 +707,19 @@ impl Desktop for WindowsDesktop {
             )
         }
         .map_err(|e| format!("window list: {e}"))?;
-        let window = search.window.map(|hwnd| GameWindow {
-            id: hwnd.0 as usize,
-            pid: pid_of(hwnd).0,
+        for candidate in &mut search.candidates {
+            candidate.named = front_named(candidate.pid, candidate.window);
+        }
+        let chosen = choose_window(&search.candidates, front.0 as usize, &game_pids);
+        let window_pids: Vec<u32> = search.candidates.iter().map(|c| c.pid).collect();
+        let game_window = |(id, pid): (usize, u32)| GameWindow {
+            id,
+            pid,
             // SAFETY: a read-only query.
-            minimized: unsafe { IsIconic(hwnd) }.as_bool(),
-        });
+            minimized: unsafe { IsIconic(HWND(id as *mut _)) }.as_bool(),
+        };
+        let window = chosen.window.map(game_window);
+        let named = chosen.named.map(game_window);
         // Titles only while the game's window is not up: then they are what the log says of it.
         let mut shown: Vec<ShownWindow> = if window.is_none() {
             search
@@ -696,14 +736,18 @@ impl Desktop for WindowsDesktop {
             Vec::new()
         };
         shown.sort_by_key(|w| (w.pid, w.window));
-        let foreground = self.foreground(&game_pids);
+        let foreground = self.foreground(&chosen.front_pids);
         Ok(Observation {
             game_pids,
             loader_pids,
             unreadable,
             window,
             foreground,
+            named,
+            naming: chosen.naming,
+            window_pids,
             launched_exit,
+            launched_exit_note,
             shown,
         })
     }
@@ -846,35 +890,11 @@ impl Desktop for WindowsDesktop {
         }
     }
 
-    fn launch(&mut self, exe: &str) -> Result<u32, LaunchError> {
-        let path = Path::new(exe);
-        let mut command = Command::new(path);
-        if let Some(folder) = path.parent() {
-            command.current_dir(folder);
-        }
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            // At normal priority, as from Explorer: a process started without a priority class
-            // takes the helper's own when that is below normal, and a task registered at the
-            // default priority runs the helper, and so the game, below normal.
-            .creation_flags(NORMAL_PRIORITY_CLASS.0);
-        match command.spawn() {
-            Ok(child) => {
-                let pid = child.id();
-                // Kept for its exit code only (the log's); dropping it does not end the game.
-                self.child = Some(child);
-                Ok(pid)
-            }
-            Err(e) if e.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED.0 as i32) => {
-                Err(LaunchError::ElevationRequired)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Err(LaunchError::NotFound(e.to_string()))
-            }
-            Err(e) => Err(LaunchError::Other(e.to_string())),
-        }
+    fn launch(&mut self, exe: &str, how: Start, log: &mut impl Log) -> Result<u32, LaunchError> {
+        let started = crate::launch::start(exe, how, log)?;
+        let pid = started.id();
+        self.launched = Some(started);
+        Ok(pid)
     }
 
     fn focus(&mut self, record: &Record, window: GameWindow) -> FocusOutcome {
@@ -1447,23 +1467,44 @@ fn data_place(
     }
 }
 
-/// `state.json`, through a temporary file. A state that cannot be serialized writes no file — an
-/// empty one would read as a broken state — and comes back as the error the caller logs.
-fn write_state(dir: &Path, state: &StateFile) -> std::io::Result<()> {
+/// A state file (`file`: [`crate::state_file`]), through a temporary file. A state that cannot be
+/// serialized writes no file — an empty one would read as a broken state — and comes back as the
+/// error the caller logs.
+fn write_state(dir: &Path, file: &str, state: &StateFile) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(state)
         .map_err(|e| std::io::Error::other(format!("the state not serialized: {e}")))?;
-    let tmp = dir.join(format!("{STATE_FILE}.tmp"));
+    let tmp = dir.join(format!("{file}.tmp"));
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, dir.join(STATE_FILE))
+    std::fs::rename(&tmp, dir.join(file))
 }
 
-/// The `state.json` the helper's last run left in `dir`: `Ok(None)` when there is none (the first
+/// The state file the helper's last run left in `dir`: `Ok(None)` when there is none (the first
 /// start after a setup, which removes it).
-fn previous_state(dir: &Path) -> Result<Option<StateFile>, String> {
-    match std::fs::read(dir.join(STATE_FILE)) {
+fn previous_state(dir: &Path, file: &str) -> Result<Option<StateFile>, String> {
+    match std::fs::read(dir.join(file)) {
         Ok(bytes) => StateFile::parse(&bytes).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{STATE_FILE} not read: {e}")),
+        Err(e) => Err(format!("{file} not read: {e}")),
+    }
+}
+
+/// One game the helper serves, and what is kept to write its state.
+struct Game {
+    supervisor: Supervisor,
+    desktop: WindowsDesktop,
+    file: String,
+    /// `game <index>: ` before its lines, with several games.
+    tag: String,
+    last_write: Option<Instant>,
+    write_failed: bool,
+}
+
+/// A log that puts a game's tag before each line.
+struct Tagged<'a, L>(&'a mut L, &'a str);
+
+impl<L: Log> Log for Tagged<'_, L> {
+    fn line(&mut self, level: Level, message: &str) {
+        self.0.line(level, &format!("{}{message}", self.1));
     }
 }
 
@@ -1499,10 +1540,14 @@ pub(crate) fn run() -> i32 {
     // no `user\`, so guessing «unelevated» would leave it without a log and a state).
     let record = std::fs::read(install.join(RECORD_FILE))
         .map_err(|e| format!("{RECORD_FILE} not read: {e}"))
-        .and_then(|bytes| Record::parse(&bytes));
+        .and_then(|bytes| read_games(&bytes));
     let token = token_elevated();
-    let (dir, elevated, place_note) =
-        data_place(&install, &token, record.as_ref().ok().map(|r| r.run_level));
+    // The task's level: the highest any game needs.
+    let level = record
+        .as_ref()
+        .ok()
+        .map(|games| task_level(games.iter().map(|g| g.record.run_level)));
+    let (dir, elevated, place_note) = data_place(&install, &token, level);
     let mut log = HelperLog::new(&dir);
     log.line(
         Level::Info,
@@ -1554,93 +1599,129 @@ pub(crate) fn run() -> i32 {
         }
     };
     note_priority(&mut log);
-    let record = match record {
-        Ok(record) => record,
+    let served = match record {
+        Ok(served) => served,
         Err(e) => {
             log.line(
                 Level::Error,
                 &format!("{e}: nothing can be launched; the owner has to confirm the setup again"),
             );
-            if let Err(e) = write_state(&dir, &state_only(HelperState::NeedsSetup, &e, elevated)) {
+            let state = state_only(HelperState::NeedsSetup, &e, elevated);
+            if let Err(e) = write_state(&dir, STATE_FILE, &state) {
                 log.line(Level::Warn, &format!("{STATE_FILE} not written: {e}"));
             }
             return EXIT_NO_RECORD;
         }
     };
-    log.line(
-        Level::Info,
-        &format!(
-            "record: launch {}, game window {} with class {}, run level {} ({}), written at {} ms",
-            record.launch_exe,
-            record.window_exe,
-            record.window_class,
-            record.run_level.as_str(),
-            record.run_level_why,
-            record.written_ms
-        ),
-    );
     // SAFETY: COM for this thread, paired with Com's drop.
     if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
         log.line(Level::Error, &format!("COM not initialized: {e}"));
         return EXIT_NO_COM;
     }
     let _com = Com;
-    let mut desktop = match WindowsDesktop::new(&mut log) {
-        Ok(desktop) => desktop,
-        Err(e) => {
-            log.line(Level::Error, &format!("desktop not readable: {e}"));
-            return EXIT_NO_COM;
+    let alone = crate::record::alone(&served);
+    let mut games = Vec::new();
+    for game in served {
+        let tag = format!("game {}: ", game.index);
+        let mut log = Tagged(&mut log, &tag);
+        let record = &game.record;
+        log.line(
+            Level::Info,
+            &format!(
+                "record: launch {}, game window {} with class {}, run level {} ({}), written at {} \
+                 ms{}",
+                record.launch_exe,
+                record.window_exe,
+                record.window_class,
+                record.run_level.as_str(),
+                record.run_level_why,
+                record.written_ms,
+                match &game.launches {
+                    Ok(()) => format!("; {} window(s), launched by its rule", game.slots),
+                    Err(why) => format!("; {} window(s), never launched: {why}", game.slots),
+                }
+            ),
+        );
+        let desktop = match WindowsDesktop::new(&mut log) {
+            Ok(desktop) => desktop,
+            Err(e) => {
+                log.line(Level::Error, &format!("desktop not readable: {e}"));
+                return EXIT_NO_COM;
+            }
+        };
+        let file = crate::state_file(game.index);
+        let mut supervisor = Supervisor::new(game.record, Instant::now()).serve(
+            game.index,
+            game.slots,
+            game.launches.is_ok(),
+            alone,
+            game.start,
+        );
+        // What the last run left for the app's window — «Игра не запускается» lasts until the game
+        // runs, not until this process ends. Read before this run's first write replaces it.
+        match previous_state(&dir, &file) {
+            Ok(Some(previous)) => supervisor.carry_over(&previous, SystemTime::now(), &mut log),
+            Ok(None) => log.line(
+                Level::Debug,
+                &format!(
+                    "no {file} from a last run in {} (the first start after the setup): no \
+                     failed-launch mark to carry over",
+                    dir.display()
+                ),
+            ),
+            Err(e) => log.line(
+                Level::Warn,
+                &format!(
+                    "the last run's state not read ({e}): no failed-launch mark carried over; the \
+                     app shows «Игра не запускается» again only if the helper gives up again"
+                ),
+            ),
         }
-    };
-    let mut supervisor = Supervisor::new(record, Instant::now());
-    // What the last run left for the app's window — «Игра не запускается» lasts until the game
-    // runs, not until this process ends. Read before this run's first write replaces it.
-    match previous_state(&dir) {
-        Ok(Some(previous)) => supervisor.carry_over(&previous, SystemTime::now(), &mut log),
-        Ok(None) => log.line(
-            Level::Debug,
-            &format!(
-                "no {STATE_FILE} from a last run in {} (the first start after the setup): no \
-                 failed-launch mark to carry over",
-                dir.display()
-            ),
-        ),
-        Err(e) => log.line(
-            Level::Warn,
-            &format!(
-                "the last run's state not read ({e}): no failed-launch mark carried over; the app \
-                 shows «Игра не запускается» again only if the helper gives up again"
-            ),
-        ),
+        games.push(Game {
+            supervisor,
+            desktop,
+            file,
+            tag,
+            last_write: None,
+            write_failed: false,
+        });
     }
-    let mut last_write: Option<Instant> = None;
-    let mut write_failed = false;
     loop {
         let now = Instant::now();
-        supervisor.tick(now, read_signal(), &mut desktop, &mut log);
-        let due = last_write.is_none_or(|at| now.duration_since(at) >= STATE_REFRESH);
-        if supervisor.take_dirty() || due {
-            let state = supervisor.state_file(now, SystemTime::now(), std::process::id(), elevated);
-            match write_state(&dir, &state) {
-                Ok(()) => {
-                    if write_failed {
-                        log.line(Level::Info, &format!("{STATE_FILE} written again"));
+        // One read for every game's tick; each action reads it again.
+        let signal = read_signal();
+        for game in &mut games {
+            let mut log = Tagged(&mut log, &game.tag);
+            let supervisor = &mut game.supervisor;
+            supervisor.tick(now, signal.clone(), &mut game.desktop, &mut log);
+            let due = game
+                .last_write
+                .is_none_or(|at| now.duration_since(at) >= STATE_REFRESH);
+            if supervisor.take_dirty() || due {
+                let state =
+                    supervisor.state_file(now, SystemTime::now(), std::process::id(), elevated);
+                match write_state(&dir, &game.file, &state) {
+                    Ok(()) => {
+                        if game.write_failed {
+                            log.line(Level::Info, &format!("{} written again", game.file));
+                        }
+                        game.write_failed = false;
                     }
-                    write_failed = false;
+                    Err(e) if !game.write_failed => {
+                        game.write_failed = true;
+                        log.line(
+                            Level::Warn,
+                            &format!(
+                                "{} not written in {}: {e}; the app shows an old state",
+                                game.file,
+                                dir.display()
+                            ),
+                        );
+                    }
+                    Err(_) => {}
                 }
-                Err(e) if !write_failed => {
-                    write_failed = true;
-                    log.line(
-                        Level::Warn,
-                        &format!(
-                            "{STATE_FILE} not written in {}: {e}; the app shows an old state",
-                            dir.display()
-                        ),
-                    );
-                }
-                Err(_) => {}
+                game.last_write = Some(now);
             }
-            last_write = Some(now);
         }
         // Its actions read the signal again each; the line says how stale the tick's own read got.
         if let Some(line) = slow_tick(now.elapsed()) {
@@ -1753,6 +1834,70 @@ mod tests {
         );
     }
 
+    /// An event of the app's kind under `name`, not set (a name is its existence): held while the
+    /// guard lives.
+    fn name_made(name: &str) -> Handle {
+        use windows::Win32::System::Threading::CreateEventW;
+        // SAFETY: a named event with the default security.
+        Handle(unsafe { CreateEventW(None, true, false, &HSTRING::from(name)) }.unwrap())
+    }
+
+    /// The probe and the choice on real kernel objects, as `observe` runs them over the windows it
+    /// matched (made-up windows here: a test over ssh has no visible desktop to match on). A name
+    /// with another process's pid is not this window's; one name is followed — the game's window
+    /// stays the one before names; two are ignored; a name gone is none; another kind of object
+    /// under the name is not read.
+    #[test]
+    fn the_probe_answers_only_for_the_window_and_process_it_names() {
+        let me = std::process::id();
+        let (first, second) = (0x7ff1_0a01_usize, 0x7ff1_0a05_usize);
+        let look = |front: usize| {
+            let candidates: Vec<Candidate> = [first, second]
+                .into_iter()
+                .map(|window| Candidate {
+                    window,
+                    pid: me,
+                    named: front_named(me, window),
+                })
+                .collect();
+            choose_window(&candidates, front, &[me])
+        };
+        let chosen = look(second);
+        assert_eq!((chosen.window, chosen.named), (Some((second, me)), None));
+        assert_eq!(look(0).window, Some((first, me)), "no name: the first");
+        // Another process's pid on this window: not its name.
+        let _foreign = name_made(&crate::front_name(me.wrapping_add(4), second));
+        assert_eq!(front_named(me, second), Ok(false));
+        assert_eq!(look(0).named, None);
+        // The second named: brought forward whatever is in front; the game's window as before.
+        let named = name_made(&crate::front_name(me, second));
+        assert_eq!(front_named(me, second), Ok(true));
+        let chosen = look(first);
+        assert_eq!(
+            (chosen.window, chosen.named),
+            (Some((first, me)), Some((second, me)))
+        );
+        assert_eq!(chosen.naming.named, [(second, me)]);
+        // Both named: ignored.
+        let both = name_made(&crate::front_name(me, first));
+        let chosen = look(second);
+        assert_eq!((chosen.named, chosen.naming.named.len()), (None, 2));
+        drop(both);
+        // Gone: not named.
+        drop(named);
+        assert_eq!(front_named(me, second), Ok(false));
+        assert_eq!(look(0).named, None);
+        // Another kind of object under the name: not read, so not named.
+        // SAFETY: a named mutex with the default security, not owned.
+        let _mutex = Handle(
+            unsafe { CreateMutexW(None, false, &HSTRING::from(crate::front_name(me, second))) }
+                .unwrap(),
+        );
+        assert!(front_named(me, second).is_err());
+        let chosen = look(0);
+        assert_eq!((chosen.named, chosen.naming.unread.len()), (None, 1));
+    }
+
     /// The token decides where the helper writes; unread, the record's run level does — a HIGHEST
     /// installation has no `user\` — and the log says so.
     #[test]
@@ -1793,9 +1938,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         // None yet: the first start after a setup.
-        assert_eq!(previous_state(&dir), Ok(None));
+        assert_eq!(previous_state(&dir, STATE_FILE), Ok(None));
         let state = state_only(HelperState::NeedsSetup, "test", false);
-        write_state(&dir, &state).unwrap();
+        write_state(&dir, STATE_FILE, &state).unwrap();
         let read = StateFile::parse(&std::fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
         assert_eq!(read, state);
         assert!(!dir.join(format!("{STATE_FILE}.tmp")).exists());
@@ -1805,10 +1950,10 @@ mod tests {
             failed_launch_since_ms: Some(1_790_000_000_000),
             ..state
         };
-        write_state(&dir, &marked).unwrap();
-        assert_eq!(previous_state(&dir), Ok(Some(marked)));
+        write_state(&dir, STATE_FILE, &marked).unwrap();
+        assert_eq!(previous_state(&dir, STATE_FILE), Ok(Some(marked)));
         std::fs::write(dir.join(STATE_FILE), b"{ half").unwrap();
-        assert!(previous_state(&dir).is_err_and(|e| e.contains("unreadable")));
+        assert!(previous_state(&dir, STATE_FILE).is_err_and(|e| e.contains("unreadable")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

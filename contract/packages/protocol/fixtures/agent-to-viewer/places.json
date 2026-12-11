@@ -1,0 +1,26 @@
+{
+  "t": "pl",
+  "rev": 3,
+  "active": "mon-1a90f3e5",
+  "list": [
+    {
+      "kind": "monitor",
+      "id": "mon-1a90f3e5",
+      "n": 1,
+      "w": 3600,
+      "h": 2400,
+      "x": 0,
+      "y": 0,
+      "primary": true
+    },
+    {
+      "kind": "monitor",
+      "id": "mon-7d31c0a2",
+      "n": 2,
+      "w": 1920,
+      "h": 1080,
+      "x": -1920,
+      "y": 312
+    }
+  ]
+}

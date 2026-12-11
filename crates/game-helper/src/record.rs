@@ -6,8 +6,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-/// The record's format. A record of another format is not read: the setup that wrote it belongs
-/// to another build, and the app asks the owner to confirm the setup again.
+use crate::launch::Start;
+
+/// The format of an earlier setup's record, for one game ([`Record`]): the app still reads it, the
+/// helper does not.
 pub const RECORD_FORMAT: u32 = 1;
 
 /// Longest window class Win32 has (`GetClassNameW` buffers are 256 characters).
@@ -90,18 +92,10 @@ impl Record {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !valid_sid(&self.sid) {
-            return Err("the record's owner SID is invalid".into());
-        }
+        check_header(&self.sid, &self.helper_sha256)?;
         check_launch_exe(&self.launch_exe)?;
         check_path(&self.window_exe, "the game window's exe")?;
-        check_class(&self.window_class)?;
-        if self.helper_sha256.len() != 64
-            || !self.helper_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err("the record's helper hash is not SHA-256 hex".into());
-        }
-        Ok(())
+        check_class(&self.window_class)
     }
 
     /// The record as written to disk. An error is the caller's to log: no file is written then —
@@ -124,6 +118,194 @@ impl Record {
 
     pub fn class_matches(&self, class: &str) -> bool {
         class.trim().eq_ignore_ascii_case(self.window_class.trim())
+    }
+}
+
+/// The format of a record for every game of the list ([`GamesRecord`]).
+pub const RECORD_FORMAT_GAMES: u32 = 2;
+/// At most this many games, and windows of them all, in a record.
+pub const GAMES_MAX: usize = 4;
+const SLOTS_MAX: u32 = 12;
+
+/// A game of a record: what makes a window its, how many clients it may have, the level
+/// it needs (the task runs at the highest of the games'), and what the helper starts for it — only
+/// when its rule is «Запускать игру». No names, no titles, no place in the owner's list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameEntry {
+    pub window_exe: String,
+    pub window_class: String,
+    pub slots: u32,
+    pub run_level: RunLevel,
+    pub run_level_why: String,
+    pub launch: Option<String>,
+}
+
+/// `record.json`: as [`Record`], for every game, sorted by window exe and class.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamesRecord {
+    pub format: u32,
+    pub helper_sha256: String,
+    pub sid: String,
+    pub written_ms: u64,
+    #[serde(default)]
+    pub task_priority: Option<u8>,
+    #[serde(default)]
+    pub helper_revision: Option<u32>,
+    pub games: Vec<GameEntry>,
+}
+
+impl GamesRecord {
+    /// Parse and check a record read from disk: format 2 only.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let record: Self =
+            serde_json::from_slice(bytes).map_err(|e| format!("record.json unreadable: {e}"))?;
+        record.validate()?;
+        Ok(record)
+    }
+
+    /// Every rule at once: one entry that fails refuses the whole record.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.format != RECORD_FORMAT_GAMES {
+            return Err(format!("record.json has format {}", self.format));
+        }
+        check_header(&self.sid, &self.helper_sha256)?;
+        check_games(&self.games)
+    }
+
+    /// The record as written to disk; an error is the caller's to log, and no file is written.
+    pub fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|e| format!("the record not serialized: {e}"))
+    }
+}
+
+/// The order a record keeps its games in: by window exe, then class.
+fn order(game: &GameEntry) -> (String, String) {
+    (
+        normalized(&game.window_exe),
+        game.window_class.to_lowercase(),
+    )
+}
+
+/// Put games in a record's order.
+pub fn sort_games(games: &mut [GameEntry]) {
+    games.sort_by_key(order);
+}
+
+/// The games' part of [`GamesRecord::validate`]: what the setup checks of its arguments too.
+pub fn check_games(games: &[GameEntry]) -> Result<(), String> {
+    // Each at most the cap, the sum checked: a sum that wraps is never a small count.
+    let slots = games.iter().try_fold(0u32, |sum, g| {
+        (g.slots <= SLOTS_MAX).then(|| sum.checked_add(g.slots))?
+    });
+    if games.is_empty() || games.len() > GAMES_MAX || slots.is_none_or(|s| s > SLOTS_MAX) {
+        return Err(format!(
+            "{} games with {slots:?} windows in all",
+            games.len()
+        ));
+    }
+    for (i, game) in games.iter().enumerate() {
+        check_path(&game.window_exe, "the game window's exe")?;
+        check_class(&game.window_class)?;
+        if let Some(exe) = &game.launch {
+            check_launch_exe(exe)?;
+        }
+        if game.slots == 0 {
+            return Err(format!("game {i} has no window"));
+        }
+    }
+    if !games.windows(2).all(|w| order(&w[0]) < order(&w[1])) {
+        return Err("the games are not sorted by window exe and class".into());
+    }
+    for (i, a) in games.iter().enumerate() {
+        for b in &games[i + 1..] {
+            let program = |g: &GameEntry| (g.window_exe.clone(), g.launch.clone());
+            if share_program(&program(a), &program(b)) {
+                return Err(format!("two games share {}", file_name(&a.window_exe)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two games of one record share a program — the window exe or the launch exe (`None`: it does not
+/// launch) of one is either of the other's: their processes would be counted as each other's.
+pub fn share_program(a: &(String, Option<String>), b: &(String, Option<String>)) -> bool {
+    let exes = |g: &(String, Option<String>)| -> Vec<String> {
+        std::iter::once(&g.0).chain(&g.1).cloned().collect()
+    };
+    exes(a)
+        .iter()
+        .any(|x| exes(b).iter().any(|y| same_path(x, y)))
+}
+
+/// One game as the helper serves it: its window and exes in the fields of a [`Record`] (no launch
+/// exe: its window exe, never started), its index in the record, its clients at most, and whether
+/// the helper launches it — `Err` says why not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Served {
+    pub record: Record,
+    pub index: usize,
+    pub slots: usize,
+    pub launches: Result<(), String>,
+    /// How its program is started from the task ([`Start::of`]).
+    pub start: Start,
+}
+
+/// The record's only game, with one window: served as before places (the supervisor's `alone`).
+pub fn alone(served: &[Served]) -> bool {
+    matches!(served, [only] if only.slots == 1)
+}
+
+/// `record.json` as the helper reads it: its games. Anything else, a format-1 record among them,
+/// or any entry that fails, is no record.
+pub fn read_games(bytes: &[u8]) -> Result<Vec<Served>, String> {
+    let all = GamesRecord::parse(bytes)?;
+    let task = task_level(all.games.iter().map(|g| g.run_level));
+    let served = all.games.iter().enumerate().map(|(i, game)| Served {
+        record: Record {
+            format: RECORD_FORMAT,
+            helper_sha256: all.helper_sha256.clone(),
+            sid: all.sid.clone(),
+            launch_exe: game
+                .launch
+                .clone()
+                .unwrap_or_else(|| game.window_exe.clone()),
+            window_exe: game.window_exe.clone(),
+            window_class: game.window_class.clone(),
+            run_level: game.run_level,
+            run_level_why: game.run_level_why.clone(),
+            written_ms: all.written_ms,
+            task_priority: all.task_priority,
+            helper_revision: all.helper_revision,
+        },
+        index: i,
+        slots: game.slots as usize,
+        launches: match &game.launch {
+            None => Err("its rule is not «Запускать игру»".into()),
+            Some(_) => Ok(()),
+        },
+        start: Start::of(task, game.run_level),
+    });
+    Ok(served.collect())
+}
+
+/// Both formats' owner SID and helper hash.
+fn check_header(sid: &str, sha256: &str) -> Result<(), String> {
+    if !valid_sid(sid) {
+        return Err("the record's owner SID is invalid".into());
+    }
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("the record's helper hash is not SHA-256 hex".into());
+    }
+    Ok(())
+}
+
+/// The level the helper's task runs at: the highest any game needs.
+pub fn task_level(levels: impl IntoIterator<Item = RunLevel>) -> RunLevel {
+    if levels.into_iter().any(|l| l == RunLevel::Highest) {
+        RunLevel::Highest
+    } else {
+        RunLevel::Lua
     }
 }
 
@@ -556,5 +738,97 @@ pub(crate) mod tests {
         assert!(why.contains("RUNASADMIN") && why.contains("HKCU"), "{why}");
         let other = vec![("HKLM".to_string(), "~ HIGHDPIAWARE".to_string())];
         assert_eq!(run_level_for(Ok(None), &other).0, RunLevel::Lua);
+    }
+
+    fn games() -> GamesRecord {
+        let entry = |dir: &str, slots, level, launch: bool| GameEntry {
+            window_exe: format!(r"D:\Games\{dir}\game.bin"),
+            window_class: "GameWindow".into(),
+            slots,
+            run_level: level,
+            run_level_why: "test".into(),
+            launch: launch.then(|| format!(r"D:\Games\{dir}\game.exe")),
+        };
+        GamesRecord {
+            format: RECORD_FORMAT_GAMES,
+            helper_sha256: "ab".repeat(32),
+            sid: "S-1-5-21-123-456-789-1001".into(),
+            written_ms: 1,
+            task_priority: Some(crate::TASK_PRIORITY),
+            helper_revision: Some(crate::HELPER_REVISION),
+            games: vec![
+                entry("A", 2, RunLevel::Highest, true),
+                entry("B", 1, RunLevel::Highest, false),
+                entry("C", 1, RunLevel::Lua, true),
+            ],
+        }
+    }
+
+    fn read(record: &GamesRecord) -> Result<Vec<Served>, String> {
+        read_games(serde_json::to_string(record).unwrap().as_bytes())
+    }
+
+    /// A record is its games, indexed in its order, each launched only by its rule and never below
+    /// the task's level. A format-1 record is no record for this helper: the setup writes format 2.
+    #[test]
+    fn a_record_is_its_games_and_a_format_1_one_is_none() {
+        assert!(read_games(record().to_json().unwrap().as_bytes()).is_err());
+        let all = read(&games()).unwrap();
+        let indices: Vec<usize> = all.iter().map(|g| g.index).collect();
+        assert_eq!(indices, [0, 1, 2], "no index past the record's games");
+        assert_eq!((all[0].slots, &all[0].launches), (2, &Ok(())));
+        assert_eq!(all[0].record.launch_exe, r"D:\Games\A\game.exe");
+        // No «Запускать игру»: never started; its window exe stands for its launch exe.
+        assert!(all[1].launches.is_err());
+        assert_eq!(all[1].record.launch_exe, all[1].record.window_exe);
+        assert!(!all[1].record.is_loader(&all[1].record.launch_exe));
+        // Ordinary, under a task that runs as administrator: launched with the shell's token; an
+        // administrator game, and an ordinary one under an ordinary task, as the task.
+        assert_eq!(
+            (&all[2].launches, all[2].start),
+            (&Ok(()), Start::Unelevated)
+        );
+        assert_eq!(all[0].start, Start::AsTask);
+        assert!(!alone(&all));
+        let mut lua_only = games();
+        lua_only.games = vec![games().games[2].clone()];
+        let lua = read(&lua_only).unwrap();
+        assert!(alone(&lua), "one game with one window");
+        let mut two = lua_only.clone();
+        two.games[0].slots = 2;
+        assert!(!alone(&read(&two).unwrap()), "one game with two windows");
+        assert_eq!((&lua[0].launches, lua[0].start), (&Ok(()), Start::AsTask));
+    }
+
+    /// One entry that fails refuses the whole record: no game is served from it.
+    #[test]
+    fn one_bad_entry_refuses_the_whole_record() {
+        let bad: Vec<fn(&mut GamesRecord)> = vec![
+            |r| r.games[2].window_class = String::new(),
+            |r| r.games[0].launch = Some(r"D:\Games\A\game.cmd".into()),
+            |r| r.games[1].slots = 0,
+            |r| r.games[0].slots = 11,
+            // 4294967295 + 1 + 1 wraps to 1 in a release build: refused, not one window.
+            |r| r.games[0].slots = u32::MAX,
+            |r| r.games.clear(),
+            |r| {
+                r.games.extend(games().games.into_iter().map(|mut g| {
+                    g.window_exe = g.window_exe.replace("Games", "More");
+                    g.launch = None;
+                    g
+                }))
+            },
+            |r| r.games.swap(0, 1),
+            |r| r.games[1].launch = Some(r"D:\Games\A\game.exe".into()),
+            |r| r.games[2].launch = Some(r"D:\Games\B\GAME.BIN".into()),
+            |r| r.sid = "S-1-5-21-1-..\\x".into(),
+            |r| r.format = 3,
+        ];
+        for (i, spoil) in bad.into_iter().enumerate() {
+            let mut record = games();
+            spoil(&mut record);
+            assert!(read(&record).is_err(), "case {i}");
+        }
+        assert!(read(&games()).is_ok());
     }
 }

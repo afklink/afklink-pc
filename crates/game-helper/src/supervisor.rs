@@ -107,6 +107,25 @@
 //! its window closes. Independently, the agent's input guard tells the viewer the game is not in
 //! focus while presses land on a cover.
 //!
+//! # A named window
+//!
+//! The app names the game's window it wants in front by holding the event [`crate::front_name`]:
+//! its existence is the name. The helper never takes a window from the app: each look asks only
+//! of the windows it matched to its record itself whether they are named. One decision
+//! ([`choose_window`]): exactly one named is the window brought forward, the front judged against
+//! its process alone (another client in front is a window to bring it forward from); none or
+//! several, and nothing is brought forward — but for the record's only game with one window,
+//! whose window comes forward as before names. The launch and hang rules never read the name:
+//! they read the game's window as before. Every action checks the window again and reads the
+//! signal again; without the signal nothing is looked at.
+//!
+//! # A game with several windows
+//!
+//! The core decides that a launch is wanted: it holds `Launch.<index>` while a session stands on a
+//! closed window of the game. The helper starts one at a time and judges its own launch — by the
+//! window of a process that showed none at the launch, and that client's own process and minute
+//! ([`Supervisor::may_launch`]). It counts no clients; a game with one window goes as released.
+//!
 //! # «Игра не запускается»: the failed-launch mark
 //!
 //! Giving up ends the launches of one session only. The mark the app shows lives longer
@@ -336,6 +355,84 @@ pub struct GameWindow {
     pub minimized: bool,
 }
 
+/// A window the look matched to the record (a visible top-level window of one of the game's
+/// processes, with the bound class), in the order Windows listed it, and whether the app names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub window: usize,
+    pub pid: u32,
+    /// [`crate::front_name`] of it: `Ok(true)` it exists, `Ok(false)` not, `Err` not read.
+    pub named: Result<bool, String>,
+}
+
+/// The app's names among the candidates, for the choice and the log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Naming {
+    /// The candidates the app names: (window, pid).
+    pub named: Vec<(usize, u32)>,
+    /// The candidates whose name was not read: (window, why).
+    pub unread: Vec<(usize, String)>,
+}
+
+impl Naming {
+    /// What the helper does with the names, for its log.
+    fn describe(&self) -> String {
+        let taken = match self.named.len() {
+            0 => "none",
+            1 => "followed",
+            _ => "ignored",
+        };
+        format!(
+            "the app's names: (window, pid) {:?}, not read {:?}: {taken}",
+            self.named, self.unread
+        )
+    }
+}
+
+/// The game's window among `candidates`, and what the front is judged against.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Chosen {
+    /// The game's window as before names — the one in front, else the first: what the launch and
+    /// the hang rules read. (window, pid)
+    pub window: Option<(usize, u32)>,
+    /// The one window the app names, if exactly one: what is brought forward.
+    pub named: Option<(usize, u32)>,
+    /// The processes whose window in front counts as the game's ([`Foreground::Game`]): the named
+    /// window's alone, else all the game's.
+    pub front_pids: Vec<u32>,
+    pub naming: Naming,
+}
+
+/// The one decision on the matched windows (the module's «A named window»). `candidates`: the
+/// windows matched to the record, in Windows' order; `front`: the window in front; `game_pids`:
+/// the game's processes. The game's window is chosen as before names; exactly one named is the
+/// window to bring forward, the front judged against its process alone.
+pub fn choose_window(candidates: &[Candidate], front: usize, game_pids: &[u32]) -> Chosen {
+    let mut naming = Naming::default();
+    for c in candidates {
+        match &c.named {
+            Ok(true) => naming.named.push((c.window, c.pid)),
+            Ok(false) => {}
+            Err(why) => naming.unread.push((c.window, why.clone())),
+        }
+    }
+    let window = candidates
+        .iter()
+        .find(|c| c.window == front)
+        .or_else(|| candidates.first())
+        .map(|c| (c.window, c.pid));
+    let named = match naming.named.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    };
+    Chosen {
+        window,
+        named,
+        front_pids: named.map_or_else(|| game_pids.to_vec(), |(_, pid)| vec![pid]),
+        naming,
+    }
+}
+
 /// The window in front, as far as focus is concerned.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Foreground {
@@ -375,10 +472,21 @@ pub struct Observation {
     /// Processes in this session named like either exe whose path could not be read (access
     /// denied): maybe the game, so it is not launched next to them — and never closed.
     pub unreadable: Vec<u32>,
+    /// The game's window as before names ([`Chosen::window`]).
     pub window: Option<GameWindow>,
+    /// The window the app names ([`Chosen::named`]): the one brought forward.
+    pub named: Option<GameWindow>,
+    /// The window in front, judged against [`Chosen::front_pids`].
     pub foreground: Foreground,
+    /// The app's names among the game's windows ([`choose_window`]).
+    pub naming: Naming,
+    /// The processes with a window of the game: a launch has come when one not among them at the
+    /// launch shows one.
+    pub window_pids: Vec<u32>,
     /// The process the helper started exited since the last look: its pid and exit code.
     pub launched_exit: Option<(u32, Option<i32>)>,
+    /// Why its exit code is not known, when Windows said.
+    pub launched_exit_note: Option<String>,
     /// With no game window (`window` is `None`): the visible top-level windows of `game_pids`,
     /// ordered by pid and window — what the game shows instead (a crash report's dialog, a
     /// splash), for the log. Empty while the game's window is up.
@@ -871,11 +979,19 @@ pub trait Desktop {
     /// The app's signal as it is now — read again right before every action: the tick's own read
     /// may be seconds old by then (the module's «A signal read seconds ago…»).
     fn signal(&mut self) -> Signal;
+    /// The app's [`crate::launch_name`] of game `index` as it is now: read right before a launch.
+    fn launch_signal(&mut self, index: usize) -> Signal;
     /// The clock those reads are timed with: how long after the tick's own read an action came.
     fn now(&mut self) -> Instant;
     fn observe(&mut self, record: &Record) -> Result<Observation, String>;
-    /// Start the launch exe, with no arguments, in its folder: the new process's id.
-    fn launch(&mut self, exe: &str) -> Result<u32, LaunchError>;
+    /// Start the launch exe, with no arguments, in its folder, the way `how` says
+    /// ([`crate::Start`]; never another way after a failure): the new process's id.
+    fn launch(
+        &mut self,
+        exe: &str,
+        how: crate::Start,
+        log: &mut impl Log,
+    ) -> Result<u32, LaunchError>;
     /// Restore the window if it is minimized and bring it to the front ([`focus_ladder`]).
     fn focus(&mut self, record: &Record, window: GameWindow) -> FocusOutcome;
     /// The window in front, for the log: its class, whether it is visible, its `DWMWA_CLOAKED`,
@@ -1021,11 +1137,17 @@ struct Launch {
     /// The game's processes at the last look that saw them, else the launched one: what it is
     /// known by in a later session.
     pids: Vec<u32>,
+    /// The processes that showed a window of the game at the launch: the launch has come when
+    /// another one shows one (empty for a first client: any window).
+    before: Vec<u32>,
+    /// A client beside others: the process that showed its window — what it is judged by.
+    client: Option<u32>,
 }
 
 impl Launch {
-    fn new(at: Instant, pid: u32) -> Self {
+    fn new(at: Instant, pid: u32, before: Vec<u32>) -> Self {
         Self {
+            before,
             from_earlier: false,
             pids: vec![pid],
             at,
@@ -1037,6 +1159,7 @@ impl Launch {
             exit: None,
             handover_since: None,
             handovers: 0,
+            client: None,
         }
     }
 
@@ -1130,8 +1253,9 @@ impl Stage {
 struct FocusRetry {
     refused: u32,
     retry_at: Option<Instant>,
-    /// The window that was in front when focus was last refused.
-    refused_on: Option<usize>,
+    /// The window that was in front when focus was last refused, and the window the app named
+    /// then: either changed, the tries start over.
+    refused_on: Option<(usize, Option<usize>)>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -1190,6 +1314,10 @@ pub struct Supervisor {
     /// Loaders that were running while the game's window was up: they stay beside the game and
     /// start nothing, unlike a loader that comes after.
     resident_loaders: Vec<u32>,
+    /// The process the helper started for a launch judged failed, while it lives: no other launch
+    /// of a game with several windows until it is gone (a launcher refusing a second instance and
+    /// lingering). Across sessions: the helper keeps the process's handle to see it exit.
+    lingering: Option<u32>,
     /// `state.json`'s `launch_pending` as last written ([`Self::launch_pending`]): a change is
     /// logged with why, and written at once.
     launch_pending: bool,
@@ -1203,9 +1331,40 @@ pub struct Supervisor {
     /// The game's window the helper made always on top: undone ([`Self::unpin`]) when the signal
     /// goes off, the game leaves the front, or its window changes — kept across ticks until then.
     pinned: Option<Pinned>,
+    /// The app's names as last said ([`Self::note_naming`]): a change is said once.
+    naming: Naming,
+    /// The game's index in the record: its launches wait for [`crate::launch_name`] of it.
+    index: usize,
+    /// The record's only game, with one window: `Allow` alone lets it launch — the one window
+    /// closed is the game not running — and its window is brought forward without a name, as
+    /// before places. Any other record: `Launch.<index>`, and only a named window.
+    alone: bool,
+    /// How its program is started from the task.
+    start: crate::Start,
+    /// Its windows: one goes as released; several, the rule of [`Self::may_launch`].
+    slots: usize,
+    /// Whether the helper launches it at all (`Served::launches`); else it is never closed as hung.
+    launches: bool,
+    /// Why a launch is not made, as last said ([`Self::may_launch`]): a change is said once.
+    refused: Option<String>,
 }
 
 impl Supervisor {
+    /// One game of the record (`Served`): its index, its clients at most, whether launched,
+    /// whether it is the record's only game with one window, and how it is started.
+    pub fn serve(
+        mut self,
+        index: usize,
+        slots: usize,
+        launches: bool,
+        alone: bool,
+        start: crate::Start,
+    ) -> Self {
+        (self.index, self.slots, self.launches) = (index, slots, launches);
+        (self.alone, self.start) = (alone, start);
+        self
+    }
+
     pub fn new(record: Record, now: Instant) -> Self {
         Self {
             record,
@@ -1227,10 +1386,18 @@ impl Supervisor {
             window_owner: None,
             window_gone_at: None,
             resident_loaders: Vec::new(),
+            lingering: None,
             launch_pending: false,
             pending_relaunch: false,
             failed_launch: None,
             pinned: None,
+            naming: Naming::default(),
+            index: 0,
+            alone: true,
+            start: crate::Start::AsTask,
+            slots: 1,
+            launches: true,
+            refused: None,
         }
     }
 
@@ -1732,19 +1899,25 @@ impl Supervisor {
             log.line(
                 Level::Info,
                 &format!(
-                    "the process the helper started (pid {pid}) exited with code {}",
-                    code.map_or("-".to_string(), |c| c.to_string())
+                    "the process the helper started (pid {pid}) exited with code {}{}",
+                    code.map_or("-".to_string(), |c| c.to_string()),
+                    obs.launched_exit_note
+                        .as_ref()
+                        .map_or(String::new(), |note| format!(" ({note})"))
                 ),
             );
         }
         self.note_unreadable(&obs, log);
+        self.note_naming(&obs, log);
         let running = !obs.game_pids.is_empty() || !obs.unreadable.is_empty();
         self.follow_game(now, running, &obs, log);
+        self.note_lingering(&obs, log);
         self.follow_window(now, &obs, log);
         if running {
             self.watch_window(now, &obs, desktop, log);
-        } else {
-            self.maybe_launch(now, desktop, log);
+        }
+        if self.allowed {
+            self.maybe_launch(now, running, &obs, desktop, log);
         }
         // The signal went off during this tick, seen right before an action: nothing more on it.
         if !self.allowed {
@@ -1929,6 +2102,7 @@ impl Supervisor {
                 launch,
                 ..Period::default()
             };
+            self.dirty = true;
             self.last_summary = now;
             log.line(
                 Level::Info,
@@ -2163,16 +2337,62 @@ impl Supervisor {
                     self.dirty = true;
                 }
             }
-            if obs.window.is_some() && !launch.window_seen {
+            // Its window: of a process that showed none at the launch — not another client's.
+            let come = obs.window_pids.iter().any(|p| !launch.before.contains(p));
+            if come && !launch.window_seen {
                 launch.window_seen = true;
+                launch.client = obs
+                    .window_pids
+                    .iter()
+                    .copied()
+                    .find(|p| !launch.before.contains(p));
                 log.line(
                     Level::Info,
                     &format!("the game's window is up {} after the launch", secs(after)),
                 );
             }
             if running {
+                // A client beside others: no window of its own in time is a failed start (the
+                // count of a windowless launch, `watch_window`, stops at any window of the game).
+                // A second-client launch carried over from an earlier session is judged the same
+                // here: counted from its launch, a failed start of this session.
+                if !launch.before.is_empty() && !launch.window_seen && after >= WINDOW_WITHIN {
+                    let what = format!(
+                        "no window of a new client {} after the launch (pid {}; clients before it \
+                         {:?}): nothing is closed beside them",
+                        secs(after),
+                        launch.pid,
+                        launch.before
+                    );
+                    // Its program, still running, holds the next launch until it is gone.
+                    self.lingering = launch.exit.is_none().then_some(launch.pid);
+                    self.period.launch = None;
+                    self.period.gone_at = Some(now);
+                    self.failed_start(now, what, log);
+                    return;
+                }
+                // A client beside others is judged by its own process: gone, or its window not up
+                // at the minute's mark, is a failed start — the others running say nothing of it.
+                if !launch.before.is_empty() && launch.window_seen && !launch.survived {
+                    let client = launch.client.unwrap_or(launch.pid);
+                    // `pids`: the game's processes at this look (set above while it runs).
+                    let exited = !launch.pids.contains(&client);
+                    if exited || (after >= FAST_EXIT_WITHIN && !come) {
+                        let what = format!(
+                            "the new client (pid {client}) {} {} after the launch: nothing is \
+                             closed beside the others",
+                            if exited { "is gone" } else { "has no window" },
+                            secs(after)
+                        );
+                        self.lingering = launch.exit.is_none().then_some(launch.pid);
+                        self.period.launch = None;
+                        self.period.gone_at = Some(now);
+                        self.failed_start(now, what, log);
+                        return;
+                    }
+                }
                 // Its window up at the minute's mark, not only once before it.
-                if obs.window.is_some() && !launch.survived && after >= FAST_EXIT_WITHIN {
+                if come && !launch.survived && after >= FAST_EXIT_WITHIN {
                     launch.survived = true;
                     if self.period.failed_starts > 0 {
                         log.line(
@@ -2383,7 +2603,10 @@ impl Supervisor {
         }
         let since = *self.period.window_since.get_or_insert(now);
         let up = now.saturating_duration_since(since);
-        if up >= FAST_EXIT_WITHIN && self.failed_launch.is_some() {
+        // With more windows than one, a window up says nothing of the client given up on: the
+        // mark stays while the give-up holds.
+        let given_up_beside = self.period.gave_up && self.slots > 1;
+        if up >= FAST_EXIT_WITHIN && self.failed_launch.is_some() && !given_up_beside {
             self.clear_failed_launch(
                 &format!(
                     "the game's window has been up {} on end ({})",
@@ -2396,6 +2619,25 @@ impl Supervisor {
                 ),
                 log,
             );
+        }
+    }
+
+    /// The program of a failed launch is gone: Windows said it exited, or it is no longer among
+    /// the game's processes.
+    fn note_lingering(&mut self, obs: &Observation, log: &mut impl Log) {
+        let Some(pid) = self.lingering else {
+            return;
+        };
+        let exited = obs.launched_exit.is_some_and(|(p, _)| p == pid);
+        if exited || !(obs.game_pids.contains(&pid) || obs.unreadable.contains(&pid)) {
+            log.line(
+                Level::Info,
+                &format!(
+                    "the program of the failed launch (pid {pid}) is gone: launches may go on"
+                ),
+            );
+            self.lingering = None;
+            self.dirty = true;
         }
     }
 
@@ -2458,40 +2700,110 @@ impl Supervisor {
         Some(min.max(paused))
     }
 
-    fn maybe_launch(&mut self, now: Instant, desktop: &mut impl Desktop, log: &mut impl Log) {
-        if self.period.gave_up {
-            return;
+    /// The one rule of a launch. The core decides that a launch is wanted (it holds `Launch.<index>`
+    /// only while a session stands on a closed window of the game); the helper starts one at a time
+    /// and judges its own launch. A game with one window goes as released: only while nothing of
+    /// it runs and no loader's handover is awaited — and, unless it is the record's only game,
+    /// when asked. A game with several: fewer processes show a window of it than it has windows
+    /// (a fuse: a client beyond them serves nobody); its last launch is settled — its client's
+    /// window came and its minute is judged, or it failed and the program the helper started is
+    /// gone ([`Self::lingering`]); asked. Then for both: the record lets the helper launch it, no
+    /// give-up, the pause over. No other process is consulted: a client the person starts at the
+    /// same moment may make one client more (an accepted cost). `Some`: why, for the log.
+    fn may_launch(
+        &mut self,
+        now: Instant,
+        running: bool,
+        obs: &Observation,
+        desktop: &mut impl Desktop,
+        log: &mut impl Log,
+    ) -> Option<String> {
+        let launch = self.period.launch.as_ref();
+        let windows = obs.window_pids.len();
+        let index = self.index;
+        let refused = if self.slots == 1 {
+            // One window: as released — only while nothing of the game runs, no loader's handover
+            // awaited.
+            (running || launch.is_some_and(|l| l.handover_since.is_some()))
+                .then(|| "the game runs, or its loader's handover is awaited".to_string())
+        } else if windows >= self.slots {
+            // The fuse: a client beyond the windows is no place and serves nobody.
+            Some(format!(
+                "the list is full: {windows} windows of {}",
+                self.slots
+            ))
+        } else if let Some(pid) = self.lingering {
+            Some(format!(
+                "the last launch is not settled: its program (pid {pid}) still runs"
+            ))
+        } else if launch.is_some_and(|l| !l.survived) {
+            // The last launch waits for its window, its loader's handover, or its minute: one at
+            // a time, whatever the pause since it ([`LAUNCH_MIN_INTERVAL`] may pass meanwhile).
+            Some("the last launch is not settled: its window or its minute awaited".to_string())
+        } else {
+            None
         }
-        // The last launch waits for its loader's handover: it is not over — whatever the pause
-        // since it ([`LAUNCH_MIN_INTERVAL`] may pass meanwhile). Said when the wait began.
-        if self
-            .period
-            .launch
-            .as_ref()
-            .is_some_and(|launch| launch.handover_since.is_some())
-        {
-            return;
+        .or_else(|| (!self.launches).then(|| "its rule is not «Запускать игру»".to_string()))
+        .or_else(|| {
+            self.period
+                .gave_up
+                .then(|| "given up this session".to_string())
+        })
+        .or_else(|| {
+            let asked = (!self.alone).then(|| desktop.launch_signal(index));
+            asked.filter(|s| *s != Signal::Allowed).map(|s| match s {
+                Signal::Unreadable(e) => format!("Launch.{index} unreadable ({e})"),
+                _ => format!("not asked (Launch.{index})"),
+            })
+        });
+        if self.refused != refused {
+            if let Some(why) = &refused {
+                log.line(Level::Debug, &format!("no launch: {why}"));
+            }
+            self.refused.clone_from(&refused);
         }
-        let due = self.next_launch_at();
+        if refused.is_some() {
+            return None;
+        }
         let why = match (self.period.last_launch, self.period.failed_starts) {
+            (_, 0) if running => format!("a client more: {windows} of {} windows up", self.slots),
             (None, _) => "the first launch this session".to_string(),
             (Some(_), 0) => "the game is not running".to_string(),
             (Some(_), n) => format!("after {n} failed start(s), a pause of {}", secs(backoff(n))),
         };
-        if let Some(due) = due.filter(|due| now < *due) {
+        if let Some(due) = self.next_launch_at().filter(|due| now < *due) {
             if !self.period.waiting_noted {
                 self.period.waiting_noted = true;
                 log.line(
                     Level::Info,
                     &format!(
-                        "the game is not running; the next launch in {} ({why})",
+                        "{}the next launch in {} ({why})",
+                        if running {
+                            ""
+                        } else {
+                            "the game is not running; "
+                        },
                         secs(due - now)
                     ),
                 );
             }
-            return;
+            return None;
         }
         self.period.waiting_noted = false;
+        Some(why)
+    }
+
+    fn maybe_launch(
+        &mut self,
+        now: Instant,
+        running: bool,
+        obs: &Observation,
+        desktop: &mut impl Desktop,
+        log: &mut impl Log,
+    ) {
+        let Some(why) = self.may_launch(now, running, obs, desktop, log) else {
+            return;
+        };
         let exe = self.record.launch_exe.clone();
         if !self.act_allowed(now, &format!("launching {exe} ({why})"), desktop, log) {
             return;
@@ -2499,16 +2811,38 @@ impl Supervisor {
         log.line(Level::Info, &format!("launching {exe}: {why}"));
         self.period.last_launch = Some(now);
         self.dirty = true;
-        match desktop.launch(&exe) {
+        match desktop.launch(&exe, self.start, log) {
             Ok(pid) => {
                 self.period.launches += 1;
-                self.period.launch = Some(Launch::new(now, pid));
+                // With three windows or more, this may replace the tracking of the last client
+                // while its window is up but its minute not over: that one's survival is not
+                // judged.
+                self.period.launch = Some(Launch::new(now, pid, obs.window_pids.clone()));
                 log.line(
                     Level::Info,
                     &format!(
-                        "started {} as pid {pid} (launch {} this session)",
+                        "started {} as pid {pid}{} (launch {} this session)",
                         file_name(&exe),
+                        match self.start {
+                            crate::Start::Unelevated => ", with the shell's token",
+                            crate::Start::AsTask => "",
+                        },
                         self.period.launches
+                    ),
+                );
+            }
+            Err(LaunchError::ElevationRequired) if self.start == crate::Start::Unelevated => {
+                self.needs_setup = Some(
+                    "Windows needs administrator for the launch exe and refused its start with \
+                     the shell's token (ERROR_ELEVATION_REQUIRED, 740)"
+                        .to_string(),
+                );
+                log.line(
+                    Level::Error,
+                    &format!(
+                        "launching {exe}: Windows answered ERROR_ELEVATION_REQUIRED (740) to the \
+                         start with the shell's token — the exe asks for administrator now; no \
+                         more launches until the owner confirms the setup again"
                     ),
                 );
             }
@@ -2576,7 +2910,8 @@ impl Supervisor {
             return;
         }
         // Only processes whose path was read are ever closed: with none, there is nothing to count.
-        if obs.game_pids.is_empty() {
+        // A game the helper never launches is never closed either.
+        if obs.game_pids.is_empty() || !self.launches {
             self.period.blind = None;
             return;
         }
@@ -3132,6 +3467,21 @@ impl Supervisor {
         }
     }
 
+    /// The app's names among the game's windows, said once per change: several named or a name not
+    /// read is unexpected (another process made a name, or a name is not an event).
+    fn note_naming(&mut self, obs: &Observation, log: &mut impl Log) {
+        if obs.naming == self.naming {
+            return;
+        }
+        let level = if obs.naming.named.len() > 1 || !obs.naming.unread.is_empty() {
+            Level::Warn
+        } else {
+            Level::Debug
+        };
+        log.line(level, &obs.naming.describe());
+        self.naming = obs.naming.clone();
+    }
+
     fn left_alone(&mut self, why: Option<String>, log: &mut impl Log) {
         if why == self.left_alone {
             return;
@@ -3149,8 +3499,12 @@ impl Supervisor {
         desktop: &mut impl Desktop,
         log: &mut impl Log,
     ) {
+        // The window brought forward: the one the app names; the game's window without a name only
+        // when it is `alone` — several games, or clients of one, would take the front from each
+        // other.
+        let target = obs.named.or(obs.window.filter(|_| self.alone));
         if let Some(pinned) = &self.pinned {
-            let why = match obs.window {
+            let why = match target {
                 None => Some("the game's window is gone"),
                 Some(w) if w.id != pinned.window.id => Some("the game's window changed"),
                 Some(_) if obs.foreground != Foreground::Game => Some("the game left the front"),
@@ -3160,12 +3514,17 @@ impl Supervisor {
                 self.unpin(now, why, desktop, log);
             }
         }
-        if !(obs.window.is_some_and(|w| !w.minimized) && obs.foreground == Foreground::Game) {
+        if !(target.is_some_and(|w| !w.minimized) && obs.foreground == Foreground::Game) {
             // Raising starts over when the game is in front again.
             self.period.raise = RaiseRetry::default();
         }
-        let Some(window) = obs.window else {
-            self.left_alone(Some("no game window to bring forward".to_string()), log);
+        let Some(window) = target else {
+            let why = if obs.window.is_some() {
+                "no window of this game is named"
+            } else {
+                "no game window to bring forward"
+            };
+            self.left_alone(Some(why.to_string()), log);
             return;
         };
         let (front, front_exe) = match &obs.foreground {
@@ -3216,16 +3575,27 @@ impl Supervisor {
         };
         self.left_alone(None, log);
         let retry = &mut self.period.focus;
-        if retry.refused_on.is_some_and(|w| w != front) {
-            log.line(
-                Level::Debug,
-                &format!(
-                    "another window is in front now ({front_exe}): focus tries start over after \
-                     {} refused",
-                    retry.refused
-                ),
-            );
-            *retry = FocusRetry::default();
+        // Keyed on the front and the NAMED window only: a game window chosen as before names may
+        // change under a refusing front without the tries starting over.
+        let named = obs.named.map(|w| w.id);
+        if let Some((was_front, was_named)) = retry.refused_on {
+            let changed = if was_front != front {
+                Some(format!("another window is in front now ({front_exe})"))
+            } else if was_named != named {
+                Some(format!("the app names another window ({named:x?})"))
+            } else {
+                None
+            };
+            if let Some(changed) = changed {
+                log.line(
+                    Level::Debug,
+                    &format!(
+                        "{changed}: focus tries start over after {} refused",
+                        retry.refused
+                    ),
+                );
+                *retry = FocusRetry::default();
+            }
         }
         if retry.retry_at.is_some_and(|at| now < at) {
             return;
@@ -3269,7 +3639,7 @@ impl Supervisor {
                 retry.refused += 1;
                 let delay = focus_delay(retry.refused);
                 retry.retry_at = Some(now + delay);
-                retry.refused_on = Some(front);
+                retry.refused_on = Some((front, named));
                 self.totals.focus_refused += 1;
                 let refused = retry.refused;
                 // What held the front, for the next field report: a cloaked shell window of a
@@ -3576,6 +3946,10 @@ mod tests {
         raise_error: Option<String>,
         unpins: Vec<GameWindow>,
         unpin_refused: bool,
+        /// The games whose `Launch.<index>` is set.
+        launch_signals: Vec<usize>,
+        /// How each launch was started.
+        started_as: Vec<crate::Start>,
     }
 
     impl Desktop for Fake {
@@ -3586,6 +3960,13 @@ mod tests {
                 .or_else(|| self.tick_signal.clone())
                 .unwrap_or(Signal::Absent)
         }
+        fn launch_signal(&mut self, index: usize) -> Signal {
+            if self.launch_signals.contains(&index) {
+                Signal::Allowed
+            } else {
+                Signal::Absent
+            }
+        }
         fn now(&mut self) -> Instant {
             self.tick_at.unwrap() + self.tick_takes
         }
@@ -3595,14 +3976,24 @@ mod tests {
                 Some(e) => Err(e.clone()),
                 // The exit of the process the helper started is said once, as Windows' is.
                 None => {
-                    let obs = self.obs.clone();
+                    let mut obs = self.obs.clone();
+                    // As the look: the window chosen is one of those with a window.
+                    if obs.window_pids.is_empty() {
+                        obs.window_pids = obs.window.iter().map(|w| w.pid).collect();
+                    }
                     self.obs.launched_exit = None;
                     Ok(obs)
                 }
             }
         }
-        fn launch(&mut self, exe: &str) -> Result<u32, LaunchError> {
+        fn launch(
+            &mut self,
+            exe: &str,
+            how: crate::Start,
+            _: &mut impl Log,
+        ) -> Result<u32, LaunchError> {
             self.launches.push(exe.to_string());
+            self.started_as.push(how);
             match &self.launch_error {
                 Some(e) => Err(e.clone()),
                 None => Ok(1000 + self.launches.len() as u32),
@@ -3717,6 +4108,7 @@ mod tests {
         fn new() -> Self {
             Self::with(record())
         }
+        /// The record's only game, with one window: no `Launch.0`, no name — as released.
         fn with(record: Record) -> Self {
             let t0 = Instant::now();
             Self {
@@ -7182,5 +7574,572 @@ mod tests {
         assert_eq!(focus_delay(4), Duration::from_secs(8));
         assert_eq!(focus_delay(5), FOCUS_RETRY_MAX);
         assert_eq!(focus_delay(99), FOCUS_RETRY_MAX);
+    }
+
+    fn candidate(window: usize, pid: u32, named: Result<bool, String>) -> Candidate {
+        Candidate { window, pid, named }
+    }
+
+    /// The rule before names, as `find_window` had it: the first match, replaced by the one in
+    /// front if a later match is it.
+    fn before_names(candidates: &[Candidate], front: usize) -> Option<(usize, u32)> {
+        let mut window = None;
+        for c in candidates {
+            if window.is_none() || c.window == front {
+                window = Some((c.window, c.pid));
+            }
+        }
+        window
+    }
+
+    /// With no name — the app's `front: None`, an older app — the choice and the front's judgment
+    /// are exactly what they were before names, for every order of windows and every front.
+    #[test]
+    fn with_no_name_the_choice_is_the_one_before_names() {
+        let windows = [(0x10, 7), (0x20, 8), (0x30, 7)];
+        let game_pids = [7, 8, 9];
+        for len in 0..=windows.len() {
+            for start in 0..windows.len() {
+                let candidates: Vec<Candidate> = (0..len)
+                    .map(|i| {
+                        let (w, p) = windows[(start + i) % windows.len()];
+                        candidate(w, p, Ok(false))
+                    })
+                    .collect();
+                for front in [0, 0x10, 0x20, 0x30, 0x99] {
+                    let chosen = choose_window(&candidates, front, &game_pids);
+                    assert_eq!(chosen.window, before_names(&candidates, front));
+                    assert_eq!(chosen.named, None);
+                    assert_eq!(chosen.front_pids, game_pids);
+                    assert_eq!(chosen.naming, Naming::default());
+                }
+            }
+        }
+    }
+
+    /// One named window is the one brought forward, whatever is in front, and the front is judged
+    /// against its process alone: the other client in front is a window to bring it forward from.
+    /// The game's window the other rules read stays the one before names.
+    #[test]
+    fn one_named_window_is_brought_forward_and_the_front_is_judged_by_its_process() {
+        let candidates = [candidate(0x10, 7, Ok(false)), candidate(0x20, 8, Ok(true))];
+        for front in [0x10, 0x20, 0x99] {
+            let chosen = choose_window(&candidates, front, &[7, 8]);
+            assert_eq!(chosen.window, before_names(&candidates, front));
+            assert_eq!(chosen.named, Some((0x20, 8)));
+            assert_eq!(chosen.front_pids, [8]);
+            assert_eq!(chosen.naming.named, [(0x20, 8)]);
+        }
+    }
+
+    /// Several named (another process made a name), or a name not read: the names are ignored —
+    /// the choice before names — and the naming says why.
+    #[test]
+    fn several_names_or_an_unread_one_are_ignored() {
+        let two = [candidate(0x10, 7, Ok(true)), candidate(0x20, 8, Ok(true))];
+        let chosen = choose_window(&two, 0x20, &[7, 8]);
+        assert_eq!(chosen.named, None);
+        assert_eq!(chosen.front_pids, [7, 8]);
+        assert_eq!(chosen.naming.named.len(), 2);
+        assert!(chosen.naming.describe().ends_with(": ignored"));
+        let unread = [
+            candidate(0x10, 7, Ok(false)),
+            candidate(0x20, 8, Err("not an event".into())),
+        ];
+        let chosen = choose_window(&unread, 0x99, &[7, 8]);
+        assert_eq!(chosen.named, None);
+        assert_eq!(chosen.front_pids, [7, 8]);
+        assert_eq!(chosen.naming.unread, [(0x20, "not an event".to_string())]);
+        assert!(chosen.naming.describe().contains("not an event"));
+        // An unread name beside a read one: the read one is followed.
+        let beside = [
+            candidate(0x10, 7, Ok(true)),
+            candidate(0x20, 8, Err("denied".into())),
+        ];
+        assert_eq!(choose_window(&beside, 0x20, &[7, 8]).named, Some((0x10, 7)));
+        assert_eq!(
+            Naming::default().describe(),
+            "the app's names: (window, pid) [], not read []: none"
+        );
+    }
+
+    /// The helper with a named window: the other client in front is left for it (the focus ladder
+    /// on the named one, the signal read again first); the game's window as before names stays the
+    /// one the other rules read; the names said once per change; a refused try on one named window
+    /// does not hold back the next named one, said so.
+    #[test]
+    fn the_named_window_is_brought_forward_from_under_the_other_client() {
+        let mut run = Run::new();
+        run.fake.obs.game_pids = vec![7, 8];
+        let named = GameWindow {
+            id: 0x20,
+            pid: 8,
+            minimized: false,
+        };
+        let other = GameWindow {
+            id: 0x10,
+            pid: 7,
+            minimized: false,
+        };
+        // Client 7's window in front, as before names; judged against pid 8 alone.
+        run.fake.obs.window = Some(other);
+        run.fake.obs.named = Some(named);
+        run.fake.obs.foreground = Foreground::Other {
+            window: 0x10,
+            exe: "ScrydeGame.bin".into(),
+        };
+        run.fake.obs.naming.named = vec![(0x20, 8)];
+        run.on(0.0);
+        assert_eq!(run.fake.focuses, [named]);
+        assert_eq!(
+            run.log.count_at(
+                Level::Debug,
+                "(window, pid) [(32, 8)], not read []: followed"
+            ),
+            1
+        );
+        // Refused under an administrator's window: the next try waits a second …
+        run.fake.obs.foreground = Foreground::Other {
+            window: 0x5,
+            exe: "elevated.exe".into(),
+        };
+        run.on(0.5);
+        assert_eq!(
+            run.fake.focuses.len(),
+            2,
+            "another window in front: at once"
+        );
+        run.on(1.0);
+        assert_eq!(
+            run.fake.focuses.len(),
+            2,
+            "refused at 0.5 s: the next at 1.5 s"
+        );
+        // … unless the app names another window: tried at once, under the same front.
+        run.fake.obs.named = Some(other);
+        run.fake.obs.naming.named = vec![(0x10, 7)];
+        run.on(1.2);
+        assert_eq!(run.fake.focuses, [named, named, other]);
+        assert_eq!(
+            run.log
+                .count("another window is in front now (elevated.exe)"),
+            1
+        );
+        assert_eq!(run.log.count("the app names another window"), 1);
+        // The signal off right before the action: nothing is done.
+        run.fake.rereads.push_back(Signal::NotSet);
+        run.on(10.0);
+        assert_eq!(run.fake.focuses.len(), 3);
+        // The name gone: said once, and the game's window as before is brought forward again.
+        run.fake.obs.named = None;
+        run.fake.obs.naming = Naming::default();
+        run.on(20.0);
+        run.on(20.5);
+        assert_eq!(run.log.count("(window, pid) [], not read []: none"), 1);
+        assert_eq!(run.fake.focuses.last(), Some(&other));
+        // Never a line while no name ever came: today's helper's log.
+        let mut plain = Run::new();
+        plain.game(&[10], true);
+        plain.on(0.0);
+        assert_eq!(plain.log.count("the app's names"), 0);
+    }
+
+    /// With no names, the game's window changing under a refusing front does not start the tries
+    /// over: the released back-off (1 s, 2 s, …) and no line about another window.
+    #[test]
+    fn without_names_a_new_game_window_keeps_the_back_off() {
+        let mut run = Run::new();
+        run.game(&[10, 11], true);
+        run.fake.obs.foreground = Foreground::Other {
+            window: 5,
+            exe: "elevated.exe".into(),
+        };
+        run.on(0.0);
+        assert_eq!(run.fake.focuses.len(), 1, "refused at 0: the next at 1 s");
+        run.fake.obs.window = Some(GameWindow {
+            id: 78,
+            pid: 10,
+            minimized: false,
+        });
+        run.on(0.5);
+        assert_eq!(run.fake.focuses.len(), 1);
+        run.on(1.0);
+        run.on(1.5);
+        run.on(2.5);
+        assert_eq!(run.fake.focuses.len(), 2, "refused at 1 s: the next at 3 s");
+        assert_eq!(run.log.count("focus tries start over"), 0);
+    }
+
+    /// Two names, or one not read: said once as a warning.
+    #[test]
+    fn several_names_are_said_once_as_a_warning() {
+        let mut run = Run::new();
+        run.game(&[7, 8], true);
+        run.fake.obs.naming = Naming {
+            named: vec![(0x10, 7), (0x20, 8)],
+            unread: vec![(0x30, "not an event".into())],
+        };
+        run.on(0.0);
+        run.on(0.5);
+        assert_eq!(run.log.count_at(Level::Warn, ": ignored"), 1);
+        assert_eq!(run.log.count("not an event"), 1);
+    }
+
+    /// Game `index` of the record with `slots` windows, launched by its rule or not.
+    fn served(index: usize, slots: usize, launches: bool) -> Run {
+        let mut run = Run::new();
+        run.sup = Supervisor::new(record(), run.t0).serve(
+            index,
+            slots,
+            launches,
+            false,
+            crate::Start::AsTask,
+        );
+        run
+    }
+
+    #[test]
+    fn a_new_allowed_period_is_dirty_even_when_the_state_file_is_unchanged() {
+        let mut run = served(0, 2, true);
+        run.game(&[10, 11], true);
+        run.fake.obs.window_pids = vec![10, 11];
+        run.on(0.0);
+        assert_eq!(run.sup.state(), HelperState::Running);
+        assert!(run.sup.take_dirty());
+        run.at(0.5, Signal::NotSet);
+        assert!(run.sup.take_dirty());
+
+        let now = run.t0 + Duration::from_secs(1);
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let before = run.sup.state_file(now, wall, 7, true);
+
+        // A failed snapshot leaves the last published state and counters intact.
+        run.fake.observe_error = Some("snapshot failed".into());
+        run.on(1.0);
+        assert_eq!(run.sup.state_file(now, wall, 7, true), before);
+        assert!(run.sup.take_dirty(), "a new allowed period is dirty");
+
+        run.on(1.5);
+        assert!(!run.sup.take_dirty(), "a continuing period stays clean");
+    }
+
+    /// The per-game signal: game 1's launch is asked for — game 0 is never launched for it, nor
+    /// with the app's Allow alone; with Allow off nothing is looked at, whatever the per-game
+    /// events say.
+    #[test]
+    fn a_game_launches_only_on_its_own_signal_and_allow() {
+        let mut zero = served(0, 1, true);
+        zero.fake.launch_signals = vec![1];
+        zero.on_through(0.0, 40.0);
+        assert!(
+            zero.fake.launches.is_empty(),
+            "Launch.1 never launches game 0"
+        );
+        assert_eq!(zero.log.count("no launch: not asked (Launch.0)"), 1);
+        let mut one = served(1, 1, true);
+        one.fake.launch_signals = vec![1];
+        one.at(0.0, Signal::NotSet);
+        one.at(0.5, Signal::Absent);
+        assert_eq!((one.fake.observed, one.fake.launches.len()), (0, 0));
+        one.on(1.0);
+        assert_eq!(one.fake.launches.len(), 1);
+    }
+
+    /// The record's only game with one window launches on Allow alone and is brought forward
+    /// without a name, as released (what an app that names nothing and asks no launch gets); a
+    /// game with two windows, or one of several games, needs its `Launch.<index>` and a name.
+    #[test]
+    fn only_a_lone_game_with_one_window_goes_by_allow_alone() {
+        let mut alone = Run::new();
+        alone.on(0.0);
+        assert_eq!(alone.fake.launches.len(), 1, "Allow alone launches it");
+        let mut alone = Run::new();
+        alone.game(&[10], true);
+        alone.fake.obs.foreground = Foreground::Other {
+            window: 5,
+            exe: "elevated.exe".into(),
+        };
+        alone.on(0.0);
+        assert_eq!(alone.fake.focuses.len(), 1, "its window without a name");
+        for strict in [served(0, 2, true), served(0, 1, true)] {
+            let mut run = strict;
+            run.on_through(0.0, 40.0);
+            assert!(run.fake.launches.is_empty(), "no launch on Allow alone");
+            run.game(&[10], true);
+            run.fake.obs.foreground = Foreground::Other {
+                window: 5,
+                exe: "elevated.exe".into(),
+            };
+            run.on_through(40.5, 45.0);
+            assert!(run.fake.focuses.is_empty(), "no focus without a name");
+            assert!(run.fake.launches.is_empty());
+        }
+    }
+
+    /// Each game's program at its own level: an ordinary game under an administrator task only
+    /// through the shell's token — never as the task — and the pid that start returns is the one
+    /// tracked; an administrator game as the task. A failed token start is a failed launch,
+    /// counted, with its reason, and nothing else is tried.
+    #[test]
+    fn an_ordinary_game_under_an_administrator_task_starts_only_unelevated() {
+        use crate::{RunLevel, Start};
+        assert_eq!(
+            [
+                Start::of(RunLevel::Highest, RunLevel::Lua),
+                Start::of(RunLevel::Highest, RunLevel::Highest),
+                Start::of(RunLevel::Lua, RunLevel::Lua),
+            ],
+            [Start::Unelevated, Start::AsTask, Start::AsTask]
+        );
+        let as_served = |start| {
+            let mut run = Run::new();
+            run.sup = Supervisor::new(record(), run.t0).serve(0, 1, true, true, start);
+            run
+        };
+        let mut ordinary = as_served(Start::Unelevated);
+        ordinary.on(0.0);
+        assert_eq!(ordinary.fake.started_as, [Start::Unelevated]);
+        let tracked = ordinary.sup.period.launch.as_ref().map(|l| l.pid);
+        assert_eq!(tracked, Some(1001), "the pid the token start returned");
+        assert_eq!(ordinary.log.count("as pid 1001, with the shell's token"), 1);
+        let mut admin = as_served(Start::AsTask);
+        admin.on(0.0);
+        assert_eq!(admin.fake.started_as, [Start::AsTask]);
+        let mut failing = as_served(Start::Unelevated);
+        failing.fake.launch_error = Some(LaunchError::Other(
+            "CreateProcessWithTokenW: access denied (0x80070005)".into(),
+        ));
+        failing.on(0.0);
+        failing.on(0.5);
+        assert_eq!(
+            failing.fake.started_as,
+            [Start::Unelevated],
+            "nothing else tried"
+        );
+        assert_eq!(failing.sup.period.failed_starts, 1);
+        assert!(failing.sup.needs_setup.is_none());
+        assert_eq!(
+            failing.log.count("CreateProcessWithTokenW: access denied"),
+            1
+        );
+        // Windows asking for elevation (740) is the setup's to answer, as with the task's start.
+        let mut needs_admin = as_served(Start::Unelevated);
+        needs_admin.fake.launch_error = Some(LaunchError::ElevationRequired);
+        needs_admin.on(0.0);
+        assert!(needs_admin.sup.needs_setup.is_some() && needs_admin.sup.period.failed_starts == 0);
+        let said = needs_admin.sup.needs_setup.clone().unwrap_or_default();
+        assert!(
+            said.contains("the shell's token") && !said.contains("runs without"),
+            "{said}"
+        );
+    }
+
+    /// A game the record does not let the helper launch (no «Запускать игру») is never launched,
+    /// never closed as hung and never pending, whatever is asked.
+    #[test]
+    fn a_game_not_launched_by_its_record_is_never_launched_or_closed() {
+        let mut run = served(0, 2, false);
+        run.fake.launch_signals = vec![0];
+        run.on_through(0.0, 40.0);
+        run.game(&[11], true);
+        run.on_through(40.5, 50.0);
+        run.game(&[11], false);
+        run.on_through(50.5, 400.0);
+        assert!(run.fake.launches.is_empty() && run.fake.closes.is_empty());
+        assert!(!run.sup.launch_pending());
+    }
+
+    /// A second client: launched beside a running one only on its signal; one at a time and never
+    /// more clients than windows (a forged signal held set, or two sessions asking at once, is
+    /// one bit); not again before the pause; and judged by a window of a NEW process, never by
+    /// the client that already runs.
+    #[test]
+    fn a_second_client_is_bounded_by_the_slots_and_the_pause() {
+        let mut run = served(0, 2, true);
+        run.fake.launch_signals = vec![0];
+        run.game(&[10], true);
+        run.on(0.0);
+        assert_eq!(
+            run.fake.launches.len(),
+            1,
+            "one client of two: the second launched"
+        );
+        assert!(run.log.count("a client more: 1 of 2 windows up") >= 1);
+        // Client 10's window is up all along: that is not the new client's.
+        run.on_through(0.5, 61.0);
+        assert_eq!(run.fake.launches.len(), 1, "one launch at a time");
+        assert!(
+            run.sup.launch_pending(),
+            "the old client's window is not the launch's"
+        );
+        // The new client's window: two of two run, nothing more whatever is asked.
+        run.game(&[10, 11], true);
+        run.fake.obs.window_pids = vec![10, 11];
+        run.on_through(61.5, 200.0);
+        assert_eq!(run.fake.launches.len(), 1);
+        assert!(!run.sup.launch_pending());
+        // It closes: one of two again — the next launch at once, the pause long over.
+        run.game(&[10], true);
+        run.fake.obs.window_pids = Vec::new();
+        run.on(200.5);
+        assert_eq!(run.fake.launches.len(), 2);
+        // That one comes and exits at once: judged by its own process — a failed start, counted;
+        // the next waits out its pause.
+        run.game(&[10, 12], true);
+        run.fake.obs.window_pids = vec![10, 12];
+        run.on(201.0);
+        run.game(&[10], true);
+        run.fake.obs.window_pids = Vec::new();
+        run.on_through(201.5, 230.0);
+        assert_eq!(run.log.count("the new client (pid 12) is gone"), 1);
+        assert_eq!(run.sup.period.failed_starts, 1);
+        assert_eq!(run.fake.launches.len(), 2);
+        run.on_through(230.5, 300.0);
+        assert_eq!(run.fake.launches.len(), 3);
+    }
+
+    /// One window, as released: the game restarted between sessions with a launcher that stays,
+    /// and its window gone in the next session — closed at the released time, the launcher not a
+    /// loader starting it.
+    #[test]
+    fn a_launcher_restarted_between_sessions_does_not_hold_the_count() {
+        let mut run = Run::new();
+        run.game_with_loader(&[10], &[11], true);
+        run.on_through(0.0, 10.0);
+        run.at(10.5, Signal::NotSet);
+        run.game_with_loader(&[20], &[21], true);
+        run.on_through(12.0, 99.5);
+        run.game_with_loader(&[20], &[21], false);
+        run.on_through(100.0, 130.0);
+        assert_eq!(run.fake.closes, vec![vec![20, 21]]);
+    }
+
+    /// Two windows, asked, one up, nothing pending: launched. Its program living windowless past
+    /// the window wait is ONE failed start, and nothing more is launched while it lives — also
+    /// across Allow off and on; its client's window coming late fills the list, no third client;
+    /// the program gone, the next launch after the pause.
+    #[test]
+    fn a_failed_launch_holds_the_next_while_its_program_lives() {
+        let mut run = served(0, 2, true);
+        run.fake.launch_signals = vec![0];
+        run.game(&[10], true);
+        run.on(0.0);
+        assert_eq!(run.fake.launches.len(), 1, "asked, one window of two");
+        run.fake.obs.game_pids = vec![10, 1001];
+        run.fake.obs.loader_pids = vec![1001];
+        run.on_through(0.5, 400.0);
+        assert_eq!(run.sup.period.failed_starts, 1);
+        assert_eq!(run.fake.launches.len(), 1, "held while its program lives");
+        for cycle in 0..3 {
+            let at = 401.0 + 100.0 * f64::from(cycle);
+            run.at(at, Signal::NotSet);
+            run.on_through(at + 2.0, at + 90.0);
+        }
+        assert_eq!(run.fake.launches.len(), 1, "not one more per Allow cycle");
+        assert_eq!(run.sup.lingering, Some(1001));
+        // Its client comes late: two windows of two — full, no third client.
+        run.fake.obs.game_pids = vec![10, 1001, 13];
+        run.fake.obs.window_pids = vec![10, 13];
+        run.on_through(800.0, 900.0);
+        assert_eq!(run.fake.launches.len(), 1);
+        assert!(run.sup.period.launch.is_none() && !run.sup.launch_pending());
+        // The client closes and its program goes: the next launch after the pause.
+        run.fake.obs.game_pids = vec![10];
+        run.fake.obs.loader_pids.clear();
+        run.fake.obs.window_pids = Vec::new();
+        run.on_through(900.5, 1000.0);
+        assert_eq!(run.sup.lingering, None);
+        assert_eq!(run.fake.launches.len(), 2);
+    }
+
+    /// All windows up and the app still asking: nothing launched, said once.
+    #[test]
+    fn a_full_list_launches_nothing_whatever_is_asked() {
+        let mut run = served(0, 2, true);
+        run.fake.launch_signals = vec![0];
+        run.game(&[10, 11], true);
+        run.fake.obs.window_pids = vec![10, 11];
+        run.on_through(0.0, 100.0);
+        assert!(run.fake.launches.is_empty());
+        assert_eq!(
+            run.log.count("no launch: the list is full: 2 windows of 2"),
+            1
+        );
+    }
+
+    /// A client replaced by the person — between two sessions or within one — needs no case of
+    /// its own: one window of two, asked, launched.
+    #[test]
+    fn a_client_replaced_by_hand_is_no_special_case() {
+        for between_sessions in [true, false] {
+            let mut run = served(0, 2, true);
+            run.game_with_loader(&[5], &[10], true);
+            run.on_through(0.0, 10.0);
+            if between_sessions {
+                run.at(10.5, Signal::NotSet);
+            }
+            run.game_with_loader(&[6], &[20], true);
+            run.on(12.0);
+            run.fake.launch_signals = vec![0];
+            run.on_through(12.5, 20.0);
+            assert_eq!(
+                run.fake.launches.len(),
+                1,
+                "between sessions: {between_sessions}"
+            );
+        }
+    }
+
+    /// A new client whose window came and is gone at the minute's mark, its process still
+    /// running: a failed start, counted.
+    #[test]
+    fn a_new_client_without_its_window_at_the_minute_is_a_failed_start() {
+        let mut run = served(0, 2, true);
+        run.fake.launch_signals = vec![0];
+        run.game(&[10], true);
+        run.on(0.0);
+        assert_eq!(run.fake.launches.len(), 1);
+        run.game(&[10, 12], true);
+        run.fake.obs.window_pids = vec![10, 12];
+        run.on(1.0);
+        run.fake.obs.window_pids = vec![10];
+        run.on_through(1.5, 59.5);
+        assert_eq!(run.sup.period.failed_starts, 0, "not before the minute");
+        run.on(60.0);
+        assert_eq!(run.log.count("the new client (pid 12) has no window"), 1);
+        assert_eq!(run.sup.period.failed_starts, 1);
+    }
+
+    /// The lone game as released: anything of it running — a loader alone, or the game with its
+    /// window — and nothing is launched.
+    #[test]
+    fn a_lone_game_launches_only_while_nothing_of_it_runs() {
+        let mut loader = Run::new();
+        loader.game_with_loader(&[5], &[], false);
+        loader.on_through(0.0, 400.0);
+        let mut up = Run::new();
+        up.game(&[10], true);
+        up.on_through(0.0, 400.0);
+        assert!(loader.fake.launches.is_empty() && up.fake.launches.is_empty());
+    }
+
+    /// Second clients that never show a window: each a failed start after `WINDOW_WITHIN`, the
+    /// first client never closed; three stop the launches, and the failed-launch mark stays while
+    /// the give-up holds though the other client's window stays up.
+    #[test]
+    fn failing_second_clients_stop_at_three_and_keep_the_mark() {
+        let mut run = served(0, 2, true);
+        run.fake.launch_signals = vec![0];
+        run.game(&[10], true);
+        run.on_through(0.0, 1000.0);
+        assert_eq!(run.fake.launches.len(), MAX_FAILED_STARTS as usize);
+        assert_eq!(run.log.count("no window of a new client"), 3);
+        assert!(run.sup.period.gave_up && run.sup.failed_launch());
+        assert!(run.fake.closes.is_empty() && run.fake.terminated.is_empty());
+        assert_eq!(
+            run.sup.state(),
+            HelperState::Running,
+            "client 10's window is up"
+        );
     }
 }

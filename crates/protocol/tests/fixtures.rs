@@ -540,7 +540,9 @@ fn clipboard_fixtures_cover_both_answers_and_whole_chunks() {
             }
             AgentDataMessage::Heartbeat(_)
             | AgentDataMessage::Cursor(_)
-            | AgentDataMessage::KeyStatus(_) => {}
+            | AgentDataMessage::KeyStatus(_)
+            | AgentDataMessage::Places(_)
+            | AgentDataMessage::WindowList(_) => {}
         }
     }
     assert!(
@@ -1217,6 +1219,51 @@ fn session_request_fixtures_cover_a_quality_profile_and_none() {
     );
 }
 
+/// The places fixtures exist for their differences: a list sent unasked (no `re`), one answering a
+/// select (`re`), one refusing it (`re` and `err`), and a heartbeat carrying `pl`. Each list of
+/// monitors and game places — the kinds this agent sends — is a valid list by this crate's own
+/// rules (what the agent checks before it sends one); a list with a picked window or `wl` is
+/// refused by them. Each shape is checked for what it carries — optional fields a mirror could drop while still
+/// round-tripping the others.
+#[test]
+fn places_fixtures_cover_every_shape() {
+    use afklink_protocol::PlaceRefusal;
+    let mut unasked = false;
+    let mut answered = false;
+    let mut refused = false;
+    let mut beat = false;
+    for (file, _) in group("agent-to-viewer") {
+        match serde_json::from_value::<AgentDataMessage>(read_fixture(&file))
+            .unwrap_or_else(|e| panic!("{file}: {e}"))
+        {
+            AgentDataMessage::Places(list) => {
+                list.validate()
+                    .unwrap_or_else(|e| panic!("{file}: the contract's own list breaks {e}"));
+                match (list.re, list.err) {
+                    (None, None) => unasked = true,
+                    (Some(_), None) => answered = true,
+                    (Some(_), Some(PlaceRefusal::Unknown | PlaceRefusal::Failed)) => {
+                        refused = true;
+                    }
+                    (None, Some(_)) => panic!("{file}: err without re"),
+                }
+            }
+            AgentDataMessage::Heartbeat(hb) if hb.pl.is_some() => beat = true,
+            AgentDataMessage::Heartbeat(hb) => {
+                assert!(
+                    hb.ps.is_none() && hb.input_held.is_none(),
+                    "{file}: ps or input_held without pl"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        unasked && answered && refused && beat,
+        "{unasked} {answered} {refused} {beat}"
+    );
+}
+
 #[test]
 fn every_message_the_agent_speaks_has_a_fixture() {
     // Guards the case the round-trip tests cannot see: a variant added to the
@@ -1274,13 +1321,13 @@ fn every_message_the_agent_speaks_has_a_fixture() {
 
     let expected_input: BTreeSet<&str> = [
         "m", "r", "w", "d", "u", "k", "text", "combo", "ra", "q", "vl", "vv", "kf", "vis",
-        "cb_sync", "cb_set",
+        "cb_sync", "cb_set", "pls", "plq", "wlq",
     ]
     .into_iter()
     .collect();
 
     let expected_agent_to_viewer: BTreeSet<&str> =
-        ["hb", "cp", "cb_state", "cb_pc", "cb_ack", "ks"]
+        ["hb", "cp", "cb_state", "cb_pc", "cb_ack", "ks", "pl", "wl"]
             .into_iter()
             .collect();
 

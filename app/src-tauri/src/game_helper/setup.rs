@@ -2,9 +2,10 @@
 //! [`SETUP_ARG`] as its first argument (`system::elevate`), never by anything else. It runs before
 //! the app's log, config, Tauri or network (`super::early`): first it limits where Windows looks
 //! for DLLs it loads by name to System32 (its static imports are limited the same way by the
-//! linker, `build.rs`); then it takes everything — the action, the owner's SID, the launch exe, the
-//! game window's exe and class, the language of the task's description — from its arguments and
-//! checks them itself, reads the launch exe's manifest for the run level, writes only into the
+//! linker, `build.rs`); then it takes everything — the action, the owner's SID, the language of the
+//! task's description, each game's window exe and class, windows and launch exe — from its
+//! arguments and checks them itself with the record's own rules, reads each game's program's
+//! manifest for its run level (the task runs at the highest), writes only into the
 //! install directory (`Program Files\AFKLink\GameHelper\<SID>`) and the task, starts the task, logs
 //! every step to `setup.log` there (never to the helper's `helper.log`, which a running helper may
 //! be rotating), and exits with a code per kind of failure ([`Exit`]).
@@ -14,22 +15,92 @@
 
 use std::ffi::OsString;
 
-use afklink_game_helper::{check_class, check_launch_exe, check_path, valid_sid};
+use afklink_game_helper::{
+    check_games, default_launch_exe, same_path, sort_games, valid_sid, GameEntry, RunLevel,
+};
 use afklink_i18n::Locale;
 
 /// The first argument that makes this exe the setup; anywhere else it is an ordinary start.
 pub(crate) const SETUP_ARG: &str = "--game-helper-setup";
+/// A game's launch argument when the helper starts nothing for it.
+const NO_LAUNCH: &str = "-";
+
+/// One game as the setup is asked to put it in the record: the settings' projection of a game of
+/// the list. Its level is the setup's to read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Game {
+    pub(crate) window_exe: String,
+    pub(crate) window_class: String,
+    pub(crate) slots: u32,
+    /// What the helper starts for it: only when its rule is «Запускать игру».
+    pub(crate) launch: Option<String>,
+}
+
+impl Game {
+    /// The programs whose manifests and layers give the game's level, the higher of them: what
+    /// the helper starts; with nothing started, the window's own exe and what would be started
+    /// (the exe guessed beside it) — an administrator game runs the task as administrator even
+    /// when the helper starts nothing for it, or its window could not be brought forward.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn programs(&self) -> Vec<String> {
+        match &self.launch {
+            Some(launch) => vec![launch.clone()],
+            None => std::iter::once(self.window_exe.clone())
+                .chain(
+                    default_launch_exe(&self.window_exe, |p| p.is_file())
+                        .filter(|guess| !same_path(guess, &self.window_exe)),
+                )
+                .collect(),
+        }
+    }
+}
+
+impl From<&GameEntry> for Game {
+    /// A game as an installed record has it: what «Обновить» installs again.
+    fn from(entry: &GameEntry) -> Self {
+        Self {
+            window_exe: entry.window_exe.clone(),
+            window_class: entry.window_class.clone(),
+            slots: entry.slots,
+            launch: entry.launch.clone(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Install {
     pub(crate) sid: String,
-    pub(crate) launch_exe: String,
-    pub(crate) window_exe: String,
-    pub(crate) window_class: String,
     /// The language of the task's description in Task Scheduler (`task.gameHelper.native`): the
-    /// window's when the owner asked for the setup. Last on the command
-    /// line, `ru` or `en` exactly.
+    /// window's when the owner asked for the setup; `ru` or `en` exactly.
     pub(crate) locale: Locale,
+    /// In the settings' order; the record keeps its own ([`Install::entries`]).
+    pub(crate) games: Vec<Game>,
+}
+
+impl Install {
+    /// The record's games at `levels` (one per game, in [`Install::games`]' order), in the
+    /// record's order — or why the record would be refused (the helper crate's own check).
+    pub(crate) fn entries(
+        &self,
+        levels: Vec<(RunLevel, String)>,
+    ) -> Result<Vec<GameEntry>, String> {
+        let mut entries: Vec<GameEntry> = self
+            .games
+            .iter()
+            .zip(levels)
+            .map(|(g, (run_level, run_level_why))| GameEntry {
+                window_exe: g.window_exe.clone(),
+                window_class: g.window_class.clone(),
+                slots: g.slots,
+                run_level,
+                run_level_why,
+                launch: g.launch.clone(),
+            })
+            .collect();
+        sort_games(&mut entries);
+        check_games(&entries)?;
+        Ok(entries)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,15 +122,23 @@ impl Action {
     /// The setup's command line after the exe, one argument each.
     pub(crate) fn args(&self) -> Vec<String> {
         match self {
-            Self::Install(i) => vec![
-                SETUP_ARG.into(),
-                "install".into(),
-                i.sid.clone(),
-                i.launch_exe.clone(),
-                i.window_exe.clone(),
-                i.window_class.clone(),
-                i.locale.tag().into(),
-            ],
+            Self::Install(i) => {
+                let mut args = vec![
+                    SETUP_ARG.into(),
+                    "install".into(),
+                    i.sid.clone(),
+                    i.locale.tag().into(),
+                ];
+                for g in &i.games {
+                    args.extend([
+                        g.window_exe.clone(),
+                        g.window_class.clone(),
+                        g.slots.to_string(),
+                        g.launch.clone().unwrap_or_else(|| NO_LAUNCH.into()),
+                    ]);
+                }
+                args
+            }
             Self::Remove { sid } => vec![SETUP_ARG.into(), "remove".into(), sid.clone()],
         }
     }
@@ -68,11 +147,18 @@ impl Action {
     pub(crate) fn describe(&self) -> String {
         match self {
             Self::Install(i) => format!(
-                "install: launch {}, game window {} with class {}, owner {}, the task described in \
-                 {}",
-                i.launch_exe,
-                i.window_exe,
-                i.window_class,
+                "install: {}; owner {}, the task described in {}",
+                i.games
+                    .iter()
+                    .map(|g| format!(
+                        "game window {} with class {}, {} window(s), launch {}",
+                        g.window_exe,
+                        g.window_class,
+                        g.slots,
+                        g.launch.as_deref().unwrap_or(NO_LAUNCH)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; "),
                 i.sid,
                 i.locale.tag()
             ),
@@ -96,20 +182,29 @@ fn parse_action(rest: &[OsString]) -> Result<Action, String> {
         .map(|a| a.to_str().ok_or("an argument is not Unicode"))
         .collect::<Result<Vec<_>, _>>()?;
     match text.as_slice() {
-        ["install", sid, launch, window, class, lang] => {
+        ["install", sid, lang, games @ ..] if !games.is_empty() && games.len() % 4 == 0 => {
             if !valid_sid(sid) {
                 return Err("invalid owner SID".into());
             }
-            check_launch_exe(launch)?;
-            check_path(window, "the game window's exe")?;
-            check_class(class)?;
-            Ok(Action::Install(Install {
+            let games = games
+                .chunks(4)
+                .map(|g| {
+                    Ok(Game {
+                        window_exe: g[0].to_string(),
+                        window_class: g[1].to_string(),
+                        slots: g[2].parse().map_err(|_| "a game's windows: not a number")?,
+                        launch: (g[3] != NO_LAUNCH).then(|| g[3].to_string()),
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let install = Install {
                 sid: (*sid).to_string(),
-                launch_exe: (*launch).to_string(),
-                window_exe: (*window).to_string(),
-                window_class: (*class).to_string(),
                 locale: description_locale(lang)?,
-            }))
+                games,
+            };
+            // The record these would make, checked before anything is touched.
+            install.entries(vec![(RunLevel::Lua, String::new()); install.games.len()])?;
+            Ok(Action::Install(install))
         }
         ["remove", sid] => {
             if !valid_sid(sid) {
@@ -205,8 +300,9 @@ mod steps {
     use std::time::{Duration, Instant, SystemTime};
 
     use afklink_game_helper::{
-        manifest_execution_level, run_level_for, unix_ms, HelperLog, Level, Log, Record, RunLevel,
-        EXE_NAME, HELPER_REVISION, RECORD_FILE, RECORD_FORMAT, STATE_FILE, TASK_PRIORITY, USER_DIR,
+        manifest_execution_level, run_level_for, state_file, task_level, unix_ms, GameEntry,
+        GamesRecord, HelperLog, Level, Log, RunLevel, EXE_NAME, GAMES_MAX, HELPER_REVISION,
+        RECORD_FILE, RECORD_FORMAT_GAMES, TASK_PRIORITY, USER_DIR,
     };
     use afklink_i18n::NativeText;
 
@@ -280,52 +376,39 @@ mod steps {
     }
 
     fn install_in(dir: &Path, install: &Install, log: &mut SetupLog) -> Exit {
-        for (what, path) in [
-            ("the launch exe", &install.launch_exe),
-            ("the game window's exe", &install.window_exe),
-        ] {
-            if !Path::new(path).is_file() {
-                log.line(Level::Error, &format!("{what} {path} does not exist"));
-                return Exit::NotFound;
-            }
-        }
-        let launch = Path::new(&install.launch_exe);
-        let manifest = match system::read_manifest(launch) {
-            Ok(manifest) => manifest,
-            Err(e) => {
-                log.line(
-                    Level::Error,
-                    &format!(
-                        "{} is not a program Windows can read: {e}",
-                        install.launch_exe
-                    ),
-                );
-                return Exit::Program;
-            }
-        };
-        let level = match &manifest {
-            Some(text) => manifest_execution_level(text),
-            None => Ok(None),
-        };
-        let (layers, notes) = system::compat_layers(&install.sid, &install.launch_exe);
-        for note in notes {
-            log.line(Level::Debug, &format!("compatibility layers: {note}"));
-        }
-        let (run_level, why) =
-            run_level_for(level.as_ref().copied().map_err(String::as_str), &layers);
-        log.line(
-            Level::Info,
-            &format!(
-                "run level {} for {}: {why}{}",
-                run_level.as_str(),
-                install.launch_exe,
-                if manifest.is_none() {
-                    " (no manifest)"
-                } else {
-                    ""
+        for game in &install.games {
+            for (what, path) in [
+                ("the launch exe", game.launch.as_ref()),
+                ("the game window's exe", Some(&game.window_exe)),
+            ] {
+                if let Some(path) = path.filter(|p| !Path::new(p).is_file()) {
+                    log.line(Level::Error, &format!("{what} {path} does not exist"));
+                    return Exit::NotFound;
                 }
-            ),
-        );
+            }
+        }
+        let mut levels = Vec::new();
+        for game in &install.games {
+            let mut level = (RunLevel::Lua, Vec::new());
+            for program in game.programs() {
+                match level_of(&install.sid, &program, log) {
+                    Ok((run_level, why)) => {
+                        level.0 = task_level([level.0, run_level]);
+                        level.1.push(format!("{program}: {why}"));
+                    }
+                    Err(exit) => return exit,
+                }
+            }
+            levels.push((level.0, level.1.join("; ")));
+        }
+        let entries = match install.entries(levels) {
+            Ok(entries) => entries,
+            Err(e) => {
+                log.line(Level::Error, &format!("the record would not be valid: {e}"));
+                return Exit::Arguments;
+            }
+        };
+        let run_level = task_level(entries.iter().map(|e| e.run_level));
         let scheduler = match Scheduler::connect() {
             Ok(s) => s,
             Err(e) => {
@@ -348,7 +431,7 @@ mod steps {
             );
             return Exit::Files;
         }
-        let result = put(dir, install, run_level, &why, &scheduler, log);
+        let result = put(dir, install, entries, run_level, &scheduler, log);
         if let Err(exit) = result {
             log.line(
                 Level::Warn,
@@ -375,9 +458,11 @@ mod steps {
         log.line(
             Level::Info,
             &format!(
-                "installed and started: task {:?}, run level {}, helper revision {}, exe {}",
+                "installed and started: task {:?}, run level {} for {} game(s), helper revision \
+                 {}, exe {}",
                 system::task_name(&install.sid).to_string(),
                 run_level.as_str(),
+                install.games.len(),
                 HELPER_REVISION,
                 HELPER_SHA256
             ),
@@ -385,11 +470,46 @@ mod steps {
         Exit::Done
     }
 
+    /// The level `program` needs: its manifest's request and its compatibility layers.
+    fn level_of(sid: &str, program: &str, log: &mut SetupLog) -> Result<(RunLevel, String), Exit> {
+        let manifest = system::read_manifest(Path::new(program)).map_err(|e| {
+            log.line(
+                Level::Error,
+                &format!("{program} is not a program Windows can read: {e}"),
+            );
+            Exit::Program
+        })?;
+        let level = match &manifest {
+            Some(text) => manifest_execution_level(text),
+            None => Ok(None),
+        };
+        let (layers, notes) = system::compat_layers(sid, program);
+        for note in notes {
+            log.line(Level::Debug, &format!("compatibility layers: {note}"));
+        }
+        let (run_level, why) =
+            run_level_for(level.as_ref().copied().map_err(String::as_str), &layers);
+        log.line(
+            Level::Info,
+            &format!(
+                "run level {} for {program}: {why}{}",
+                run_level.as_str(),
+                if manifest.is_none() {
+                    " (no manifest)"
+                } else {
+                    ""
+                }
+            ),
+        );
+        Ok((run_level, why))
+    }
+
+    /// `run_level`: the task's, the highest of `games`'.
     fn put(
         dir: &Path,
         install: &Install,
+        games: Vec<GameEntry>,
         run_level: RunLevel,
-        why: &str,
         scheduler: &Scheduler,
         log: &mut SetupLog,
     ) -> Result<(), Exit> {
@@ -402,15 +522,11 @@ mod steps {
             Level::Info,
             &format!("{} written ({} bytes)", exe.display(), HELPER.len()),
         );
-        let record = Record {
-            format: RECORD_FORMAT,
+        let record = GamesRecord {
+            format: RECORD_FORMAT_GAMES,
             helper_sha256: HELPER_SHA256.to_string(),
             sid: install.sid.clone(),
-            launch_exe: install.launch_exe.clone(),
-            window_exe: install.window_exe.clone(),
-            window_class: install.window_class.clone(),
-            run_level,
-            run_level_why: why.to_string(),
+            games,
             written_ms: unix_ms(SystemTime::now()),
             // What `register_task` below sets: the app reads it back to tell this setup's task
             // from an older one, left below normal.
@@ -513,15 +629,12 @@ mod steps {
     }
 
     /// Everything but the log: the exe (waiting for a just-stopped helper to let go of it), the
-    /// record, the state, `user\`. Each removal is logged.
+    /// record, every game's state, `user\`. Each removal is logged.
     fn clear_files(dir: &Path, log: &mut SetupLog) -> Result<(), String> {
-        for name in [
-            EXE_NAME.to_string(),
-            RECORD_FILE.to_string(),
-            format!("{RECORD_FILE}.tmp"),
-            STATE_FILE.to_string(),
-            format!("{STATE_FILE}.tmp"),
-        ] {
+        let files = [EXE_NAME.to_string(), RECORD_FILE.to_string()]
+            .into_iter()
+            .chain((0..GAMES_MAX).map(state_file));
+        for name in files.flat_map(|f| [format!("{f}.tmp"), f]) {
             let path = dir.join(&name);
             let until = Instant::now() + UNLOCK_WAIT;
             loop {
@@ -561,6 +674,28 @@ mod tests {
     const LAUNCH: &str = r"D:\Games\Scryde\Scryde\ScrydeGame.exe";
     const WINDOW: &str = r"D:\Games\Scryde\Scryde\ScrydeGame.bin";
     const CLASS: &str = "ScrydeGameUnrealWWindowsViewportWindow";
+    const OTHER: &str = r"C:\Games\Other\other.exe";
+
+    fn install(locale: Locale) -> Action {
+        Action::Install(Install {
+            sid: SID.into(),
+            locale,
+            games: vec![
+                Game {
+                    window_exe: WINDOW.into(),
+                    window_class: CLASS.into(),
+                    slots: 2,
+                    launch: Some(LAUNCH.into()),
+                },
+                Game {
+                    window_exe: OTHER.into(),
+                    window_class: "Other".into(),
+                    slots: 1,
+                    launch: None,
+                },
+            ],
+        })
+    }
 
     #[test]
     fn the_setup_is_only_the_first_argument() {
@@ -573,109 +708,126 @@ mod tests {
             parse(&os(&[SETUP_ARG, "remove", SID])),
             Some(Ok(Action::Remove { sid: SID.into() }))
         );
-        let install = Action::Install(Install {
-            sid: SID.into(),
-            launch_exe: LAUNCH.into(),
-            window_exe: WINDOW.into(),
-            window_class: CLASS.into(),
-            locale: Locale::Ru,
-        });
         assert_eq!(
             parse(&os(&[
-                SETUP_ARG, "install", SID, LAUNCH, WINDOW, CLASS, "ru"
+                SETUP_ARG, "install", SID, "ru", WINDOW, CLASS, "2", LAUNCH, OTHER, "Other", "1",
+                "-"
             ])),
-            Some(Ok(install.clone()))
+            Some(Ok(install(Locale::Ru)))
         );
         // What the app passes is what the setup reads, in either language.
-        let args: Vec<OsString> = install.args().into_iter().map(OsString::from).collect();
-        assert_eq!(parse(&args), Some(Ok(install)));
-        let english = Action::Install(Install {
-            sid: SID.into(),
-            launch_exe: LAUNCH.into(),
-            window_exe: WINDOW.into(),
-            window_class: CLASS.into(),
-            locale: Locale::En,
-        });
-        let args: Vec<OsString> = english.args().into_iter().map(OsString::from).collect();
-        assert_eq!(args.last(), Some(&OsString::from("en")));
-        assert_eq!(parse(&args), Some(Ok(english)));
+        for action in [install(Locale::Ru), install(Locale::En)] {
+            let args: Vec<OsString> = action.args().into_iter().map(OsString::from).collect();
+            assert_eq!(parse(&args), Some(Ok(action)));
+        }
+        // The record keeps its own order, whatever the settings' is.
+        let Action::Install(two) = install(Locale::Ru) else {
+            unreachable!()
+        };
+        let levels = vec![
+            (RunLevel::Highest, String::new()),
+            (RunLevel::Lua, String::new()),
+        ];
+        let entries = two.entries(levels).unwrap();
+        assert_eq!(entries[0].window_exe, OTHER);
+        assert_eq!(entries[1].run_level, RunLevel::Highest);
     }
 
+    /// A game's level comes from what the helper starts; with nothing started, from the higher of
+    /// its window's exe and the exe that would be started (guessed beside it).
+    #[test]
+    fn a_game_not_started_is_judged_by_its_window_exe_and_the_would_be_launch() {
+        let dir = std::env::temp_dir().join(format!("afklink-setup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("Game.bin").to_string_lossy().into_owned();
+        let exe = dir.join("Game.exe").to_string_lossy().into_owned();
+        std::fs::write(&bin, b"fixture, never run").unwrap();
+        let none = Game {
+            window_exe: bin.clone(),
+            window_class: "W".into(),
+            slots: 1,
+            launch: None,
+        };
+        assert_eq!(
+            none.programs(),
+            std::slice::from_ref(&bin),
+            "nothing beside it"
+        );
+        std::fs::write(&exe, b"fixture, never run").unwrap();
+        assert_eq!(none.programs(), [bin.clone(), exe.clone()]);
+        let launched = Game {
+            launch: Some(LAUNCH.into()),
+            ..none
+        };
+        assert_eq!(launched.programs(), [LAUNCH.to_string()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every argument is checked, and the record they would make by the helper crate's own rules:
+    /// a setup that would write a record its helper refuses refuses before touching anything.
     #[test]
     fn the_setup_checks_every_argument_itself() {
+        let game = [WINDOW, CLASS, "1", LAUNCH];
+        let other = [OTHER, "Other", "1", "-"];
+        let with = |head: &[&'static str], games: &[[&'static str; 4]]| -> Vec<&'static str> {
+            let mut args = vec![SETUP_ARG, "install"];
+            args.extend_from_slice(head);
+            args.extend(games.iter().flatten());
+            args
+        };
+        let spoilt = |at: usize, value: &'static str| {
+            let mut g = game;
+            g[at] = value;
+            with(&[SID, "ru"], &[g])
+        };
+        let fifth = |i: usize| -> [&'static str; 4] {
+            [
+                [r"C:\a\a.exe", r"C:\b\b.exe", r"C:\c\c.exe", r"C:\d\d.exe"][i],
+                "C",
+                "1",
+                "-",
+            ]
+        };
         for args in [
             vec![SETUP_ARG],
             vec![SETUP_ARG, "launch-anything", SID],
             vec![SETUP_ARG, "remove", "../escape"],
             vec![SETUP_ARG, "remove", SID, "extra"],
-            vec![SETUP_ARG, "install", SID, LAUNCH, WINDOW],
+            with(&[SID, "ru"], &[]),
+            with(&[SID, "ru", WINDOW], &[game]),
             // Without the description's language (an older build wrote none), or another one.
-            vec![SETUP_ARG, "install", SID, LAUNCH, WINDOW, CLASS],
-            vec![SETUP_ARG, "install", SID, LAUNCH, WINDOW, CLASS, "de"],
-            vec![SETUP_ARG, "install", SID, LAUNCH, WINDOW, CLASS, "ru-RU"],
-            vec![SETUP_ARG, "install", SID, LAUNCH, WINDOW, CLASS, "RU"],
-            vec![SETUP_ARG, "install", SID, LAUNCH, WINDOW, CLASS, "ru", "x"],
-            vec![
-                SETUP_ARG,
-                "install",
-                "S-1-5-21;x",
-                LAUNCH,
-                WINDOW,
-                CLASS,
-                "ru",
-            ],
-            vec![
-                SETUP_ARG,
-                "install",
-                SID,
-                "ScrydeGame.exe",
-                WINDOW,
-                CLASS,
-                "ru",
-            ],
-            vec![
-                SETUP_ARG,
-                "install",
-                SID,
-                r"D:\Games\run.cmd",
-                WINDOW,
-                CLASS,
-                "ru",
-            ],
-            vec![
-                SETUP_ARG,
-                "install",
-                SID,
-                r"D:\Games\game.exe --x",
-                WINDOW,
-                CLASS,
-                "ru",
-            ],
-            vec![
-                SETUP_ARG,
-                "install",
-                SID,
-                LAUNCH,
-                "ScrydeGame.bin",
-                CLASS,
-                "ru",
-            ],
-            vec![SETUP_ARG, "install", SID, LAUNCH, WINDOW, " ", "ru"],
-            vec![
-                SETUP_ARG,
-                "install",
-                SID,
-                LAUNCH,
-                WINDOW,
-                "Class\nwith a break",
-                "ru",
-            ],
+            with(&[SID], &[game]),
+            with(&[SID, "de"], &[game]),
+            with(&[SID, "ru-RU"], &[game]),
+            with(&[SID, "RU"], &[game]),
+            with(&["S-1-5-21;x", "ru"], &[game]),
+            spoilt(3, "ScrydeGame.exe"),
+            spoilt(3, r"D:\Games\run.cmd"),
+            spoilt(3, r"D:\Games\game.exe --x"),
+            spoilt(0, "ScrydeGame.bin"),
+            spoilt(1, " "),
+            spoilt(1, "Class\nwith a break"),
+            spoilt(2, "0"),
+            spoilt(2, "two"),
+            spoilt(2, "13"),
+            // Two games of one exe, the same game twice, five games, 13 windows in all.
+            with(&[SID, "ru"], &[game, [OTHER, "Other", "1", LAUNCH]]),
+            with(&[SID, "ru"], &[game, game]),
+            with(
+                &[SID, "ru"],
+                &[other, fifth(0), fifth(1), fifth(2), fifth(3)],
+            ),
+            with(&[SID, "ru"], &[[WINDOW, CLASS, "12", LAUNCH], other]),
         ] {
             assert!(
                 matches!(parse(&os(&args)), Some(Err(_))),
                 "{args:?} should be refused"
             );
         }
+        assert!(matches!(
+            parse(&os(&with(&[SID, "ru"], &[game, other]))),
+            Some(Ok(_))
+        ));
     }
 
     #[test]

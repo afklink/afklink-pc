@@ -9,6 +9,7 @@ use afklink_core::scale::Scaler;
 use afklink_core::types::Frame;
 use anyhow::{Context, Result};
 
+use crate::monitors::{self, select, CaptureTarget, CapturedMonitor, Selection};
 use crate::pace;
 use crate::session_options::{self, Resolved, SessionOption};
 
@@ -49,12 +50,16 @@ pub struct Handler {
     /// The last source size and scaled size seen, so a change is logged once rather than per frame.
     last_source: Option<(u32, u32)>,
     last_scaled: Option<(u32, u32)>,
+    /// The captured monitor, as the log names it.
+    what: Arc<str>,
 }
 
-/// What the handler needs at construction: where to send frames, and what to scale them to.
+/// What the handler needs at construction: where to send frames, what to scale them to, and the
+/// monitor's name for the log.
 pub struct Flags {
     pub sink: Sender<Frame>,
     pub target: Arc<QualityTarget>,
+    pub what: Arc<str>,
 }
 
 impl GraphicsCaptureApiHandler for Handler {
@@ -72,6 +77,7 @@ impl GraphicsCaptureApiHandler for Handler {
             next_due: None,
             last_source: None,
             last_scaled: None,
+            what: ctx.flags.what,
         })
     }
 
@@ -202,27 +208,149 @@ impl GraphicsCaptureApiHandler for Handler {
         // The captured item went away — for a monitor, it was disconnected or the display
         // configuration dropped it. Not our own `stop`, which does not raise this. The capture thread
         // exits after it, and the pipeline supervisor restarts capture on the next poll.
-        tracing::warn!("WGC capture item closed; capture is ending");
+        tracing::warn!(
+            monitor = %self.what,
+            "WGC capture item closed: the captured monitor was disconnected or left the display \
+             configuration; capture is ending"
+        );
         Ok(())
     }
 }
 
-/// Start capturing the primary monitor on a background thread, scaled to `target`.
-pub fn start(sink: Sender<Frame>, target: Arc<QualityTarget>) -> Result<Control> {
-    let monitor = Monitor::primary().context("get primary monitor")?;
+/// The monitor a capture starts on: its WGC handle (good until the next re-arrangement, so used at
+/// once) and what the capturer reports.
+pub struct Chosen {
+    monitor: Monitor,
+    pub captured: CapturedMonitor,
+}
+
+/// Choose the monitor for `target`, reading the monitor list afresh.
+///
+/// Without a salt (the capturer made by `WgcCapturer::new`) no id can be made: the primary is taken
+/// by its handle, exactly as before monitors could be chosen. With one, the list is read, and a
+/// chosen monitor that is not connected falls back to the primary, said with a warning and in
+/// `fell_back`. A list that cannot be read falls back to the primary's handle the same way.
+pub fn choose(target: &CaptureTarget, salt: Option<&[u8]>) -> Result<Chosen> {
+    let requested = target.clone();
+    let primary_by_handle = |fell_back: bool| -> Result<Chosen> {
+        Ok(Chosen {
+            monitor: Monitor::primary().context("get primary monitor")?,
+            captured: CapturedMonitor {
+                requested: requested.clone(),
+                monitor: None,
+                fell_back,
+            },
+        })
+    };
+    let Some(salt) = salt else {
+        tracing::debug!(target = ?target, "capture monitor: primary by handle (no id salt)");
+        return primary_by_handle(matches!(target, CaptureTarget::Monitor(_)));
+    };
+    let listed = match monitors::system::list(salt) {
+        Ok(l) => l,
+        Err(e) => {
+            let fell_back = matches!(target, CaptureTarget::Monitor(_));
+            if fell_back {
+                tracing::warn!(
+                    target = ?target,
+                    "monitor list unreadable ({e:#}); capturing the primary instead of the chosen \
+                     monitor"
+                );
+            } else {
+                tracing::debug!("monitor list unreadable ({e:#}); capturing the primary by handle");
+            }
+            return primary_by_handle(fell_back);
+        }
+    };
+    match select(target, &listed, |l| &l.info) {
+        Selection::Listed { item, fell_back } => {
+            if fell_back {
+                tracing::warn!(
+                    requested = ?target,
+                    primary = %item.info.id,
+                    monitors = listed.len(),
+                    "chosen monitor is not connected; capturing the primary instead"
+                );
+            } else {
+                tracing::debug!(
+                    requested = ?target,
+                    id = %item.info.id,
+                    number = item.info.number,
+                    "capture monitor chosen"
+                );
+            }
+            Ok(Chosen {
+                monitor: Monitor::from_raw_hmonitor(item.handle as *mut std::ffi::c_void),
+                captured: CapturedMonitor {
+                    requested,
+                    monitor: Some(item.info.clone()),
+                    fell_back,
+                },
+            })
+        }
+        Selection::Unlisted { fell_back } => {
+            if fell_back {
+                tracing::warn!(
+                    requested = ?target,
+                    monitors = listed.len(),
+                    "chosen monitor is not connected and no primary is listed; capturing the \
+                     primary by handle"
+                );
+            } else {
+                tracing::debug!(
+                    monitors = listed.len(),
+                    "no primary in the monitor list; capturing the primary by handle"
+                );
+            }
+            primary_by_handle(fell_back)
+        }
+    }
+}
+
+/// Start capturing the chosen monitor on a background thread, scaled to `target`.
+pub fn start(sink: Sender<Frame>, target: Arc<QualityTarget>, chosen: &Chosen) -> Result<Control> {
+    let monitor = chosen.monitor;
     // What is being captured, once per start. Each property is best effort: a monitor that cannot
     // name itself is still captured, and `?` in the line says which one could not.
     let show = |v: Result<String, windows_capture::monitor::Error>| {
         v.unwrap_or_else(|e| format!("? ({e})"))
     };
+    let (number, rect, scale, primary, id) = match &chosen.captured.monitor {
+        Some(m) => (
+            m.number.to_string(),
+            m.rect.to_string(),
+            m.scale_percent.to_string(),
+            m.primary.to_string(),
+            m.id.to_string(),
+        ),
+        None => match monitors::system::describe_physical(monitor.as_raw_hmonitor() as usize) {
+            Ok(f) => (
+                monitors::display_number(&f.gdi).map_or_else(|| "?".into(), |n| n.to_string()),
+                f.rect.to_string(),
+                f.scale_percent.to_string(),
+                f.primary.to_string(),
+                "-".into(),
+            ),
+            Err(e) => {
+                let q = format!("? ({e:#})");
+                (q.clone(), q.clone(), q.clone(), q, "-".into())
+            }
+        },
+    };
+    let name = show(monitor.name());
     tracing::info!(
-        name = %show(monitor.name()),
+        number = %number,
+        rect = %rect,
+        scale_percent = %scale,
+        primary = %primary,
+        fell_back = chosen.captured.fell_back,
+        id = %id,
+        name = %name,
         device = %show(monitor.device_name()),
-        width = %show(monitor.width().map(|v| v.to_string())),
-        height = %show(monitor.height().map(|v| v.to_string())),
         refresh_hz = %show(monitor.refresh_rate().map(|v| v.to_string())),
-        "starting WGC capture of the primary monitor"
+        "starting WGC capture of a monitor"
     );
+    let what: Arc<str> = Arc::from(format!("{number} {name} ({rect})"));
     // The cursor in the frames and no yellow border — each only where this Windows has the property
     // (`IsBorderRequired` is absent on Windows 10, whose captures run with the border). Asking for one
     // that Windows lacks fails the whole start: see `session_options`.
@@ -256,6 +384,7 @@ pub fn start(sink: Sender<Frame>, target: Arc<QualityTarget>) -> Result<Control>
                 Flags {
                     sink: sink.clone(),
                     target: target.clone(),
+                    what: what.clone(),
                 },
             )
         },

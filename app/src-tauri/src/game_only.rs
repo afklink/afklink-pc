@@ -14,15 +14,18 @@
 //! over the bound one, the whole screen again is the mode's switch — and all it could add is the
 //! mode on without a game, black for the viewer. The game stays bound while the mode is
 //! off. (`AgentControl::set_game_binding` still takes `None`: the core's API, not this window's.)
+//! The list's commands (`add_game`, `edit_game`) remove a game only while another one stays.
 
 use serde::Serialize;
 use tauri::State;
 
+use afklink_core::config::{GameEdit, GamesRead, Refused};
 use afklink_core::game::GameBinding;
-use afklink_core::AgentControl;
+use afklink_core::{AgentControl, Config};
+use afklink_game_helper::{check_class, check_path};
 
 use crate::fakerinput_setup::{DriverRead, DriverState};
-use crate::game_helper::{GameHelper, HelperDto};
+use crate::game_helper::{self, GameHelper, GameLaunchDto, HelperDto};
 use crate::log_route::SYSTEM_TARGET;
 
 /// The bound game, as the window shows it.
@@ -47,6 +50,61 @@ pub struct GameOnlyDto {
     game: Option<GameDto>,
     /// «Запускать игру автоматически» (`game_helper`).
     helper: HelperDto,
+    /// The list of games, in the owner's order — only where places are served
+    /// (`afklink_core::places::PLACES_ENABLED`): absent where they are not, so the section's state
+    /// is what it always was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    games: Option<Vec<GameEntryDto>>,
+}
+
+/// A game of the list, as Settings shows it. A change of its program may give it a fresh id (another
+/// program is another game): it keeps its position.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct GameEntryDto {
+    id: String,
+    /// The name the owner typed; `None`: none.
+    name: Option<String>,
+    exe_path: String,
+    exe_name: String,
+    /// Its rule for a closed window: `none` or `launch`.
+    rule: &'static str,
+    windows: Vec<WindowSlotDto>,
+    /// The helper's part: its launch exe, the learned launcher offered, its failed-launch mark.
+    #[serde(flatten)]
+    launch: GameLaunchDto,
+}
+
+/// A window of a game: its place in the viewer.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct WindowSlotDto {
+    id: String,
+    name: Option<String>,
+}
+
+/// The list as the config has it, the helper's part still empty (none when it cannot be read).
+fn listed(config: &Config) -> Vec<GameEntryDto> {
+    let GamesRead::List(games) = config.games() else {
+        return Vec::new();
+    };
+    games
+        .iter()
+        .map(|g| GameEntryDto {
+            id: g.id().to_string(),
+            name: g.name().map(str::to_string),
+            exe_path: g.binding().exe_path.clone(),
+            exe_name: g.binding().shown_name().to_string(),
+            rule: g.rule().as_str(),
+            windows: g
+                .windows()
+                .iter()
+                .map(|w| WindowSlotDto {
+                    id: w.id().to_string(),
+                    name: w.name().map(str::to_string),
+                })
+                .collect(),
+            launch: GameLaunchDto::default(),
+        })
+        .collect()
 }
 
 /// A window the picker offers.
@@ -74,6 +132,15 @@ fn origin(from: Option<&str>) -> &'static str {
 
 pub(crate) fn dto(control: &AgentControl, helper: &GameHelper) -> GameOnlyDto {
     let (enabled, game) = control.game_only();
+    // The list and the helper's part of each game from one read of the config: the positions agree.
+    let (helper, launches, games) =
+        helper.dto_with(|c| afklink_core::places::PLACES_ENABLED.then(|| listed(c)));
+    let games = games.map(|mut games| {
+        for (game, launch) in games.iter_mut().zip(launches) {
+            game.launch = launch;
+        }
+        games
+    });
     GameOnlyDto {
         enabled,
         for_guests: control.game_only_for_guests(),
@@ -82,8 +149,124 @@ pub(crate) fn dto(control: &AgentControl, helper: &GameHelper) -> GameOnlyDto {
             exe_path: g.exe_path,
             window_class: g.window_class,
         }),
-        helper: helper.dto(),
+        helper,
+        games,
     }
+}
+
+/// A refusal as the window gets it: `in_list:<id>` — the program is that game's already (the window
+/// opens its page) — or `refused`.
+fn refusal(why: Refused) -> String {
+    match why {
+        Refused::InList(id) => format!("in_list:{id}"),
+        Refused::Other(_) => "refused".to_string(),
+    }
+}
+
+/// The list's changes are refused while places are not served.
+fn served(places: bool) -> Result<(), String> {
+    if places {
+        return Ok(());
+    }
+    tracing::warn!(target: SYSTEM_TARGET, "the game list is not changed: places are off in this build");
+    Err(refusal(Refused::Other("places are off")))
+}
+
+/// A new binding of the list, checked as the helper's record checks its games
+/// (`afklink_game_helper::check_path`, `check_class`): what the record refuses is never saved.
+fn bindable(exe_path: &str, window_class: &str) -> Result<GameBinding, String> {
+    let checked =
+        check_path(exe_path, "the game window's exe").and_then(|()| check_class(window_class));
+    if let Err(why) = checked {
+        tracing::warn!(target: SYSTEM_TARGET, "the game is not bound: {why}");
+        return Err(refusal(Refused::Other("not a usable binding")));
+    }
+    Ok(GameBinding::new(exe_path, window_class))
+}
+
+/// Add the chosen window's game to the list (`AgentControl::add_game`): last, rule none, one window.
+/// Refused while places are not served: the list is the released single game until they are.
+#[tauri::command]
+pub fn add_game(
+    control: State<'_, AgentControl>,
+    helper: State<'_, GameHelper>,
+    exe_path: String,
+    window_class: String,
+) -> Result<GameOnlyDto, String> {
+    let places = afklink_core::places::PLACES_ENABLED;
+    add_in(&control, &helper, places, &exe_path, &window_class)
+}
+
+/// [`add_game`] where places are served (`places`) or not.
+pub(crate) fn add_in(
+    control: &AgentControl,
+    helper: &GameHelper,
+    places: bool,
+    exe_path: &str,
+    window_class: &str,
+) -> Result<GameOnlyDto, String> {
+    tracing::info!(
+        target: SYSTEM_TARGET,
+        exe = ?exe_path,
+        class = ?window_class,
+        "a game is added in Settings"
+    );
+    served(places)?;
+    let binding = bindable(exe_path, window_class)?;
+    control
+        .add_game(binding, &game_helper::programs_apart)
+        .map_err(refusal)?;
+    // The helper's record lists every game: the list is another one now.
+    helper.evaluate("a game was added");
+    Ok(dto(control, helper))
+}
+
+/// Change the game with id `game` (`AgentControl::edit_game`); the rule and the launch exe are not
+/// among the changes the window can send: they run the helper's setup (`set_game_helper`,
+/// `choose_game_launch`). Only saved: when the change moves what the helper's record lists,
+/// Settings asks for «Разрешить» (`game_helper::mismatch`). Refused as [`add_game`].
+#[tauri::command]
+pub fn edit_game(
+    control: State<'_, AgentControl>,
+    helper: State<'_, GameHelper>,
+    game: String,
+    edit: GameEdit,
+) -> Result<GameOnlyDto, String> {
+    let places = afklink_core::places::PLACES_ENABLED;
+    edit_in(&control, &helper, places, &game, edit)
+}
+
+/// [`edit_game`] where places are served (`places`) or not.
+pub(crate) fn edit_in(
+    control: &AgentControl,
+    helper: &GameHelper,
+    places: bool,
+    game: &str,
+    edit: GameEdit,
+) -> Result<GameOnlyDto, String> {
+    if let GameEdit::Program {
+        exe_path,
+        window_class,
+    } = &edit
+    {
+        tracing::info!(
+            target: SYSTEM_TARGET,
+            exe = ?exe_path,
+            class = ?window_class,
+            "a game is changed in Settings: {}",
+            edit.what()
+        );
+        served(places)?;
+        bindable(exe_path, window_class)?;
+    } else {
+        tracing::info!(target: SYSTEM_TARGET, "a game is changed in Settings: {}", edit.what());
+        served(places)?;
+    }
+    control
+        .edit_game(game, edit, &game_helper::programs_apart)
+        .map_err(refusal)?;
+    helper.evaluate("a game was changed");
+    Ok(dto(control, helper))
 }
 
 /// The section's state, read when Settings opens — with the game helper's installation read again
@@ -316,5 +499,56 @@ mod tests {
         assert!(!driver_missing(true, NotYet));
         assert!(!driver_missing(true, Failed));
         assert!(!driver_missing(false, Read(DriverState::NotInstalled)));
+    }
+
+    /// A refusal reaches the window as a code: the listed program with its game's id.
+    #[test]
+    fn a_refusal_is_a_code() {
+        assert_eq!(refusal(Refused::InList("g1".into())), "in_list:g1");
+        assert_eq!(refusal(Refused::Other("a cap")), "refused");
+    }
+
+    /// The list as Settings shows it: ids, names, rules and windows in the owner's order.
+    #[test]
+    fn the_list_is_shown_in_order() {
+        let dir = std::env::temp_dir().join(format!("afklink-game-only-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let mut config = Config::load_or_create_at(dir.join("config.json")).expect("a config");
+        config.set_game(Some(GameBinding::new(r"D:\Games\A\a.exe", "A")));
+        let second = config
+            .add_game(GameBinding::new(r"C:\B\b.bin", "B"))
+            .expect("added");
+        config
+            .edit_game(
+                &second,
+                GameEdit::Rule(afklink_core::config::GameRule::Launch),
+            )
+            .expect("rule");
+        config
+            .edit_game(
+                &second,
+                GameEdit::Name {
+                    name: Some("Основа".into()),
+                },
+            )
+            .expect("name");
+        let shown = listed(&config);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(
+            (shown[0].exe_name.as_str(), shown[0].rule),
+            ("a.exe", "none")
+        );
+        assert_eq!(shown[1].id, second);
+        assert_eq!(
+            (shown[1].name.as_deref(), shown[1].rule),
+            (Some("Основа"), "launch")
+        );
+        assert_eq!(shown[1].windows.len(), 1);
+        assert_eq!(
+            shown[1].launch,
+            GameLaunchDto::default(),
+            "the helper's part comes after"
+        );
     }
 }

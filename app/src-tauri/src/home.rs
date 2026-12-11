@@ -276,6 +276,16 @@ pub(crate) struct Inputs {
     pub(crate) pairing_request: bool,
     /// The game helper's update is asked for (`GameHelper::update_due`).
     pub(crate) game_helper_update: bool,
+    /// The games in the list, where places are served (`afklink_core::places::PLACES_ENABLED`);
+    /// `None` where they are not.
+    pub(crate) games: Option<usize>,
+}
+
+/// What the window needs where places are served: the list's settings in place of the single game's.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HomePlaces {
+    /// The games after the first, for the game row's caption beside the first one's name.
+    more_games: usize,
 }
 
 /// The main view's card, as the window draws it.
@@ -302,6 +312,10 @@ pub(crate) struct HomeDto {
     /// The «Журнал» row: the newest entry — a session going on now first — or `None` for an empty
     /// journal («Пока пусто»).
     journal_last: Option<JournalEntryDto>,
+    /// Places are served: Settings shows the list of games. Absent where they are not, so the card
+    /// is what it always was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    places: Option<HomePlaces>,
 }
 
 /// The decisions as last logged, so each change is said once.
@@ -349,6 +363,9 @@ impl HomeLog {
             zone: zone(zone_inputs),
             steps: steps(inputs.pairing_request),
             journal_last,
+            places: inputs.games.map(|n| HomePlaces {
+                more_games: n.saturating_sub(1),
+            }),
         };
         let now = Decided {
             driver: dto.driver,
@@ -619,8 +636,22 @@ mod tests {
             refused: false,
             pairing_request: false,
             game_helper_update: false,
+            games: None,
         };
         let home = log.home(&inputs, None);
+        // Places not served: no `places` key at all, the card as it always was.
+        assert_eq!(home.places, None);
+        let json = serde_json::to_value(&home).expect("serializes");
+        assert!(json.get("places").is_none(), "{json}");
+        // Served, with three games: the two after the first, for the row's caption.
+        let served = log.home(
+            &Inputs {
+                games: Some(3),
+                ..inputs.clone()
+            },
+            None,
+        );
+        assert_eq!(served.places, Some(HomePlaces { more_games: 2 }));
         assert_eq!(home.driver, DriverRow::NotInstalled);
         assert_eq!(home.game, GameRow::On);
         assert_eq!(home.game_name.as_deref(), Some("ScrydeGame.bin"));
@@ -680,6 +711,7 @@ mod tests {
             refused: false,
             pairing_request: false,
             game_helper_update: false,
+            games: None,
         };
         let home = log.home(&first_run, None);
         assert_eq!((home.zone, home.steps), (Zone::Steps, Steps::Start));

@@ -13,7 +13,6 @@ use tauri::{Manager, State};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::{reload, EnvFilter, Layer, Registry};
 
-use afklink_capture::WgcCapturer;
 use afklink_core::build_info::{BuildInfo, Channel};
 use afklink_core::logging::{
     default_log_level, effective_level, LogLevel, StartupFilter, ENV_FILTER_VAR,
@@ -619,6 +618,7 @@ fn get_status(
         game_only,
         game_only_for_guests,
         game,
+        games,
     ) = {
         let c = afklink_core::lock(&control.config);
         (
@@ -629,7 +629,11 @@ fn get_status(
             c.autostart_offer(),
             c.game_only,
             c.game_only_for_guests,
-            c.game.as_ref().map(|g| g.shown_name().to_string()),
+            c.game().map(|g| g.shown_name().to_string()),
+            afklink_core::places::PLACES_ENABLED.then(|| match c.games() {
+                afklink_core::config::GamesRead::List(list) => list.len(),
+                afklink_core::config::GamesRead::Unreadable => 0,
+            }),
         )
     };
     let home = home_log.home(
@@ -652,6 +656,7 @@ fn get_status(
             game_helper_update: app
                 .try_state::<game_helper::GameHelper>()
                 .is_some_and(|helper| helper.update_due()),
+            games,
         },
         journal
             .last()
@@ -2165,9 +2170,20 @@ fn install_panic_hook() {
 
 // ---------- Backend wiring ----------
 
-fn build_backends(injector: Arc<dyn InputInjector>) -> Backends {
+/// `salt`: the key of the monitor ids (`Identity::monitor_id_salt`), never the device key itself.
+fn build_backends(injector: Arc<dyn InputInjector>, salt: Vec<u8>) -> Backends {
+    let factory_salt = salt.clone();
     Backends {
-        make_capturer: Box::new(|| Ok(Box::new(WgcCapturer::new()) as Box<dyn Capturer>)),
+        // The monitor the session chose (`afklink_core::places`): the primary as always, unless a
+        // viewer chose another in this session.
+        make_capturer: Box::new(move |choice| {
+            Ok(
+                Box::new(afklink_capture::monitor_capturer(choice, &factory_salt)?)
+                    as Box<dyn Capturer>,
+            )
+        }),
+        // The monitor list for the sessions' places, read off the async runtime.
+        list_monitors: Some(afklink_capture::monitor_lister(salt)),
         // «Only the game window» (Settings → the game section): the bound game's window only.
         make_game_capturer: Box::new(|request| Ok(afklink_capture::game_capturer(request))),
         make_encoder: Box::new(|| {
@@ -2287,6 +2303,10 @@ pub fn run() {
         public_key = %identity.public_key_b64(),
         "afklink-app starting"
     );
+    // The game list as this load left it (migrated, unreadable, repaired): read before the log.
+    if let Some(loaded) = config.games_loaded() {
+        loaded.log();
+    }
     // The timer resolution a live peer raises, and the opt-out that keeps Windows 11 honouring it
     // while this app sits in the tray with its window hidden. Logs the policy and the system's
     // current resolution.
@@ -2328,11 +2348,18 @@ pub fn run() {
     let signaling_entry = test_break::signaling_entry(&entry, &config.server_url);
     #[cfg(not(feature = "updater-test-key"))]
     let signaling_entry = Arc::clone(&entry);
-    let (agent, control) = Agent::new(config, identity, build_backends(input_backend.injector()));
+    let salt = identity.monitor_id_salt();
+    let (agent, control) = Agent::new(
+        config,
+        identity,
+        build_backends(input_backend.injector(), salt),
+    );
     // The same injector, for the supervisor to release every key and button should the
     // orchestrator end (`supervise`).
     let supervise_injector = input_backend.injector();
     let agent = agent.with_entry(signaling_entry);
+    // The window list for the window table of the places (read only where places are on).
+    let agent = agent.with_window_source(Arc::new(afklink_capture::window_source));
     // Access given or taken away while the app was not running is journaled and announced at the
     // first handshake, as after a reconnect: the server's first list is compared with the one
     // it sent last time.
@@ -2483,6 +2510,9 @@ pub fn run() {
                     "run state: none to claim; the next start will not know how this one ended"
                 ),
             }
+            // Past the lock too: a second launch must not give back a setting the running
+            // instance's sessions hold switched off.
+            afklink_input::repair_pointer_precision_at_startup();
             // The event queue is this process's too, from here: this start — and the last one's
             // panic, when it ended in one — go into it first (`afklink_core::agent_events`).
             match &events {
@@ -2878,6 +2908,8 @@ pub fn run() {
             game_helper::update_game_helper,
             game_helper::apply_found_launch,
             game_helper::choose_game_launch,
+            game_only::add_game,
+            game_only::edit_game,
             game_only::set_game_only,
             game_only::set_game_only_for_guests,
             game_only::list_game_windows,

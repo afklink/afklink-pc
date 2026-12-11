@@ -112,6 +112,9 @@ impl Rig {
                 self.sim.send_absolute_wire(x, y);
             }
             Plan::Relative { cx, cy } => self.sim.send_counts(cx, cy),
+            Plan::Desktop { .. } | Plan::Place { .. } => {
+                panic!("no other monitor is set in these tests: {plan:?}")
+            }
             Plan::Nothing => {}
         }
         self.plans.push(plan);

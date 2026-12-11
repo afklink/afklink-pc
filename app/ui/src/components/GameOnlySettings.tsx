@@ -256,7 +256,7 @@ export function GameOnlySettings({
  * Rust logs each change (`game_only::set_game_only_for_guests`) and every session it moves
  * (`afklink_core::game_access`).
  */
-function ForGuestsRow({
+export function ForGuestsRow({
   on,
   disabled,
   onToggle,
@@ -303,12 +303,12 @@ function ForGuestsRow({
  * off turns it on once the setup is done, and a cancelled one leaves it off without a jump there
  * and back.
  */
-interface HelperChange {
+export interface HelperChange {
   switchTo: boolean | null;
 }
 
 /** How the helper's last change failed: «Файл не найден», or «Не удалось применить». */
-type HelperError = "not_found" | "failed" | null;
+export type HelperError = "not_found" | "failed" | null;
 
 /** A status line's tone: a plain status, or one that waits for the owner's action. */
 type Tone = "muted" | "attention";
@@ -390,7 +390,7 @@ interface HelperActions {
  *   a launcher learned + the game won't start       the file line, the launcher's line and the red
  *     one under them — the found file may be the one that starts the game.
  */
-function helperStatus(
+export function helperStatus(
   t: ReturnType<typeof useT>,
   helper: GameHelperDto | null,
   hasGame: boolean,
@@ -526,7 +526,8 @@ function helperView(
  * the bottom when a line comes or goes. The switch is described by its line and by the first status
  * line, so «Нужен файл запуска» says why it cannot be turned on.
  */
-function HelperRow({
+export function HelperRow({
+  about,
   helper,
   hasGame,
   change,
@@ -537,6 +538,8 @@ function HelperRow({
   onUpdate,
   onApply,
 }: {
+  /** The line under the switch's label; the single-game section's by default. */
+  about?: string;
   helper: GameHelperDto | null;
   hasGame: boolean;
   change: HelperChange | null;
@@ -570,7 +573,7 @@ function HelperRow({
             {t("app.gameHelperToggle")}
           </Label>
           <p id={aboutId} className="mt-0.5 text-balance text-hint text-muted">
-            {t("app.gameHelperAbout")}
+            {about ?? t("app.gameHelperAbout")}
           </p>
         </div>
         <Switch

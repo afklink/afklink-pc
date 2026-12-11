@@ -50,6 +50,8 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
+mod monitor_tests;
+#[cfg(test)]
 pub(crate) mod sim;
 #[cfg(windows)]
 pub(crate) mod system;
@@ -129,9 +131,23 @@ pub(crate) struct ForegroundInfo {
 pub(crate) trait CursorWorld {
     /// The cursor now.
     fn look(&mut self) -> Result<CursorLook, String>;
-    /// The captured (primary) screen, in the same pixels as [`CursorLook`].
+    /// The primary screen, in the same pixels as [`CursorLook`] (the picture's screen unless the
+    /// session's active monitor is another one: [`CursorSync::set_monitor`]).
     fn screen(&mut self) -> (i32, i32);
     fn settings(&mut self) -> Result<PointerSettings, String>;
+    /// [`Self::settings`] with the scale of the monitor at `at` (virtual-desktop pixels) rather than
+    /// the primary's: the screen the picture is on when it is another monitor. By default the
+    /// primary's — a world with one monitor.
+    fn settings_at(&mut self, at: (i32, i32)) -> Result<PointerSettings, String> {
+        let _ = at;
+        self.settings()
+    }
+    /// [`Self::settings`] read acceleration on: while the pointer-precision hold has it switched
+    /// off, one call switches it off again (`afklink_core::pointer_precision`). True when it did.
+    /// By default nothing holds it.
+    fn acceleration_found_on(&mut self) -> bool {
+        false
+    }
     /// The foreground window's handle; 0 for none.
     fn foreground(&mut self) -> usize;
     fn describe_foreground(&mut self, window: usize) -> ForegroundInfo;
@@ -204,8 +220,33 @@ pub(crate) enum Plan {
     },
     /// Move by these counts.
     Relative { cx: i32, cy: i32 },
+    /// Put the cursor on this pixel of the virtual desktop, on a monitor other than the primary:
+    /// only `SendInput`'s absolute event over the whole virtual desktop (`MOUSEEVENTF_VIRTUALDESK`)
+    /// reaches it. Never planned for the HID path.
+    Desktop { px: i32, py: i32 },
+    /// Move by these counts toward this pixel of a monitor other than the primary, where the HID
+    /// path's absolute report cannot reach (it covers the primary only): the first step of a
+    /// placement the path closes on the real cursor ([`CursorSync::place`]) before a button may go.
+    Place { cx: i32, cy: i32, px: i32, py: i32 },
     /// Nothing to send for this move (it rounds to no count yet, or the cursor is already there).
     Nothing,
+}
+
+/// One look of a HID placement's closed loop ([`CursorSync::place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// The cursor is on the target, within `tolerance` px on each axis: `error` px off it.
+    There { error: (i32, i32) },
+    /// A step sent is not on the cursor yet: look again.
+    InFlight,
+    /// Still `error` px off the target (each axis): send these counts (`None` when the caller asked
+    /// for no step, or no whole count gets nearer).
+    Off {
+        error: (i32, i32),
+        step: Option<(i32, i32)>,
+    },
+    /// The cursor cannot be read (another desktop has the input): nothing can be confirmed.
+    Unreadable,
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -248,6 +289,31 @@ const EXTERNAL_MIN_PX: f64 = 4.0;
 /// Sends expected to move at least this much that moved nothing at all: they did not reach the cursor
 /// (UIPI: an unelevated `SendInput` over an elevated window is accepted and dropped).
 const NO_EFFECT_MIN_PX: f64 = 3.0;
+/// A HID placement on a monitor other than the primary is there within this many px per axis, or
+/// half of one count's travel when that is more ([`CursorSync::place_tolerance`]). The same pixel
+/// the absolute report's ordering wait accepts on the primary.
+const PLACE_NEAR_PX: i32 = 1;
+/// On a monitor other than the primary a placement step on a gain neither measured nor learned
+/// (the first of a placement; with acceleration on, a report size not learned yet) allows for
+/// Windows moving the cursor up to this many times what the gain model says — acceleration (about
+/// 2.6 times the linear gain for a fast report) on a monitor whose scale is up to 1.5 times the
+/// target's: whole counts are cut so that even then it stays on the monitor ([`keep_on`]), and a
+/// step from off it does not overshoot the far side ([`step_share`]). A gain further off costs
+/// steps of the closed loop, never a press elsewhere.
+const PLACE_CEILING: f64 = 4.0;
+/// A step at a gain learned per report size (acceleration on) allows for this much more: the
+/// learned sizes are interpolated.
+const PLACE_LEARNED_ROOM: f64 = 1.1;
+/// Exact mode on a monitor other than the primary, with acceleration on, cuts whole counts so that
+/// a gain this many times the model's stays on the monitor: a hand's slow move still reaches the
+/// edge row (an auto-hidden taskbar, a hot corner), a fast push stops a few pixels short of it.
+const EXACT_EDGE_CEILING: f64 = 1.5;
+/// A placement from off its monitor aims this far inside each of its edges (or a quarter of the
+/// monitor, when that is less) and crosses onto it there: Windows holds the cursor at the corners
+/// where two monitors meet (a few pixels each way, so a corner button is easy to hit) and a step
+/// crossing there does not move at all (measured: stuck one pixel short of the corner). Once on
+/// the monitor the placement goes on to the pixel itself, the edges and corners included.
+const PLACE_ENTRY_INSET_PX: i32 = 24;
 /// Mode changes said at `debug` per [`STATS_EVERY`]; the rest go to `trace`, counted.
 const MODE_LINES_PER_WINDOW: u32 = 8;
 /// Changes of only the reason within one mode (a cursor put back from another monitor stays in point
@@ -338,21 +404,34 @@ fn whole(v: f64) -> i32 {
 
 /// The pixel a point on the captured screen falls in (`t` in fractions of it, like `m`).
 pub(crate) fn target_pixel(t: V, width: i32, height: i32) -> (i32, i32) {
-    if width <= 0 || height <= 0 {
-        return (0, 0);
-    }
-    let px = (t.0 * f64::from(width))
-        .floor()
-        .clamp(0.0, f64::from(width - 1)) as i32;
-    let py = (t.1 * f64::from(height))
-        .floor()
-        .clamp(0.0, f64::from(height - 1)) as i32;
-    (px, py)
+    pixel_on(t, Space::primary(width, height))
 }
 
-/// Where the viewer's picture is on the screen, when it is not the whole primary monitor: the game's
-/// client area in game-only mode. Physical pixels of the virtual screen (the primary monitor's
-/// top-left corner is its origin), like [`CursorLook`].
+/// The pixel a point of `screen` falls in (`t` in fractions of it): `left + floor(x · width)`,
+/// clamped to the screen — on the primary (origin 0, 0) exactly [`target_pixel`]. A fraction that
+/// is not a number falls on the screen's top-left pixel; an unknown screen size on its origin.
+pub(crate) fn pixel_on(t: V, screen: Space) -> (i32, i32) {
+    if screen.width <= 0 || screen.height <= 0 {
+        return (screen.left, screen.top);
+    }
+    let axis = |f: f64, origin: i32, size: i32| -> i32 {
+        // `as` takes NaN to 0: the screen's first pixel.
+        let offset = (f * f64::from(size))
+            .floor()
+            .clamp(0.0, f64::from(size - 1)) as i64;
+        (i64::from(origin) + offset).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
+    (
+        axis(t.0, screen.left, screen.width),
+        axis(t.1, screen.top, screen.height),
+    )
+}
+
+/// A rectangle of the virtual desktop in physical pixels (the primary monitor's top-left corner is
+/// its origin), like [`CursorLook`]: where the viewer's picture is when it is not the whole primary
+/// monitor — the game's client area in game-only mode ([`CursorSync::set_space`]) — and the screen
+/// the picture is on — the primary, or the session's active monitor when that is another one
+/// ([`CursorSync::set_monitor`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Space {
     pub(crate) left: i32,
@@ -374,8 +453,45 @@ impl Space {
         })
     }
 
+    /// The primary monitor, `width`×`height` at the origin (a non-positive size: unknown).
+    pub(crate) fn primary(width: i32, height: i32) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            width,
+            height,
+        }
+    }
+
+    /// Its last pixel on each axis, inclusive (its origin when it is empty).
+    fn last(&self) -> (i32, i32) {
+        let far = |origin: i32, size: i32| {
+            (i64::from(origin) + i64::from(size.max(1)) - 1)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        };
+        (far(self.left, self.width), far(self.top, self.height))
+    }
+
+    /// For the log: `WxH` on the primary, `WxH at x,y` elsewhere.
+    fn describe_screen(&self) -> String {
+        if self.left == 0 && self.top == 0 {
+            format!("{}x{}", self.width, self.height)
+        } else {
+            format!(
+                "{}x{} at {},{}",
+                self.width, self.height, self.left, self.top
+            )
+        }
+    }
+
+    /// The pixel is on its border, or outside it: where Windows may have clamped a move.
+    fn on_border(&self, (x, y): (i32, i32)) -> bool {
+        let (right, bottom) = self.last();
+        x <= self.left || y <= self.top || x >= right || y >= bottom
+    }
+
     /// The pixel is inside it.
-    fn contains(&self, x: i32, y: i32) -> bool {
+    pub(crate) fn contains(&self, x: i32, y: i32) -> bool {
         let inside = |p: i32, origin: i32, size: i32| {
             (i64::from(origin)..i64::from(origin) + i64::from(size)).contains(&i64::from(p))
         };
@@ -396,31 +512,47 @@ impl Space {
 /// The pixels a target may be put on, inclusive: the space, cut to the `width`×`height` screen (the
 /// absolute paths reach the primary monitor only), or the whole screen without a space — and the
 /// whole screen when the space lies entirely off it. Never empty for a screen that is not.
+#[cfg(test)]
 pub(crate) fn target_bounds(space: Option<Space>, width: i32, height: i32) -> (i32, i32, i32, i32) {
-    let screen = (0, 0, (width - 1).max(0), (height - 1).max(0));
+    bounds_on(space, Space::primary(width, height))
+}
+
+/// The pixels a target may be put on, inclusive, on `screen`: the space cut to it, or the whole
+/// screen without a space (and when the space lies entirely off it). Never empty.
+pub(crate) fn bounds_on(space: Option<Space>, screen: Space) -> (i32, i32, i32, i32) {
+    let (x1, y1) = screen.last();
+    let whole = (screen.left, screen.top, x1, y1);
     match space {
-        None => screen,
-        Some(s) => space_on_screen(s, width, height).unwrap_or(screen),
+        None => whole,
+        Some(s) => clip(s, screen).unwrap_or(whole),
     }
 }
 
-/// The part of the space on the `width`×`height` screen, inclusive; `None` when none of it is.
-fn space_on_screen(s: Space, width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
-    let x0 = s.left.max(0);
-    let y0 = s.top.max(0);
-    let x1 = s.left.saturating_add(s.width - 1).min((width - 1).max(0));
-    let y1 = s.top.saturating_add(s.height - 1).min((height - 1).max(0));
-    (x0 <= x1 && y0 <= y1).then_some((x0, y0, x1, y1))
+/// The part of the space on `screen`, inclusive; `None` when none of it is.
+fn clip(s: Space, screen: Space) -> Option<(i32, i32, i32, i32)> {
+    let (sx1, sy1) = s.last();
+    let (cx1, cy1) = screen.last();
+    let x0 = s.left.max(screen.left);
+    let y0 = s.top.max(screen.top);
+    let x1 = sx1.min(cx1);
+    let y1 = sy1.min(cy1);
+    (x0 <= x1 && y0 <= y1 && s.width > 0 && s.height > 0).then_some((x0, y0, x1, y1))
 }
 
 /// The screen pixel a point of the viewer's picture falls in (`t` in fractions of it, like `m`):
 /// [`target_pixel`] on the whole screen without a space; in game-only mode, `left + floor(x ·
-/// width)` of the game's client area, clamped to it and to the screen ([`target_bounds`]).
+/// width)` of the game's client area, clamped to it and to the screen ([`bounds_on`]).
 pub(crate) fn map_point(t: V, space: Option<Space>, width: i32, height: i32) -> (i32, i32) {
+    map_point_on(t, space, Space::primary(width, height))
+}
+
+/// [`map_point`] on `screen`: the primary, or the session's active monitor elsewhere on the virtual
+/// desktop — the fraction is of that monitor, and the pixel never leaves it.
+pub(crate) fn map_point_on(t: V, space: Option<Space>, screen: Space) -> (i32, i32) {
     let Some(s) = space else {
-        return target_pixel(t, width, height);
+        return pixel_on(t, screen);
     };
-    let (x0, y0, x1, y1) = target_bounds(Some(s), width, height);
+    let (x0, y0, x1, y1) = bounds_on(Some(s), screen);
     let axis = |f: f64, origin: i32, size: i32, lo: i32, hi: i32| -> i32 {
         let f = if f.is_finite() {
             f.clamp(0.0, 1.0)
@@ -434,6 +566,70 @@ pub(crate) fn map_point(t: V, space: Option<Space>, width: i32, height: i32) -> 
         axis(t.0, s.left, s.width, x0, x1),
         axis(t.1, s.top, s.height, y0, y1),
     )
+}
+
+/// `to − from` per axis, in pixels, saturated to `i32`.
+fn offset(to: (i32, i32), from: (i32, i32)) -> (i32, i32) {
+    let axis = |a: i32, b: i32| {
+        (i64::from(a) - i64::from(b)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
+    (axis(to.0, from.0), axis(to.1, from.1))
+}
+
+/// A placement step's whole counts cut, per axis, so the cursor moved `g` px per count by them stays
+/// on `screen` when it is on it: rounding to whole counts can carry a step aimed at the edge pixel
+/// half a count past it, onto the monitor next door. A cursor off the screen on that axis, or moving
+/// away from the near edge, is not cut.
+pub(crate) fn keep_on(from: (i32, i32), (cx, cy): (i32, i32), g: f64, screen: Space) -> (i32, i32) {
+    let (x1, y1) = screen.last();
+    let axis = |p: i32, c: i32, lo: i32, hi: i32| -> i32 {
+        let room = |d: i64| (d as f64 / g).floor().clamp(0.0, f64::from(i32::MAX)) as i32;
+        if c > 0 && p <= hi {
+            c.min(room(i64::from(hi) - i64::from(p)))
+        } else if c < 0 && p >= lo {
+            c.max(-room(i64::from(p) - i64::from(lo)))
+        } else {
+            c
+        }
+    };
+    if !(g.is_finite() && g > 0.0) {
+        return (cx, cy);
+    }
+    (
+        axis(from.0, cx, screen.left, x1),
+        axis(from.1, cy, screen.top, y1),
+    )
+}
+
+/// The share of `error` (px, from the cursor at `from` toward a pixel of `screen`) one placement
+/// step may ask for, so that even a gain `ceiling` times the one in use cannot carry the cursor past
+/// the screen's far edge along its way: `min(1, s_exit / ceiling)`, where `from + s_exit · error` is
+/// the last point of that ray on the screen. A cursor already on the screen never leaves it; one off
+/// it is brought in without overshooting the far side. In `(0, 1]` for an error that is not zero.
+pub(crate) fn step_share(from: V, error: V, screen: Space, ceiling: f64) -> f64 {
+    let (right, bottom) = screen.last();
+    let axis = |p: f64, e: f64, lo: i32, hi: i32| -> f64 {
+        if e > 0.0 {
+            (f64::from(hi) - p) / e
+        } else if e < 0.0 {
+            (f64::from(lo) - p) / e
+        } else {
+            f64::INFINITY
+        }
+    };
+    let exit =
+        axis(from.0, error.0, screen.left, right).min(axis(from.1, error.1, screen.top, bottom));
+    let ceiling = if ceiling.is_finite() && ceiling >= 1.0 {
+        ceiling
+    } else {
+        1.0
+    };
+    if !exit.is_finite() {
+        return 1.0;
+    }
+    // The target is on the screen, so the exit is at or past it (`exit >= 1`); never less than a
+    // sliver, so a step always goes somewhere.
+    (exit / ceiling).clamp(0.05, 1.0)
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -939,6 +1135,11 @@ pub(crate) struct CursorSync {
     /// The space's line: when it was last said at `debug`, and the changes since at `trace`.
     space_said_at: Option<Instant>,
     space_quiet: u32,
+    /// The screen the viewer's picture is: `None`, the primary monitor (the world's
+    /// [`CursorWorld::screen`] at the origin); otherwise the session's active monitor, another one
+    /// on the virtual desktop ([`Self::set_monitor`]). Targets are fractions of it, the aim stays in
+    /// it, the camera's counts are its size.
+    monitor: Option<Space>,
     /// The mouse buttons the HID router holds (HID bits) and its last button change — which, which
     /// way, when — for the visibility line ([`Self::note_visibility`]).
     hid_buttons: u8,
@@ -981,6 +1182,7 @@ impl CursorSync {
             space: None,
             space_said_at: None,
             space_quiet: 0,
+            monitor: None,
             hid_buttons: 0,
             last_hid_button: None,
             visible: None,
@@ -1000,6 +1202,7 @@ impl CursorSync {
         self.space = None;
         self.space_said_at = None;
         self.space_quiet = 0;
+        self.monitor = None;
         self.hid_buttons = 0;
         self.last_hid_button = None;
         self.visible = None;
@@ -1022,6 +1225,7 @@ impl CursorSync {
         self.settings = None;
         self.settings_at = None;
         self.space = None;
+        self.monitor = None;
         self.hid_buttons = 0;
         self.last_hid_button = None;
         self.visible = None;
@@ -1113,11 +1317,317 @@ impl CursorSync {
         self.space.is_some()
     }
 
-    /// Where a mouse button pressed now would land: while a move of ours is still on its way (sent
-    /// under [`REFLECT_TIMEOUT`] ago), where it is taking the cursor — exact mode's aim, or the last
-    /// absolute move's pixel (a tap is `m`, `d`, `u` back to back, and the `d` must be judged where
-    /// the `m` puts it, not where the cursor still is) — else where the cursor is. `None` when the
-    /// cursor cannot be read.
+    /// The screen the viewer's picture is: the primary monitor (`None`), or the session's active
+    /// monitor when that is another one — its rectangle on the virtual desktop, physical pixels. Set
+    /// before every event from the event's own scope. A change starts afresh — nothing in flight, no
+    /// aim (an aim on one monitor means nothing on another), the pointer settings read again for the
+    /// new monitor's scale (said by that read). The change itself is said where the event's scope
+    /// is (the input target's `info` line).
+    pub(crate) fn set_monitor(&mut self, monitor: Option<Space>) {
+        if self.monitor == monitor {
+            return;
+        }
+        self.monitor = monitor;
+        self.forget();
+        self.mode = None;
+        self.settings_at = None;
+        self.settings_reason = "the monitor changed";
+    }
+
+    /// The session's active monitor when it is not the primary ([`Self::set_monitor`]).
+    pub(crate) fn monitor(&self) -> Option<Space> {
+        self.monitor
+    }
+
+    /// The screen the viewer's picture is, now: the active monitor, else the world's primary.
+    fn screen_of(&self, world: &mut dyn CursorWorld) -> Space {
+        self.monitor.unwrap_or_else(|| {
+            let (width, height) = world.screen();
+            Space::primary(width, height)
+        })
+    }
+
+    /// One look of a HID placement's closed loop onto pixel `target` of a monitor other than the
+    /// primary, where the absolute report cannot reach: the router writes the first step a
+    /// [`Plan::Place`] asked for, then asks this before a button may go, until the cursor is
+    /// there. The router owns the placement — its pixel, its steps, its time — and asks only while
+    /// it is pending; nothing of it is kept here. The look matches the steps in flight as every
+    /// move's does; a step that started and ended on the monitor, off its edges, teaches the gain
+    /// (Windows' acceleration included). `step`: the router may send another — its counts are then
+    /// booked in flight here, so the next look expects them.
+    ///
+    /// A closed loop: every step is computed from where the cursor is seen, never from where the
+    /// last one should have put it. It assumes only that Windows' curve is monotonic (a larger
+    /// report never moves the cursor less far) and, for a step not to leave the monitor, that it
+    /// moves no more than [`PLACE_CEILING`] times what the gain model says; a gain further off costs
+    /// steps, and the router's bounds end the loop.
+    ///
+    /// The tolerance ([`Self::place_tolerance`]) is a pixel, or half of what one count moves the
+    /// cursor at this scale and speed when that is more: the nearest point whole counts reach.
+    pub(crate) fn place(
+        &mut self,
+        target: (i32, i32),
+        step: bool,
+        world: &mut dyn CursorWorld,
+        now: Instant,
+    ) -> Placement {
+        let look = match world.look() {
+            Ok(look) => look,
+            Err(error) => {
+                self.forget();
+                tracing::trace!(%error, "cursor sync: placement: the cursor is unreadable");
+                return Placement::Unreadable;
+            }
+        };
+        let screen = self.screen_of(world);
+        let seen = self.resolve((look.x, look.y), screen, now);
+        let on = screen.contains(look.x, look.y);
+        // With acceleration off, what the step just shown did when it went from on the monitor to
+        // on it (not one that crossed from another, at that one's scale): the gain it moved at, and
+        // the most it can have been for whole pixels and Windows' sub-pixel remainder — the next
+        // step's counts and its cut. One that stopped on the monitor's border may have been cut
+        // short there: no less than the model's.
+        let mut measured = None;
+        if let Some(Sent {
+            counts: Some(c), ..
+        }) = seen.single
+        {
+            let start = (
+                (f64::from(look.x) - seen.moved.0) as i32,
+                (f64::from(look.y) - seen.moved.1) as i32,
+            );
+            if seen.tracked && on && screen.contains(start.0, start.1) {
+                if !seen.at_edge {
+                    self.gain.learn(c, seen.moved);
+                }
+                let cl = len(pixel(c));
+                let along = dot(seen.moved, pixel(c)) / cl;
+                let floor = if screen.on_border((look.x, look.y)) {
+                    self.gain.at(cl).0
+                } else {
+                    0.0
+                };
+                let g = (along / cl).max(floor);
+                measured = (!self.gain.epp && (GAIN_MIN..=GAIN_MAX).contains(&g))
+                    .then_some((g, ((along + 1.5) / cl).max(floor)));
+            }
+        }
+        // A step still on its way may yet move the cursor off (or onto) the pixel: wait for it.
+        if !is_zero(seen.inflight) {
+            return Placement::InFlight;
+        }
+        let at = (look.x, look.y);
+        let error = offset(target, at);
+        // Near enough — and on the monitor: a pixel next to its edge may be on the one next door.
+        let tolerance = self.place_tolerance().unsigned_abs();
+        if on && error.0.unsigned_abs() <= tolerance && error.1.unsigned_abs() <= tolerance {
+            return Placement::There { error };
+        }
+        if !step {
+            return Placement::Off { error, step: None };
+        }
+        let next = if on {
+            self.place_on(error, at, screen, measured)
+        } else {
+            Some(self.place_entering_from(target, at, screen, world))
+        };
+        let Some(((cx, cy), g)) = next else {
+            tracing::trace!(
+                px = target.0,
+                py = target.1,
+                cursor_x = at.0,
+                cursor_y = at.1,
+                "cursor sync: placement: as near as whole counts get on the monitor"
+            );
+            return Placement::There { error };
+        };
+        if (cx, cy) == (0, 0) {
+            return Placement::Off { error, step: None };
+        }
+        self.pending.push_back(Sent {
+            at: now,
+            d: mul(pixel((cx, cy)), g),
+            counts: Some((cx, cy)),
+            s: None,
+        });
+        tracing::trace!(
+            px = target.0,
+            py = target.1,
+            cursor_x = at.0,
+            cursor_y = at.1,
+            on_monitor = on,
+            cx,
+            cy,
+            gain = %format!("{g:.3}"),
+            "cursor sync: placement step"
+        );
+        Placement::Off {
+            error,
+            step: Some((cx, cy)),
+        }
+    }
+
+    /// A placement step from a cursor on the monitor, toward the pixel `error` px away: the counts
+    /// at the gain the last step showed (`measured`: it, and the most it can have been), else at the
+    /// model's — an axis within the tolerance left as it is, one farther that rounded to nothing
+    /// given a count — cut so that they stay on the monitor ([`keep_on`]) at the most the measured
+    /// gain can be, at a learned one with [`PLACE_LEARNED_ROOM`], or at [`PLACE_CEILING`] times
+    /// the model's. Cut to nothing beside an edge: one count on each axis still farther
+    /// than the tolerance, when one count by the pointer settings stays on it (the last count).
+    /// `None`: not even that — the pixel lies between the cursor and the edge, less than one
+    /// count's travel away: as near as whole counts get.
+    fn place_on(
+        &self,
+        error: (i32, i32),
+        at: (i32, i32),
+        screen: Space,
+        measured: Option<(f64, f64)>,
+    ) -> Option<((i32, i32), f64)> {
+        let tolerance = self.place_tolerance().unsigned_abs();
+        let far = |e: i32| e.unsigned_abs() > tolerance;
+        let ((cx, cy), g, most) = match measured {
+            Some((g, most)) => (
+                (whole(f64::from(error.0) / g), whole(f64::from(error.1) / g)),
+                g,
+                most,
+            ),
+            None => {
+                let (c, g) = self.gain.counts_for(pixel(error));
+                let learned = self.gain.at(magnitude(pixel(c))).1 == GainSource::Learned;
+                (
+                    c,
+                    g,
+                    g * if learned {
+                        PLACE_LEARNED_ROOM
+                    } else {
+                        PLACE_CEILING
+                    },
+                )
+            }
+        };
+        let count = |c: i32, e: i32| match (far(e), c) {
+            (false, _) => 0,
+            (true, 0) => e.signum(),
+            (true, c) => c,
+        };
+        let step = keep_on(at, (count(cx, error.0), count(cy, error.1)), most, screen);
+        if step != (0, 0) {
+            return Some((step, g));
+        }
+        // By the settings, never by a learned gain: one inflated by the PC's own mouse moving
+        // during a step would take a cursor far from the edge for one beside it.
+        let one = |e: i32| if far(e) { e.signum() } else { 0 };
+        let last = keep_on(at, (one(error.0), one(error.1)), self.per_count(), screen);
+        (last != (0, 0)).then_some((last, g))
+    }
+
+    /// [`Self::place_entering`], with the gain its step is booked at (so the look after it, and a
+    /// wheel or Mouse Keys judged before it shows, expect where it lands): Windows moves a report at
+    /// the scale of the monitor the cursor is on when it arrives — the pointer settings' DPI there
+    /// over this monitor's (read for this step only; as on this monitor when either is unreadable).
+    fn place_entering_from(
+        &self,
+        target: (i32, i32),
+        at: (i32, i32),
+        screen: Space,
+        world: &mut dyn CursorWorld,
+    ) -> ((i32, i32), f64) {
+        let (counts, g) = self.place_entering(target, at, screen);
+        let here = world.settings_at(at).ok().map(|s| s.dpi);
+        let ratio = match (here, self.settings.map(|s| s.dpi)) {
+            (Some(here), Some(there)) if here > 0 && there > 0 => {
+                f64::from(here) / f64::from(there)
+            }
+            _ => 1.0,
+        };
+        (counts, g * ratio)
+    }
+
+    /// A placement step from a cursor off the monitor, at the model's gain: toward the target
+    /// clamped into the middle half of the monitor — room on every side for a gain up to
+    /// [`PLACE_CEILING`] times the model's, the ray cut so it does not overshoot the far side
+    /// ([`step_share`]) — never no count on an axis the cursor is still outside on. A cursor beside
+    /// one edge, within [`PLACE_ENTRY_INSET_PX`] of a corner of it, first goes along that edge, on
+    /// its own monitor, to where crossing is clear: Windows holds the cursor at the corners where
+    /// monitors meet. The pixel itself is reached from on the monitor ([`Self::place_on`]).
+    fn place_entering(
+        &self,
+        target: (i32, i32),
+        at: (i32, i32),
+        screen: Space,
+    ) -> ((i32, i32), f64) {
+        let (x1, y1) = screen.last();
+        // `v` kept `inset` inside `lo..=hi` (at its low end when the span is narrower).
+        let into = |v: i32, lo: i32, hi: i32, inset: i32| {
+            let lo = i64::from(lo) + i64::from(inset);
+            i64::from(v).clamp(lo, (i64::from(hi) - i64::from(inset)).max(lo))
+        };
+        let inset = |size: i32| PLACE_ENTRY_INSET_PX.min(size / 4).max(0);
+        let (off_x, off_y) = (
+            at.0 < screen.left || at.0 > x1,
+            at.1 < screen.top || at.1 > y1,
+        );
+        let (ax, ay) = (i64::from(at.0), i64::from(at.1));
+        let along = if off_x && !off_y {
+            Some((0, into(at.1, screen.top, y1, inset(screen.height)) - ay))
+        } else if off_y && !off_x {
+            Some((into(at.0, screen.left, x1, inset(screen.width)) - ax, 0))
+        } else {
+            None
+        };
+        if let Some(d) = along.filter(|&d| d != (0, 0)) {
+            let ((cx, cy), g) = self.gain.counts_for((d.0 as f64, d.1 as f64));
+            let at_least = |c: i32, d: i64| if c == 0 { d.signum() as i32 } else { c };
+            return ((at_least(cx, d.0), at_least(cy, d.1)), g);
+        }
+        let aim = (
+            into(target.0, screen.left, x1, screen.width / 4),
+            into(target.1, screen.top, y1, screen.height / 4),
+        );
+        let want = ((aim.0 - ax) as f64, (aim.1 - ay) as f64);
+        let want = mul(want, step_share(pixel(at), want, screen, PLACE_CEILING));
+        let ((cx, cy), g) = self.gain.counts_for(want);
+        let toward = |c: i32, p: i32, lo: i32, hi: i32| match c {
+            0 if p < lo => 1,
+            0 if p > hi => -1,
+            c => c,
+        };
+        let step = (
+            toward(cx, at.0, screen.left, x1),
+            toward(cy, at.1, screen.top, y1),
+        );
+        (step, g)
+    }
+
+    /// The pointer settings in force (the live checks write them down).
+    #[cfg(test)]
+    pub(crate) fn settings(&self) -> Option<PointerSettings> {
+        self.settings
+    }
+
+    /// What one count moves the cursor by the pointer settings in force, px: the display's scale
+    /// times the speed's factor, without acceleration.
+    fn per_count(&self) -> f64 {
+        let settings = self.settings.unwrap_or(PointerSettings::FALLBACK);
+        settings.scale() * speed_factor(settings.speed)
+    }
+
+    /// How near a HID placement must bring the cursor to its pixel, per axis: one pixel, or half of
+    /// what one count moves the cursor at the pointer settings in force when that is more (at 150 %
+    /// and the middle speed a count is 1.5 px, so the nearest point whole counts reach is within
+    /// 0.75 px; at the fastest speed it is 5.25 px, within 3).
+    pub(crate) fn place_tolerance(&self) -> i32 {
+        ((self.per_count() / 2.0).ceil() as i32).max(PLACE_NEAR_PX)
+    }
+
+    /// Where a mouse button pressed now — or the wheel, or Mouse Keys — would act: while a move of
+    /// ours is still on its way (sent under [`REFLECT_TIMEOUT`] ago), where it is taking the cursor
+    /// — exact mode's aim, the last absolute move's pixel (a tap is `m`, `d`, `u` back to back, and
+    /// the `d` must be judged where the `m` puts it, not where the cursor still is), else where the
+    /// sends not shown yet land at the gain they were made for (a HID placement's step, a camera
+    /// move) — else where the cursor is. `None` when the cursor cannot be read. A press waiting for
+    /// a HID placement onto another monitor lands on its pixel or not at all: the router, which owns
+    /// the placement, answers for that press.
     pub(crate) fn press_target(
         &mut self,
         world: &mut dyn CursorWorld,
@@ -1135,7 +1645,24 @@ impl CursorSync {
                 return Some(p);
             }
         }
-        world.look().ok().map(|look| (look.x, look.y))
+        let look = world.look().ok()?;
+        let at = (look.x, look.y);
+        if !moving {
+            return Some(at);
+        }
+        // Matched as the next look will (read only): what is still on its way lands past `at`.
+        let shown = self
+            .last_seen
+            .map_or(0, |last| self.matched(at, last, now).0);
+        let rest = self
+            .pending
+            .iter()
+            .skip(shown)
+            .fold((0.0, 0.0), |sum, s| add(sum, s.d));
+        Some((
+            (f64::from(at.0) + rest.0).round() as i32,
+            (f64::from(at.1) + rest.1).round() as i32,
+        ))
     }
 
     /// The foreground window's elevation, looked at afresh (not from the 200 ms cache: a text is
@@ -1318,28 +1845,22 @@ impl CursorSync {
             return Plan::Camera;
         }
         let target = self.target_of(&event);
-        let (width, height) = world.screen();
+        let screen = self.screen_of(world);
         let look = world.look();
-        let (mode, why) = decide(&look, width, height, self.space, target.is_some(), held);
-        self.note_mode(
-            mode,
-            why,
-            &look,
-            (width, height),
-            held,
-            target.is_some(),
-            path,
-            now,
-        );
+        let (mode, why) = decide(&look, screen, self.space, target.is_some(), held);
+        self.note_mode(mode, why, &look, screen, held, target.is_some(), path, now);
 
         match (mode, look) {
-            (Mode::Point, Ok(look)) => {
-                let t = target.unwrap_or((0.5, 0.5));
-                self.point(t, event.s, look, (width, height), path, now)
-            }
-            (Mode::Exact, Ok(look)) => {
-                self.exact(&event, target, look, (width, height), held, path, now)
-            }
+            (Mode::Point, Ok(look)) => self.point(
+                target.unwrap_or((0.5, 0.5)),
+                event.s,
+                look,
+                screen,
+                path,
+                world,
+                now,
+            ),
+            (Mode::Exact, Ok(look)) => self.exact(&event, target, look, screen, held, path, now),
             _ => {
                 self.stats.camera += 1;
                 self.forget();
@@ -1400,6 +1921,143 @@ impl CursorSync {
         self.absolute_numbered(t, None, path, world, now)
     }
 
+    /// One `m` at `t` as the path sends it: on the primary, exactly [`Self::absolute`]'s pixel as a
+    /// [`Plan::Absolute`]; on another monitor, the pixel of that monitor `t` falls in — a
+    /// [`Plan::Desktop`] for `SendInput`, which reaches it over the whole virtual desktop, and for
+    /// HID, whose absolute report cannot, a [`Plan::Place`]: the counts toward it from where the
+    /// cursor is, the first step of the placement [`Self::place`] closes. Its books are kept as for a
+    /// point move. `None` when the screen size is unknown, or (HID, another monitor) the cursor
+    /// cannot be read: nothing can be aimed then.
+    pub(crate) fn absolute_plan(
+        &mut self,
+        t: V,
+        path: RelPath,
+        world: &mut dyn CursorWorld,
+        now: Instant,
+    ) -> Option<Plan> {
+        let Some(screen) = self.monitor else {
+            return self
+                .absolute(t, path, world, now)
+                .map(|(px, py, width, height)| Plan::Absolute {
+                    px,
+                    py,
+                    width,
+                    height,
+                });
+        };
+        self.flush_if_due(now);
+        self.refresh_settings(world, now);
+        self.stats.since.get_or_insert(now);
+        match path {
+            RelPath::Hid => self.stats.m_hid += 1,
+            RelPath::SendInput => self.stats.m_sendinput += 1,
+        }
+        let finite = |f: f64| {
+            if f.is_finite() {
+                f.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let (px, py) = map_point_on((finite(t.0), finite(t.1)), self.space, screen);
+        self.aim = None;
+        self.aim_target = None;
+        self.carry = (0.0, 0.0);
+        // The pixel a press right after it is judged at while it is on its way: exact on
+        // `SendInput`; a HID placement's steps are closed on the cursor instead.
+        self.point_target = (path == RelPath::SendInput).then_some((px, py));
+        let plan = match (path, world.look()) {
+            (RelPath::SendInput, Ok(look)) => {
+                let seen = self.resolve((look.x, look.y), screen, now);
+                let d = sub(pixel((px, py)), add(pixel(seen.r), seen.inflight));
+                if len(d) >= 0.5 {
+                    self.pending.push_back(Sent {
+                        at: now,
+                        d,
+                        counts: None,
+                        s: None,
+                    });
+                }
+                Some(Plan::Desktop { px, py })
+            }
+            (RelPath::SendInput, Err(_)) => {
+                self.pending.clear();
+                self.last_seen = None;
+                Some(Plan::Desktop { px, py })
+            }
+            (RelPath::Hid, Ok(look)) => {
+                Some(self.place_first((px, py), None, look, screen, world, now))
+            }
+            (RelPath::Hid, Err(error)) => {
+                self.forget();
+                tracing::trace!(
+                    %error,
+                    "cursor sync: absolute position (m) on another monitor: the cursor is \
+                     unreadable, nothing to place it from"
+                );
+                None
+            }
+        };
+        tracing::trace!(
+            path = path.name(),
+            px,
+            py,
+            plan = ?plan,
+            "cursor sync: absolute position (m) on another monitor"
+        );
+        plan
+    }
+
+    /// The first step of a HID placement onto `(px, py)` of another monitor, from the cursor at
+    /// `look`: the counts that move it there at the gain in force, booked in flight. A step still
+    /// on its way (a second `m` onto the same pixel right after the first): no new one — where it
+    /// lands is only predicted — `(0, 0)`, which the router keeps pending so a press after it
+    /// still waits for the cursor to be seen there. Already there (within the tolerance, or as
+    /// near as whole counts get): nothing.
+    fn place_first(
+        &mut self,
+        (px, py): (i32, i32),
+        s: Option<u32>,
+        look: CursorLook,
+        screen: Space,
+        world: &mut dyn CursorWorld,
+        now: Instant,
+    ) -> Plan {
+        let seen = self.resolve((look.x, look.y), screen, now);
+        if !is_zero(seen.inflight) {
+            return Plan::Place {
+                cx: 0,
+                cy: 0,
+                px,
+                py,
+            };
+        }
+        let at = (look.x, look.y);
+        let error = offset((px, py), at);
+        let tolerance = self.place_tolerance().unsigned_abs();
+        let on = screen.contains(at.0, at.1);
+        let step = if !on {
+            Some(self.place_entering_from((px, py), at, screen, world))
+        } else if error.0.unsigned_abs() <= tolerance && error.1.unsigned_abs() <= tolerance {
+            None
+        } else {
+            self.place_on(error, at, screen, None)
+        };
+        let Some(((cx, cy), g)) = step.filter(|&(c, _)| c != (0, 0)) else {
+            self.stats.already_there += 1;
+            return Plan::Nothing;
+        };
+        self.stats.relative += 1;
+        self.stats.counts += u64::from(cx.unsigned_abs()) + u64::from(cy.unsigned_abs());
+        self.pending.push_back(Sent {
+            at: now,
+            d: mul(pixel((cx, cy)), g),
+            counts: Some((cx, cy)),
+            s,
+        });
+        Plan::Place { cx, cy, px, py }
+    }
+
     /// A verified re-anchor can also carry a relative move's number when a direct host's
     /// cursor starts off the primary monitor. Its sample must still wait for reflection.
     pub(crate) fn absolute_numbered(
@@ -1417,6 +2075,15 @@ impl CursorSync {
             RelPath::SendInput => self.stats.m_sendinput += 1,
         }
         let (width, height) = world.screen();
+        if self.monitor.is_some() {
+            // Not the primary's pixel: [`Self::absolute_plan`] is the way there. Nothing is aimed.
+            self.forget();
+            tracing::trace!(
+                path = path.name(),
+                "cursor sync: absolute position (m): the screen is another monitor; not here"
+            );
+            return None;
+        }
         if width <= 0 || height <= 0 {
             // Nothing to aim at, and nothing known about where the cursor goes: start afresh.
             self.forget();
@@ -1437,7 +2104,7 @@ impl CursorSync {
         self.carry = (0.0, 0.0);
         match world.look() {
             Ok(look) => {
-                let seen = self.resolve((look.x, look.y), (width, height), now);
+                let seen = self.resolve((look.x, look.y), Space::primary(width, height), now);
                 if seen.tracked && is_zero(seen.inflight) {
                     // Where the last absolute move (an `m`, a point move) meant the cursor to be.
                     if let Some(p) = self.point_target {
@@ -1503,17 +2170,41 @@ impl CursorSync {
         self.stats.wheel.add(tally);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn point(
         &mut self,
         t: V,
         s: Option<u32>,
         look: CursorLook,
-        (width, height): (i32, i32),
+        screen: Space,
         path: RelPath,
+        world: &mut dyn CursorWorld,
         now: Instant,
     ) -> Plan {
         self.stats.point += 1;
-        let seen = self.resolve((look.x, look.y), (width, height), now);
+        if self.monitor.is_some() && path == RelPath::Hid {
+            // Another monitor: the absolute report cannot reach it; the placement's first step,
+            // closed on the cursor (not predicted for a press: see `Self::press_target`).
+            self.aim = None;
+            self.aim_target = None;
+            self.carry = (0.0, 0.0);
+            self.point_target = None;
+            let (px, py) = map_point_on(t, self.space, screen);
+            let plan = self.place_first((px, py), s, look, screen, world, now);
+            tracing::trace!(
+                path = path.name(),
+                px,
+                py,
+                cursor_x = look.x,
+                cursor_y = look.y,
+                s = ?s,
+                plan = ?plan,
+                "cursor sync: point move onto another monitor (relative placement)"
+            );
+            return plan;
+        }
+        let (width, height) = (screen.width, screen.height);
+        let seen = self.resolve((look.x, look.y), screen, now);
         if !is_zero(seen.inflight) {
             self.stats.inflight += 1;
         }
@@ -1526,7 +2217,7 @@ impl CursorSync {
         self.aim = None;
         self.aim_target = None;
         self.carry = (0.0, 0.0);
-        let (px, py) = map_point(t, self.space, width, height);
+        let (px, py) = map_point_on(t, self.space, screen);
         self.point_target = Some((px, py));
         let expect = add(pixel(seen.r), seen.inflight);
         let d = sub(pixel((px, py)), expect);
@@ -1556,6 +2247,10 @@ impl CursorSync {
             s = ?s,
             "cursor sync: point move"
         );
+        if self.monitor.is_some() {
+            // Another monitor, by `SendInput`: over the whole virtual desktop.
+            return Plan::Desktop { px, py };
+        }
         Plan::Absolute {
             px,
             py,
@@ -1570,24 +2265,25 @@ impl CursorSync {
         event: &RelEvent,
         target: Option<V>,
         look: CursorLook,
-        (width, height): (i32, i32),
+        screen: Space,
         held: bool,
         path: RelPath,
         now: Instant,
     ) -> Plan {
         self.stats.exact += 1;
-        // The aim stays in the viewer's picture: the screen, or in game-only mode the game's client
-        // area (cut to the screen) — the cursor cannot be moved out of the game's window. The hand's
-        // delta is a fraction of that picture too.
+        // The aim stays in the viewer's picture: the screen (the primary, or the active monitor when
+        // it is another one — the cursor is never moved off it), or in game-only mode the game's
+        // client area (cut to the screen) — the cursor cannot be moved out of the game's window. The
+        // hand's delta is a fraction of that picture too.
         let space = self.space;
-        let (x0, y0, x1, y1) = target_bounds(space, width, height);
+        let (x0, y0, x1, y1) = bounds_on(space, screen);
         let (x0, y0, x1, y1) = (f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1));
         let clamp = |p: V| (p.0.clamp(x0, x1), p.1.clamp(y0, y1));
-        let (wf, hf) = space.map_or((f64::from(width), f64::from(height)), |s| {
+        let (wf, hf) = space.map_or((f64::from(screen.width), f64::from(screen.height)), |s| {
             (f64::from(s.width), f64::from(s.height))
         });
         let was_tracking = self.last_seen.is_some();
-        let seen = self.resolve((look.x, look.y), (width, height), now);
+        let seen = self.resolve((look.x, look.y), screen, now);
         if !is_zero(seen.inflight) {
             self.stats.inflight += 1;
         }
@@ -1649,7 +2345,7 @@ impl CursorSync {
             event.dx.clamp(-1.0, 1.0) * wf,
             event.dy.clamp(-1.0, 1.0) * hf,
         );
-        let target_px = target.map(|t| pixel(map_point(t, space, width, height)));
+        let target_px = target.map(|t| pixel(map_point_on(t, space, screen)));
         let (goal, feed) = match (target_px, self.aim_target) {
             // The pointer's own motion since the last move is the hand's.
             (Some(t), Some(previous)) => (t, sub(t, previous)),
@@ -1676,6 +2372,38 @@ impl CursorSync {
         let want = add(add(feed, correction), self.carry);
         let ((cx, cy), g) = self.gain.counts_for(want);
         self.carry = sub(want, mul(pixel((cx, cy)), g));
+        // On another monitor, whole counts (and acceleration past the model) never carry the
+        // cursor over its edge onto the one next door; what is cut is not carried against the edge.
+        // The primary is as it always was.
+        let (cx, cy) = match self.monitor {
+            Some(m) => {
+                let at = (
+                    x_now
+                        .0
+                        .round()
+                        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+                    x_now
+                        .1
+                        .round()
+                        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+                );
+                // With EPP on Windows may move a count further than the model says.
+                let ceiling = if self.gain.epp {
+                    EXACT_EDGE_CEILING
+                } else {
+                    1.0
+                };
+                let kept = keep_on(at, (cx, cy), g * ceiling, m);
+                if kept.0 != cx {
+                    self.carry.0 = 0.0;
+                }
+                if kept.1 != cy {
+                    self.carry.1 = 0.0;
+                }
+                kept
+            }
+            None => (cx, cy),
+        };
         self.aim = Some(goal);
         self.aim_target = target_px;
         tracing::trace!(
@@ -1742,8 +2470,8 @@ impl CursorSync {
     /// reports in order, so if the cursor moved at all, at least the first send has shown; of the
     /// possible prefixes, the one whose expected sum is nearest what it moved. Sends older than
     /// [`REFLECT_TIMEOUT`] are done in any case.
-    fn resolve(&mut self, r: (i32, i32), (width, height): (i32, i32), now: Instant) -> Seen {
-        let on_edge = |p: (i32, i32)| p.0 <= 0 || p.1 <= 0 || p.0 >= width - 1 || p.1 >= height - 1;
+    fn resolve(&mut self, r: (i32, i32), screen: Space, now: Instant) -> Seen {
+        let on_edge = |p: (i32, i32)| screen.on_border(p);
         let Some(last) = self.last_seen.replace(r) else {
             self.pending.clear();
             return Seen {
@@ -1831,7 +2559,7 @@ impl CursorSync {
         mode: Mode,
         why: &'static str,
         look: &Result<CursorLook, String>,
-        (width, height): (i32, i32),
+        screen: Space,
         held: bool,
         target: bool,
         path: RelPath,
@@ -1872,7 +2600,7 @@ impl CursorSync {
             why,
             path = path.name(),
             cursor = %cursor,
-            screen = %format!("{width}x{height}"),
+            screen = %screen.describe_screen(),
             area = %Space::describe(self.space),
             visible,
             suppressed,
@@ -1900,11 +2628,25 @@ impl CursorSync {
             return;
         }
         self.settings_at = Some(now);
-        let read = match world.settings() {
-            Ok(read) => {
+        // The scale of the monitor the picture is on: the primary's as always, or the active
+        // monitor's (its centre), which may be scaled otherwise.
+        let read = match self.monitor {
+            None => world.settings(),
+            Some(m) => world.settings_at((
+                (i64::from(m.left) + i64::from(m.width) / 2) as i32,
+                (i64::from(m.top) + i64::from(m.height) / 2) as i32,
+            )),
+        };
+        let read = match read {
+            Ok(mut read) => {
                 if self.settings_failing {
                     self.settings_failing = false;
                     tracing::debug!("cursor sync: pointer settings readable again");
+                }
+                if read.epp && world.acceleration_found_on() {
+                    // Switched off just now: what `SPI_GETMOUSE` reads from here on.
+                    read.epp = false;
+                    read.thresholds = (0, 0);
                 }
                 read
             }
@@ -2103,12 +2845,12 @@ impl CursorSync {
     }
 }
 
-/// Camera, point or exact, and the reason in words. `space`: where the viewer's picture is (the
-/// game's client area in game-only mode, `None` for the whole primary monitor).
+/// Camera, point or exact, and the reason in words. `screen`: the monitor the picture is on (the
+/// primary, or the session's active monitor elsewhere on the virtual desktop); `space`: where the
+/// viewer's picture is on it (the game's client area in game-only mode, `None` for all of it).
 fn decide(
     look: &Result<CursorLook, String>,
-    width: i32,
-    height: i32,
+    screen: Space,
     space: Option<Space>,
     target: bool,
     held: bool,
@@ -2116,7 +2858,7 @@ fn decide(
     let Ok(c) = look else {
         return (Mode::Camera, "the cursor is unreadable (another desktop?)");
     };
-    if width <= 0 || height <= 0 {
+    if screen.width <= 0 || screen.height <= 0 {
         return (Mode::Camera, "the screen size is unknown");
     }
     if !c.showing {
@@ -2125,7 +2867,7 @@ fn decide(
     if c.suppressed {
         return (Mode::Camera, "the cursor is suppressed (touch or pen)");
     }
-    if !(0..width).contains(&c.x) || !(0..height).contains(&c.y) {
+    if !screen.contains(c.x, c.y) {
         // A visible cursor on another monitor, where the viewer cannot see it: with a target it is
         // put onto the target's pixel (in game-only mode mapped into the game's client area), so
         // the moves and clicks after it land where the viewer points. A held button too: the move
@@ -2143,7 +2885,7 @@ fn decide(
                 Mode::Camera,
                 "the cursor is over the game off the primary monitor, out of absolute reach",
             ),
-            Some(s) if space_on_screen(s, width, height).is_none() => (
+            Some(s) if clip(s, screen).is_none() => (
                 Mode::Camera,
                 "the cursor and the game are off the primary monitor, out of absolute reach",
             ),

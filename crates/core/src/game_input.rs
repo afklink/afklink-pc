@@ -23,33 +23,59 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::game::{CaptureModeCell, GameStatus};
-use crate::traits::{CursorSample, GameFocus, InputInjector, InputScope};
+use crate::places::PlacesCell;
+use crate::traits::{CursorSample, GameFocus, GameScope, InputInjector, InputScope};
 
 /// How often the focus watch looks at the foreground window. A held key auto-repeats into another
 /// window after 250–500 ms, so a window taking the front must be seen well inside that; one look is
 /// a `GetForegroundWindow` call.
 pub const GAME_FOCUS_EVERY: Duration = Duration::from_millis(100);
 
-/// Where one session's input may go: the owner's switch (the process-wide mode) and the session's
-/// view of the game's window.
+/// Where one session's input may go: the owner's switch (the process-wide mode), the session's
+/// view of the game's window, and the session's places.
 pub struct InputScopeSource {
     modes: Arc<CaptureModeCell>,
     game: Arc<GameStatus>,
+    /// The session's places (`crate::places`): a window place makes the scope the game's.
+    places: Arc<PlacesCell>,
 }
 
 impl InputScopeSource {
-    pub fn new(modes: Arc<CaptureModeCell>, game: Arc<GameStatus>) -> Self {
-        Self { modes, game }
+    pub fn new(
+        modes: Arc<CaptureModeCell>,
+        game: Arc<GameStatus>,
+        places: Arc<PlacesCell>,
+    ) -> Self {
+        Self {
+            modes,
+            game,
+            places,
+        }
     }
 
-    /// The scope now. Game-only on: the game's window as the session's capture last saw it — with
-    /// no window yet (the capture not replaced yet, the game absent or minimized) that is a scope
-    /// that takes nothing but releases. Read for every event: two short locks, nothing cloned.
+    /// The scope now, for everything that asks (the injector, the cursor report, the focus watch,
+    /// the own release). Game-only on: the game's window as the session's capture last saw it —
+    /// with no window yet (the capture not replaced yet, the game absent or minimized) that is a
+    /// scope that takes nothing but releases. Otherwise the place decides
+    /// ([`PlacesCell::window_place`]): a slot's window the same way, nothing but releases while a
+    /// switch to or from a slot is under way, the desktop on a monitor. Read for every event: a few
+    /// short locks, nothing cloned.
     pub fn scope(&self) -> InputScope {
         if self.modes.is_game() {
-            InputScope::Game(self.game.game_scope())
-        } else {
-            InputScope::Desktop
+            // With places, until the capture takes the game kind its status may still hold a picked
+            // window's: releases only.
+            return InputScope::Game(match self.places.enabled() {
+                true => self.game.active_game_scope(),
+                false => self.game.game_scope(),
+            });
+        }
+        match self.places.window_place() {
+            None => InputScope::Desktop,
+            Some(true) => InputScope::Game(self.game.game_scope()),
+            Some(false) => InputScope::Game(GameScope {
+                window: None,
+                ..self.game.game_scope()
+            }),
         }
     }
 
@@ -66,6 +92,17 @@ impl InputScopeSource {
 pub fn to_scope(sample: CursorSample, scope: &InputScope) -> CursorSample {
     match scope {
         InputScope::Desktop => sample,
+        InputScope::Monitor(target) => {
+            let r = target.rect;
+            let size = |v: i64| i32::try_from(v).unwrap_or(0);
+            CursorSample {
+                x: sample.x.saturating_sub(r.left),
+                y: sample.y.saturating_sub(r.top),
+                width: size(r.width()),
+                height: size(r.height()),
+                ..sample
+            }
+        }
         InputScope::Game(game) => match game.window {
             Some(window) => {
                 let client = window.client;
@@ -94,6 +131,7 @@ pub fn to_scope(sample: CursorSample, scope: &InputScope) -> CursorSample {
 pub fn describe_space(scope: &InputScope) -> String {
     match scope {
         InputScope::Desktop => "the primary monitor".to_string(),
+        InputScope::Monitor(target) => format!("monitor {} {}", target.number, target.rect),
         InputScope::Game(game) => match game.window {
             Some(window) => format!(
                 "the game's client area {}x{} at {},{} (window {:#x})",
@@ -176,7 +214,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::game::{CaptureGeometry, CaptureMode, GameBinding, ScreenRect};
-    use crate::traits::{GameInputWindow, GameScope};
+    use crate::traits::GameInputWindow;
     use afklink_protocol::{GameWindowState, InputMessage};
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> ScreenRect {
@@ -200,7 +238,7 @@ mod tests {
     fn windowed(status: &GameStatus) {
         status.set_active(true);
         status.set_state(GameWindowState::Shown);
-        status.set_window(0x40666, 6888);
+        assert!(status.show_window(0x40666, 6888, crate::game::WindowOf::Finder));
         status.set_geometry(CaptureGeometry {
             hwnd: 0x40666,
             client: rect(12, 47, 3588, 2315),
@@ -212,7 +250,11 @@ mod tests {
     fn the_scope_follows_the_owners_switch_at_once_and_the_window_as_captured() {
         let modes = Arc::new(CaptureModeCell::new(CaptureMode::Monitor));
         let status = Arc::new(GameStatus::new());
-        let source = InputScopeSource::new(modes.clone(), status.clone());
+        let source = InputScopeSource::new(
+            modes.clone(),
+            status.clone(),
+            Arc::new(crate::places::PlacesCell::disabled("s1")),
+        );
         assert_eq!(source.scope(), InputScope::Desktop);
 
         // On, before the session's capture has noticed: game scope with no window — nothing but
@@ -341,7 +383,11 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(focus_watch_task(
             injector.clone(),
-            Arc::new(InputScopeSource::new(modes.clone(), status.clone())),
+            Arc::new(InputScopeSource::new(
+                modes.clone(),
+                status.clone(),
+                Arc::new(crate::places::PlacesCell::disabled("s1")),
+            )),
             stop.clone(),
             "s1".into(),
         ));

@@ -45,6 +45,7 @@ use tokio::sync::Notify;
 
 use crate::agent::Backends;
 use crate::config::Config;
+use crate::places::Target;
 use crate::quality::QualityTarget;
 use crate::scale::fit_within;
 use crate::sync::lock;
@@ -198,7 +199,7 @@ impl CaptureMode {
     pub fn from_config(config: &Config) -> Self {
         if config.game_only {
             Self::GameWindow {
-                binding: config.game.clone(),
+                binding: config.game().cloned(),
             }
         } else {
             Self::Monitor
@@ -322,7 +323,11 @@ impl CaptureModeCell {
 /// (`afklink_protocol::GameHeartbeat::with_launching`).
 #[derive(Debug, Default)]
 pub struct HelperLaunch {
-    launching: AtomicBool,
+    /// Per position of the game in the settings' list, a [`GameLaunch`] ([`GameLaunch::code`]);
+    /// the first is what heartbeats without places say.
+    launches: [AtomicU8; crate::config::GAMES_MAX],
+    /// Per position: the PC can launch the game now — places' `rule` (`crate::places`).
+    launchable: [AtomicBool; crate::config::GAMES_MAX],
     /// Wakes every live session's heartbeat on a change, so the viewer hears it at once.
     changed: Notify,
 }
@@ -333,26 +338,82 @@ impl HelperLaunch {
     }
 
     pub fn is_launching(&self) -> bool {
-        self.launching.load(Ordering::SeqCst)
+        self.at(0) == GameLaunch::Pending
     }
 
-    /// Put `launching` in force; `why` is what the desktop app read. A change is logged with it and
-    /// wakes the heartbeats; the same value again does nothing. True when it changed.
+    /// The game at `position` of the list; [`GameLaunch::None`] past the list's cap.
+    pub fn at(&self, position: usize) -> GameLaunch {
+        self.launches.get(position).map_or(GameLaunch::None, |l| {
+            GameLaunch::of_code(l.load(Ordering::SeqCst))
+        })
+    }
+
+    /// Every position's, for [`WindowTable::state`].
+    pub fn launches(&self) -> [GameLaunch; crate::config::GAMES_MAX] {
+        std::array::from_fn(|position| self.at(position))
+    }
+
+    /// [`Self::set_at`] for the first game: `Pending` or `None`.
     pub fn set(&self, launching: bool, why: &str) -> bool {
-        if self.launching.swap(launching, Ordering::SeqCst) == launching {
+        let launch = if launching {
+            GameLaunch::Pending
+        } else {
+            GameLaunch::None
+        };
+        self.set_at(0, launch, why)
+    }
+
+    /// Put `launch` in force for the game at `position`; `why` is what the desktop app read. A
+    /// change is logged with it and wakes the heartbeats; the same value again, or a position past
+    /// the cap, does nothing. True when it changed.
+    pub fn set_at(&self, position: usize, launch: GameLaunch, why: &str) -> bool {
+        let Some(at) = self.launches.get(position) else {
+            return false;
+        };
+        if at.swap(launch.code(), Ordering::SeqCst) == launch.code() {
             return false;
         }
         tracing::info!(
-            launching,
+            position,
+            launching = launch == GameLaunch::Pending,
             why,
             "game helper's launch: {}",
-            if launching {
-                "the helper launched the game and waits for its window; heartbeats say `launching` \
-                 while the window is absent or starting"
-            } else {
-                "no launch of the helper's waits for the window any more; heartbeats stop saying \
-                 `launching`"
+            match launch {
+                GameLaunch::Pending =>
+                    "the helper launched the game and waits for its window; heartbeats say \
+                     `launching` while the window is absent or starting",
+                GameLaunch::None =>
+                    "no launch of the helper's waits for the window any more; heartbeats stop \
+                     saying `launching`",
+                GameLaunch::Failed =>
+                    "the helper does not get the game to start; its empty places say `failed`",
             }
+        );
+        self.changed.notify_waiters();
+        true
+    }
+
+    /// Every position's "the PC can launch the game now".
+    pub fn launchable(&self) -> [bool; crate::config::GAMES_MAX] {
+        std::array::from_fn(|position| self.launchable[position].load(Ordering::SeqCst))
+    }
+
+    /// Put "the PC can launch the game at `position` now" in force; `why` is what the desktop app
+    /// decided it from. A change is logged and wakes the heartbeats (a session's list carries it
+    /// as its game's `rule`); the same value again, or a position past the cap, does nothing.
+    pub fn set_launchable(&self, position: usize, can: bool, why: &str) -> bool {
+        let Some(at) = self.launchable.get(position) else {
+            return false;
+        };
+        if at.swap(can, Ordering::SeqCst) == can {
+            return false;
+        }
+        tracing::debug!(
+            position,
+            can,
+            why,
+            "game helper: places say the game's rule is {}",
+            if can { "launch" } else { "none" }
         );
         self.changed.notify_waiters();
         true
@@ -368,6 +429,10 @@ impl HelperLaunch {
 pub struct GameCaptureRequest {
     pub binding: Option<GameBinding>,
     pub status: Arc<GameStatus>,
+    /// With places: capture this slot of the game list ([`SlotTarget`]) and not `binding`'s window.
+    pub slot: Option<SlotTarget>,
+    /// With places: capture this picked window — handle and process — while it lives.
+    pub picked: Option<(usize, u32)>,
 }
 
 /// How one session makes its capturers: in the mode in force when it started, and in the new one
@@ -379,6 +444,20 @@ pub struct SessionCapture {
     mode: CaptureMode,
     generation: u64,
     game: Arc<GameStatus>,
+    /// The session's places (`crate::places`): what the active place captures, and the generation
+    /// of that target this session's capture was made for.
+    places: Arc<crate::places::PlacesCell>,
+    place: Target,
+    place_generation: u64,
+}
+
+/// The session's place target changed since its capture was made: what it was, what it is, and
+/// the generation the new capture is made for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceChange {
+    pub from: Target,
+    pub to: Target,
+    pub generation: u64,
 }
 
 impl SessionCapture {
@@ -386,16 +465,42 @@ impl SessionCapture {
         backends: Arc<Backends>,
         modes: Arc<CaptureModeCell>,
         game: Arc<GameStatus>,
+        places: Arc<crate::places::PlacesCell>,
     ) -> Self {
         let (mode, generation) = modes.current();
         game.set_active(mode.is_game());
+        let (place, place_generation) = places.capture_target();
         Self {
             backends,
             modes,
             mode,
             generation,
             game,
+            places,
+            place,
+            place_generation,
         }
+    }
+
+    /// The session's places.
+    pub fn places(&self) -> &Arc<crate::places::PlacesCell> {
+        &self.places
+    }
+
+    /// The session's mode cell still holds the mode this source took (no change waits to be
+    /// taken).
+    pub fn mode_current(&self) -> bool {
+        self.modes.is(&self.mode)
+    }
+
+    /// The generation of the monitor choice this session's next or current capture is made for.
+    pub fn place_generation(&self) -> u64 {
+        self.place_generation
+    }
+
+    /// What this session's capture is made for.
+    pub fn place(&self) -> &Target {
+        &self.place
     }
 
     pub fn mode(&self) -> &CaptureMode {
@@ -408,15 +513,46 @@ impl SessionCapture {
 
     /// Make a capturer for this session's mode. In game mode the monitor factory is not called —
     /// not as a first choice, and not after anything failed.
+    ///
+    /// Fail closed on a mode that changed since this capture source took it: no monitor capture is
+    /// made once the session's mode cell says anything but the whole monitor — the next look takes
+    /// the new mode ([`Self::take_change`]) and makes the capture for it.
+    ///
+    /// With places on, the place target decides and the mode's binding is not looked at: a slot
+    /// through the window table, black frames for black, a monitor or a picked window only in a
+    /// screen session.
     pub fn make(&self) -> anyhow::Result<Box<dyn Capturer>> {
-        match &self.mode {
-            CaptureMode::Monitor => (self.backends.make_capturer)(),
-            CaptureMode::GameWindow { binding } => {
-                (self.backends.make_game_capturer)(&GameCaptureRequest {
-                    binding: binding.clone(),
-                    status: self.game.clone(),
-                })
+        let game = |binding: Option<GameBinding>, slot: Option<SlotTarget>, picked| {
+            (self.backends.make_game_capturer)(&GameCaptureRequest {
+                binding,
+                status: self.game.clone(),
+                slot,
+                picked,
+            })
+        };
+        match (&self.mode, &self.place) {
+            (CaptureMode::Monitor, Target::Monitor(choice)) => {
+                if !self.modes.is(&CaptureMode::Monitor) {
+                    anyhow::bail!(
+                        "the session's capture mode changed since it was taken; no monitor capture \
+                         is made for it"
+                    );
+                }
+                (self.backends.make_capturer)(choice)
             }
+            (CaptureMode::GameWindow { binding }, _) if !self.places.enabled() => {
+                game(binding.clone(), None, None)
+            }
+            (CaptureMode::GameWindow { .. }, Target::Monitor(_) | Target::Picked(_)) => {
+                anyhow::bail!(
+                    "a game session's place is never a monitor nor a picked window; no capture is \
+                     made"
+                )
+            }
+            (_, Target::Slot(slot)) => game(None, self.places.slot_target(slot), None),
+            // A pick that left the list meanwhile: black frames until the session moves on.
+            (_, Target::Picked(token)) => game(None, None, self.places.picked(token)),
+            (_, Target::Black) => game(None, None, None),
         }
     }
 
@@ -433,23 +569,63 @@ impl SessionCapture {
             return None;
         }
         self.game.set_active(mode.is_game());
+        // The capture is replaced anyway: it is made for the monitor chosen now (the primary after
+        // a withdrawal), and no separate place change follows.
+        let (place, place_generation) = self.places.capture_target();
+        self.place = place;
+        self.place_generation = place_generation;
         Some(std::mem::replace(&mut self.mode, mode))
+    }
+
+    /// The session's place target changed since its capture was made (a switch, a failed switch
+    /// going back, the active place gone): take the new one and say what changed. The caller
+    /// replaces the capture. With places off never in game mode, whose capture is the game's window
+    /// whatever monitor is chosen; with places on in every mode.
+    ///
+    /// Fail closed: nothing either while the session's mode cell holds another mode than the one
+    /// this source took — the mode change is taken first, and its capture is made for the choice
+    /// then.
+    pub fn take_place_change(&mut self) -> Option<PlaceChange> {
+        // The generations first: an atomic load, where the mode's comparison takes its lock — and
+        // the generations are equal on every look but the one after a switch.
+        if (self.mode.is_game() && !self.places.enabled())
+            || self.places.generation() == self.place_generation
+            || !self.modes.is(&self.mode)
+        {
+            return None;
+        }
+        let (place, generation) = self.places.capture_target();
+        let from = std::mem::replace(&mut self.place, place);
+        self.place_generation = generation;
+        Some(PlaceChange {
+            from,
+            to: self.place.clone(),
+            generation,
+        })
     }
 
     /// Whether an absolute pointer move on the screen must produce a frame of this capture. Not in
     /// game mode: the cursor can be outside the game's window, and the game's own capturer knows
     /// better than the pointer why nothing comes (a minimized window, black frames).
     pub fn answers_pointer_moves(&self) -> bool {
-        !self.mode.is_game()
+        // Nor on a window place, for the same reason.
+        !self.mode.is_game() && matches!(self.place, Target::Monitor(_))
     }
 
     /// Whether a frame of this session's capture may reach the encoder now: only while the mode it
-    /// was made for is still the one in force. Read for every frame, under the mode's lock, so the
+    /// was made for is still the one in force — and, for a monitor capture, while the monitor choice
+    /// it was made for is (`crate::places`: no frame of the previous monitor after a switch). Read for every frame, under the mode's lock, so the
     /// frames of the monitor's capture stop the moment the owner turns game-only on — before the
     /// supervisor's next look ([`Self::take_change`]) replaces the capture — and those of a game
     /// capture the moment the owner binds another game.
+    ///
+    /// With places on the place generation counts for every target — no frame of the old place
+    /// between two slots either — and a monitor capture, made only in the whole-screen mode, passes
+    /// only while that mode is in force.
     pub fn admits_frames(&self) -> bool {
         self.modes.is(&self.mode)
+            && ((self.mode.is_game() && !self.places.enabled())
+                || self.places.generation() == self.place_generation)
     }
 }
 
@@ -966,6 +1142,10 @@ pub struct WindowInfo {
     pub cloaked: bool,
     /// What is drawn of it, in physical pixels²; 0 when nothing is.
     pub area: u64,
+    /// When its process started (FILETIME units, 100 ns since 1601): read only by
+    /// [`WindowSource::windows_of`], for a process named like a bound exe; `None` elsewhere, or
+    /// when it cannot be read.
+    pub started: Option<u64>,
 }
 
 /// The windows a binding concerns: the platform half of the finder.
@@ -974,8 +1154,49 @@ pub trait WindowSource: Send {
     /// (the rest cannot match and are not read).
     fn windows(&mut self, binding: &GameBinding) -> Result<Vec<WindowInfo>, String>;
 
+    /// [`Self::windows`] for every binding of `bindings` in one walk, for the window table
+    /// ([`WindowTable::refresh`]): no title is read (`title` is empty), the process start time is
+    /// ([`WindowInfo::started`]), and the processes named like a bound exe come with it.
+    fn windows_of(&mut self, bindings: &[GameBinding]) -> Result<TableRead, String>;
+
     /// Where `hwnd` is now.
     fn geometry(&mut self, hwnd: usize) -> Result<WindowGeometry, String>;
+
+    /// The windows a screen session may pick (`wl`, `crate::places`): the desktop app's picker's
+    /// own filter, front to back, and every window the same walk found alive. A source that cannot
+    /// tell offers none.
+    fn other_windows(&mut self) -> Result<OtherWindows, String> {
+        Ok(OtherWindows::default())
+    }
+
+    /// Window `hwnd` as [`Self::windows`] reads one (no title), for a picked window's capture;
+    /// `None` when it is gone or cannot be read.
+    fn window_info(&mut self, _hwnd: usize) -> Option<WindowInfo> {
+        None
+    }
+}
+
+/// A window of the PC a screen session may pick (`wl`): read only for that list. Its title and its
+/// program's name never go into a log line (no `Debug`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct OtherWindow {
+    pub hwnd: usize,
+    pub pid: u32,
+    pub title: String,
+    /// The process's exe file name, from the process snapshot.
+    pub exe_name: String,
+    /// Its picture's size: the client area, the restored one while minimized; physical pixels.
+    pub w: u32,
+    pub h: u32,
+    pub minimized: bool,
+}
+
+/// One walk of the PC's windows for `wl`: those listed, and every top-level window it found
+/// (handle and process) before any filter — what a pick is alive by.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct OtherWindows {
+    pub listed: Vec<OtherWindow>,
+    pub alive: Vec<(usize, u32)>,
 }
 
 /// What one look at the windows found.
@@ -1075,13 +1296,7 @@ impl GameFinder {
         // whose window went. Titles as read with the list, on this finder's own thread.
         let mut others: Vec<(u32, String, String)> = Vec::new();
         for w in windows {
-            let class_ok = binding.class_matches(&w.class);
-            let exe = match &w.exe_path {
-                Some(Ok(path)) => Ok(binding.exe_matches(path)),
-                Some(Err(why)) => Err(why.clone()),
-                None => Ok(false),
-            };
-            match (class_ok, exe) {
+            match fit(&binding, &w) {
                 (true, Ok(true)) => matches.push(w),
                 (true, Ok(false)) => self.note(&w, "class-not-exe", || {
                     format!(
@@ -1185,26 +1400,7 @@ impl GameFinder {
             self.bound = Some(chosen.hwnd);
         }
         self.bound_pid = Some(chosen.pid);
-        let (state, why) = if !chosen.visible {
-            (
-                GameWindowState::Starting,
-                "the game's window exists but is not shown yet",
-            )
-        } else if chosen.minimized {
-            (GameWindowState::Minimized, "the game's window is minimized")
-        } else if chosen.cloaked {
-            (
-                GameWindowState::Minimized,
-                "the game's window is cloaked (another virtual desktop, or hidden by the shell)",
-            )
-        } else if chosen.area == 0 {
-            (
-                GameWindowState::Minimized,
-                "the game's window has nothing on screen",
-            )
-        } else {
-            (GameWindowState::Shown, "the game's window is on screen")
-        };
+        let (state, why) = shown_state(&chosen);
         self.settle(state, Some(chosen), why.to_string())
     }
 
@@ -1237,6 +1433,42 @@ impl GameFinder {
             self.state = Some(state);
         }
         FinderVerdict { state, window, why }
+    }
+}
+
+/// How window `w` stands to `binding`: whether its class is the bound one, and whether its
+/// process's exe path is the bound exe (`Err`: the path could not be read). The game's window is
+/// the one with both — never the title.
+fn fit(binding: &GameBinding, w: &WindowInfo) -> (bool, Result<bool, String>) {
+    let exe = match &w.exe_path {
+        Some(Ok(path)) => Ok(binding.exe_matches(path)),
+        Some(Err(why)) => Err(why.clone()),
+        None => Ok(false),
+    };
+    (binding.class_matches(&w.class), exe)
+}
+
+/// The state of a game's window that exists, and why.
+fn shown_state(w: &WindowInfo) -> (GameWindowState, &'static str) {
+    if !w.visible {
+        (
+            GameWindowState::Starting,
+            "the game's window exists but is not shown yet",
+        )
+    } else if w.minimized {
+        (GameWindowState::Minimized, "the game's window is minimized")
+    } else if w.cloaked {
+        (
+            GameWindowState::Minimized,
+            "the game's window is cloaked (another virtual desktop, or hidden by the shell)",
+        )
+    } else if w.area == 0 {
+        (
+            GameWindowState::Minimized,
+            "the game's window has nothing on screen",
+        )
+    } else {
+        (GameWindowState::Shown, "the game's window is on screen")
     }
 }
 
@@ -1279,15 +1511,461 @@ fn process_runs_on(pid: u32, others: &[(u32, String, String)]) -> Option<String>
 /// Of several matching windows, the one most likely the game's picture: shown before minimized
 /// before hidden, then the largest.
 fn best_match(windows: &[WindowInfo]) -> usize {
-    let rank = |w: &WindowInfo| {
-        let on_screen = w.visible && !w.minimized && !w.cloaked && w.area > 0;
-        (u8::from(on_screen) * 2 + u8::from(w.visible), w.area)
-    };
     windows
         .iter()
         .enumerate()
         .max_by_key(|(_, w)| rank(w))
         .map_or(0, |(i, _)| i)
+}
+
+/// [`best_match`]'s rank of a window: shown before minimized before hidden, then the largest.
+fn rank(w: &WindowInfo) -> (u8, u64) {
+    let on_screen = w.visible && !w.minimized && !w.cloaked && w.area > 0;
+    (u8::from(on_screen) * 2 + u8::from(w.visible), w.area)
+}
+
+/* ── The window table ──────────────────────────────────────────────────────────────────────── */
+
+/// A slot's state: what its place shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotState {
+    /// Filled, its window on screen.
+    Open,
+    /// Filled, its window minimized, cloaked or with nothing on screen.
+    Minimized,
+    /// Filled by a window not shown yet, or empty while the process that last filled it runs.
+    Starting,
+    /// Empty and claimed while its game's launch is under way.
+    Launching,
+    /// Empty, its game marked as not starting.
+    Failed,
+    /// Anything else.
+    Closed,
+}
+
+/// A game's launch, as [`WindowTable::state`] is told it per game: [`HelperLaunch`] by the game's
+/// position in the list, as the desktop app reads each game's helper state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GameLaunch {
+    #[default]
+    None,
+    Pending,
+    Failed,
+}
+
+impl GameLaunch {
+    const fn code(self) -> u8 {
+        self as u8
+    }
+
+    const fn of_code(code: u8) -> Self {
+        match code {
+            1 => Self::Pending,
+            2 => Self::Failed,
+            _ => Self::None,
+        }
+    }
+}
+
+/// One walk for the window table ([`WindowSource::windows_of`]): the windows, and the processes
+/// named like a bound exe from the same process snapshot, as (pid, exe file name).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableRead {
+    pub windows: Vec<WindowInfo>,
+    pub processes: Vec<(u32, String)>,
+}
+
+/// The window filling a slot, as the last look saw it. No title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Filling {
+    hwnd: usize,
+    pid: u32,
+    state: GameWindowState,
+}
+
+impl Filling {
+    fn of(w: &WindowInfo) -> Self {
+        Self {
+            hwnd: w.hwnd,
+            pid: w.pid,
+            state: shown_state(w).0,
+        }
+    }
+
+    fn is(&self, w: &WindowInfo) -> bool {
+        self.hwnd == w.hwnd && self.pid == w.pid
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SlotRow {
+    id: String,
+    /// The game's position in the list, and the slot's in the game.
+    game: usize,
+    n: usize,
+    window: Option<Filling>,
+    /// The process that last filled it, and whether the last look's snapshot still has it under
+    /// the game's exe name.
+    last_pid: Option<u32>,
+    last_runs: bool,
+    /// The game's claim (one slot per game): the next new window of the game goes here.
+    claimed: bool,
+}
+
+impl SlotRow {
+    /// What is seen of the slot: its window's state, else starting while the process that last
+    /// filled it runs, else nothing.
+    fn seen(&self) -> Option<GameWindowState> {
+        match self.window {
+            Some(f) => Some(f.state),
+            None => self.last_runs.then_some(GameWindowState::Starting),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Table {
+    slots: Vec<SlotRow>,
+    /// When the look last applied began (read or failed): one that began before it is dropped.
+    applied: Option<Instant>,
+    /// The last look could not read the windows (said once). A slot capture shows nothing then.
+    failing: bool,
+}
+
+/// Which window fills which slot of the game list — one table for the whole PC, so every session
+/// names the same window the same way, and a reconnect finds it where it was.
+///
+/// The rule ([`WindowTable::refresh`]), per game in list order: (1) a window keeps its slot while
+/// its handle and process are in the walk, its class the game's and its exe not shown to be
+/// another; (2) a new window — the finder's rule, exe path **and** class ([`fit`]), and no slot of
+/// an earlier game — goes to an empty slot its own process last filled (a window a game destroys
+/// and makes again returns to its slot), else to the game's claimed slot, else to its first free
+/// slot in order; a process filling a slot is no other slot's last process; new
+/// windows of one look in order of their process's start time, then [`best_match`]'s rank, then
+/// the walk's; (3) a window beyond the slots is not a place, and fills a slot freed at a later look.
+/// A slot whose id left the list is gone; one whose game's binding changed empties.
+///
+/// Threads: nothing polls the table. It is refreshed by the places task's list read (on a blocking
+/// thread) and by the poll of a capture made for a slot (its `game-capture` thread). The windows
+/// are read before the lock; the lock covers only the table's own data — no Win32 call, no wait.
+#[derive(Debug, Default)]
+pub struct WindowTable {
+    table: Mutex<Table>,
+}
+
+/// Makes a [`WindowSource`] for a refresh of the [`WindowTable`] (the binaries' Win32 list).
+pub type WindowSourceFactory = Arc<dyn Fn() -> Box<dyn WindowSource> + Send + Sync>;
+
+impl WindowTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Read the game list from `games` and the windows through `source` (both outside the lock)
+    /// and assign them. A look that began before the last one applied is dropped. A read that
+    /// fails keeps every slot as it was, said once until it reads again. No game, no read.
+    pub fn refresh(
+        &self,
+        games: impl FnOnce() -> Vec<crate::game_access::ListedGame>,
+        source: &mut dyn WindowSource,
+    ) {
+        let began = Instant::now();
+        let games = games();
+        let bindings: Vec<GameBinding> = games
+            .iter()
+            .filter(|g| g.binding.unusable().is_none())
+            .map(|g| g.binding.clone())
+            .collect();
+        let read = if bindings.is_empty() {
+            Ok(TableRead::default())
+        } else {
+            source.windows_of(&bindings)
+        };
+        let mut t = lock(&self.table);
+        if t.applied.is_some_and(|at| began < at) {
+            tracing::trace!(
+                "window table: a look that began before the last one applied is dropped"
+            );
+            return;
+        }
+        t.applied = Some(began);
+        match read {
+            Ok(read) => {
+                if std::mem::take(&mut t.failing) {
+                    tracing::debug!("window table: the window list reads again");
+                }
+                t.assign(&games, &read);
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut t.failing, true) {
+                    tracing::warn!(
+                        "window table: the window list could not be read ({e}); the slots keep \
+                         their windows, and a slot's capture shows black until it reads again"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The window filling `slot`: its handle and process.
+    pub fn window(&self, slot: &str) -> Option<(usize, u32)> {
+        let t = lock(&self.table);
+        let row = t.slots.iter().find(|r| r.id == slot)?;
+        row.window.map(|w| (w.hwnd, w.pid))
+    }
+
+    /// `slot`'s state (`None`: no such slot); `launches` holds each game's launch by its position
+    /// in the list (one past it: [`GameLaunch::None`]).
+    pub fn state(&self, slot: &str, launches: &[GameLaunch]) -> Option<SlotState> {
+        let t = lock(&self.table);
+        let row = t.slots.iter().find(|r| r.id == slot)?;
+        Some(match row.seen() {
+            Some(GameWindowState::Shown) => SlotState::Open,
+            Some(GameWindowState::Minimized) => SlotState::Minimized,
+            Some(_) => SlotState::Starting,
+            None => match launches.get(row.game).copied().unwrap_or_default() {
+                GameLaunch::Pending if row.claimed => SlotState::Launching,
+                GameLaunch::Failed => SlotState::Failed,
+                _ => SlotState::Closed,
+            },
+        })
+    }
+
+    /// Claim the empty `slot` for its game's next new window (a launch for it); the game's other
+    /// claim goes. False, and nothing claimed, for a slot not in the table or filled; a claim
+    /// already in force is kept, nothing said.
+    pub fn claim(&self, slot: &str) -> bool {
+        let mut t = lock(&self.table);
+        let Some((game, claimed)) = t
+            .slots
+            .iter()
+            .find(|r| r.id == slot && r.window.is_none())
+            .map(|r| (r.game, r.claimed))
+        else {
+            tracing::debug!("window table: a claim of a slot not in the table or filled refused");
+            return false;
+        };
+        if claimed {
+            return true;
+        }
+        for row in t.slots.iter_mut().filter(|r| r.game == game) {
+            row.claimed = row.id == slot;
+        }
+        tracing::debug!(
+            game,
+            "window table: a slot claimed for the game's next window"
+        );
+        true
+    }
+
+    /// Drop game `game`'s claim. The owner of the launch calls it when the launch is no longer
+    /// pending (its window came, it failed) or the session that asked for it leaves the slot.
+    pub fn release_claim(&self, game: usize) {
+        let mut t = lock(&self.table);
+        for row in t.slots.iter_mut().filter(|r| r.game == game && r.claimed) {
+            row.claimed = false;
+            tracing::debug!(game, "window table: the game's claim released");
+        }
+    }
+
+    /// What a capture of `slot` is to show, as the finder's verdict: nothing while the windows
+    /// cannot be read (fail closed, as the finder), else what is seen of the slot.
+    pub(crate) fn verdict(&self, slot: &str) -> FinderVerdict {
+        let t = lock(&self.table);
+        let row = t.slots.iter().find(|r| r.id == slot).filter(|_| !t.failing);
+        FinderVerdict {
+            state: row
+                .and_then(SlotRow::seen)
+                .unwrap_or(GameWindowState::Absent),
+            window: row.and_then(|r| r.window).map(|f| WindowInfo {
+                hwnd: f.hwnd,
+                pid: f.pid,
+                ..WindowInfo::default()
+            }),
+            why: String::new(),
+        }
+    }
+}
+
+impl Table {
+    /// The rule of [`WindowTable`] over one look.
+    fn assign(&mut self, games: &[crate::game_access::ListedGame], read: &TableRead) {
+        let before = std::mem::take(&mut self.slots);
+        // Windows that fill a slot of an earlier game in this pass: one window, one slot.
+        let mut taken: HashSet<(usize, u32)> = HashSet::new();
+        for (g, game) in games.iter().enumerate() {
+            let usable = game.binding.unusable().is_none();
+            let exe = game.binding.exe_file_name();
+            let mut rows: Vec<SlotRow> = game
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(n, id)| {
+                    let was = before.iter().find(|r| r.id == *id);
+                    let last_pid = was.and_then(|r| r.last_pid);
+                    SlotRow {
+                        id: id.clone(),
+                        game: g,
+                        n,
+                        window: was.and_then(|r| r.window),
+                        last_runs: last_pid.is_some_and(|pid| {
+                            read.processes
+                                .iter()
+                                .any(|(p, name)| *p == pid && name.eq_ignore_ascii_case(exe))
+                        }),
+                        last_pid,
+                        claimed: was.is_some_and(|r| r.claimed),
+                    }
+                })
+                .collect();
+            let mut free: Vec<(usize, &WindowInfo)> = read
+                .windows
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| usable && !taken.contains(&(w.hwnd, w.pid)))
+                .collect();
+            for row in &mut rows {
+                let Some(was) = row.window else { continue };
+                // Its handle and process live: the image cannot have changed, so an exe path this
+                // look could not read keeps it; one read as another exe does not.
+                let kept = free.iter().position(|(_, w)| {
+                    was.is(w) && matches!(fit(&game.binding, w), (true, Ok(true) | Err(_)))
+                });
+                match kept {
+                    Some(i) => row.window = Some(Filling::of(free.remove(i).1)),
+                    None => {
+                        row.window = None;
+                        tracing::debug!(
+                            game = g,
+                            slot = row.n,
+                            hwnd = %format!("{:#x}", was.hwnd),
+                            pid = was.pid,
+                            "window table: a slot emptied: its window is gone or no longer \
+                             matches the game"
+                        );
+                    }
+                }
+            }
+            free.retain(|(_, w)| matches!(fit(&game.binding, w), (true, Ok(true))));
+            free.sort_by_key(|&(i, w)| {
+                (w.started.unwrap_or(u64::MAX), std::cmp::Reverse(rank(w)), i)
+            });
+            for (_, w) in free {
+                let empty = |r: &SlotRow| r.window.is_none();
+                let to = rows
+                    .iter()
+                    .position(|r| empty(r) && r.last_runs && r.last_pid == Some(w.pid))
+                    .or_else(|| rows.iter().position(|r| empty(r) && r.claimed))
+                    .or_else(|| rows.iter().position(empty));
+                let Some(row) = to.map(|i| &mut rows[i]) else {
+                    tracing::trace!(
+                        game = g,
+                        hwnd = %format!("{:#x}", w.hwnd),
+                        pid = w.pid,
+                        "window table: a window of the game beyond its slots is not a place"
+                    );
+                    continue;
+                };
+                tracing::debug!(
+                    game = g,
+                    slot = row.n,
+                    hwnd = %format!("{:#x}", w.hwnd),
+                    pid = w.pid,
+                    started = ?w.started,
+                    claimed = row.claimed,
+                    "window table: a slot filled (its process's own, else the claimed one, else the \
+                     first free)"
+                );
+                row.window = Some(Filling::of(w));
+                row.last_pid = Some(w.pid);
+                row.last_runs = true;
+                row.claimed = false;
+            }
+            taken.extend(
+                rows.iter()
+                    .filter_map(|r| r.window.map(|f| (f.hwnd, f.pid))),
+            );
+            self.slots.extend(rows);
+        }
+        let filling: HashSet<u32> = self
+            .slots
+            .iter()
+            .filter_map(|r| r.window.map(|f| f.pid))
+            .collect();
+        for row in self.slots.iter_mut().filter(|r| r.window.is_none()) {
+            if row.last_pid.is_some_and(|p| filling.contains(&p)) {
+                (row.last_pid, row.last_runs) = (None, false);
+            }
+        }
+    }
+}
+
+/// A window place to capture: slot `slot` of the game list, as the PC-wide [`WindowTable`] fills
+/// it at each poll of the capture; no window is black frames. The game binding of the session's
+/// mode is not looked at.
+#[derive(Clone)]
+pub struct SlotTarget {
+    pub table: Arc<WindowTable>,
+    /// The slot's id (`crate::config::GameWindowSlot::id`).
+    pub slot: String,
+    /// The game list as the policy has it now (`crate::game_access::GamePolicy::games`), read at
+    /// every poll.
+    pub games: Arc<dyn Fn() -> Vec<crate::game_access::ListedGame> + Send + Sync>,
+}
+
+/// A capture's poll of its slot: the table refreshed with the capture's own window source, then
+/// the slot's window; each change of its state said, as the finder says its own.
+struct SlotFinder {
+    target: SlotTarget,
+    state: Option<GameWindowState>,
+}
+
+impl SlotFinder {
+    fn poll(&mut self, source: &mut dyn WindowSource) -> FinderVerdict {
+        self.target.table.refresh(&*self.target.games, source);
+        let verdict = self.target.table.verdict(&self.target.slot);
+        if self.state.replace(verdict.state) != Some(verdict.state) {
+            tracing::debug!(
+                slot = %self.target.slot,
+                to = verdict.state.as_str(),
+                "slot window state changed"
+            );
+        }
+        verdict
+    }
+}
+
+/// A capture's poll of a picked window: the same window of the same process, in the finder's
+/// states; gone is black frames. Each change of its state said.
+struct PickFinder {
+    window: (usize, u32),
+    state: Option<GameWindowState>,
+}
+
+impl PickFinder {
+    fn poll(&mut self, source: &mut dyn WindowSource) -> FinderVerdict {
+        let (hwnd, pid) = self.window;
+        let (state, window, why) = match source.window_info(hwnd).filter(|w| w.pid == pid) {
+            Some(w) => {
+                let (state, why) = shown_state(&w);
+                (state, Some(w), why)
+            }
+            None => (GameWindowState::Absent, None, "the picked window is gone"),
+        };
+        if self.state.replace(state) != Some(state) {
+            tracing::debug!(
+                hwnd = %format!("{hwnd:#x}"),
+                pid,
+                to = state.as_str(),
+                "picked window state changed: {why}"
+            );
+        }
+        FinderVerdict {
+            state,
+            window,
+            why: why.to_string(),
+        }
+    }
 }
 
 /* ── What the session reads ────────────────────────────────────────────────────────────────── */
@@ -1344,6 +2022,15 @@ impl GameSnapshot {
             self.state
         }
     }
+}
+
+/// Whose window a capture shows ([`GameStatus::show_window`]): the bound game's (the finder's), a
+/// slot's, or a picked window's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowOf {
+    Finder,
+    Slot,
+    Pick,
 }
 
 /// The game window's state for the heartbeat, the pipeline line and the input side: written by the
@@ -1453,21 +2140,36 @@ impl GameStatus {
         true
     }
 
-    /// The window the finder bound, shown, and the process that owns it. Said at `debug` when it
-    /// changes (a relaunch is a new window of a new process).
-    pub fn set_window(&self, hwnd: usize, pid: u32) {
+    /// The capture's window shown, and the process that owns it, under one lock — unless it is a
+    /// picked window and the status is a game session's: then nothing is written and `false` (a
+    /// picked window's capture never fills a game kind's status). Another window than the one held
+    /// is said at `debug` (a relaunch is a new window of a new process); a window place's starts in
+    /// front (the focus watch says otherwise within its tick), the finder's keeps the flag.
+    pub fn show_window(&self, hwnd: usize, pid: u32, of: WindowOf) -> bool {
         let mut snap = lock(&self.snap);
-        if snap.window == Some((hwnd, pid)) {
-            return;
+        if of == WindowOf::Pick && snap.active {
+            return false;
         }
-        let before = snap.window.replace((hwnd, pid));
+        let told = snap.told_state();
+        snap.state = GameWindowState::Shown;
+        let before = (snap.window != Some((hwnd, pid))).then(|| snap.window.replace((hwnd, pid)));
+        if before.is_some() && of != WindowOf::Finder {
+            snap.unfocused = false;
+        }
+        let changed = snap.told_state() != told;
         drop(snap);
-        tracing::debug!(
-            hwnd = %format!("{hwnd:#x}"),
-            pid,
-            before = %before.map_or_else(|| "-".to_string(), |(h, p)| format!("{h:#x} pid {p}")),
-            "game status: the game's window and its process, for input"
-        );
+        if changed {
+            self.changed.notify_one();
+        }
+        if let Some(before) = before {
+            tracing::debug!(
+                hwnd = %format!("{hwnd:#x}"),
+                pid,
+                before = %before.map_or_else(|| "-".to_string(), |(h, p)| format!("{h:#x} pid {p}")),
+                "game status: the game's window and its process, for input"
+            );
+        }
+        true
     }
 
     /// What the input side's focus watch sees: whether the game's window has the front. Only
@@ -1544,8 +2246,19 @@ impl GameStatus {
     /// click on the caption, a drag of the window) where the viewer saw no such row. Inside the
     /// crop, every pixel is the game's.
     pub fn game_scope(&self) -> GameScope {
+        Self::scope_in(&lock(&self.snap), true)
+    }
+
+    /// [`Self::game_scope`] only while the status is a game session's, read under the same lock;
+    /// otherwise without a window (releases only): until the capture takes the game kind, the
+    /// status may still hold a picked window's.
+    pub fn active_game_scope(&self) -> GameScope {
         let snap = lock(&self.snap);
-        let window = snap.geometry.and_then(|g| {
+        Self::scope_in(&snap, snap.active)
+    }
+
+    fn scope_in(snap: &GameSnapshot, windowed: bool) -> GameScope {
+        let window = snap.geometry.filter(|_| windowed).and_then(|g| {
             let (hwnd, pid) = snap.window.filter(|&(hwnd, _)| hwnd == g.hwnd)?;
             Some(GameInputWindow {
                 hwnd,
@@ -2297,6 +3010,8 @@ pub trait WindowCaptureBackend: Send {
 /// new game capturer.
 pub struct GameCapturer {
     binding: Option<GameBinding>,
+    slot: Option<SlotTarget>,
+    picked: Option<(usize, u32)>,
     status: Arc<GameStatus>,
     parts: Option<(Box<dyn WindowSource>, Box<dyn WindowCaptureBackend>)>,
     running: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
@@ -2314,6 +3029,8 @@ impl GameCapturer {
     ) -> Self {
         Self {
             binding: request.binding.clone(),
+            slot: request.slot.clone(),
+            picked: request.picked,
             status: request.status.clone(),
             parts: Some((source, backend)),
             running: None,
@@ -2349,7 +3066,7 @@ impl Capturer for GameCapturer {
         let stop = Arc::new(AtomicBool::new(false));
         let gate = Arc::new(FrameGate::new(sink));
         self.gate = Some(gate.clone());
-        let director = Director::new(
+        let mut director = Director::new(
             self.binding.clone(),
             source,
             backend,
@@ -2357,6 +3074,14 @@ impl Capturer for GameCapturer {
             self.status.clone(),
             target,
         );
+        director.slot = self.slot.take().map(|target| SlotFinder {
+            target,
+            state: None,
+        });
+        director.pick = self.picked.map(|window| PickFinder {
+            window,
+            state: None,
+        });
         let thread_stop = stop.clone();
         let thread = std::thread::Builder::new()
             .name("game-capture".into())
@@ -2487,6 +3212,11 @@ struct Resuming {
 /// The game capturer's thread, as steps on a clock of the caller's (tests drive it directly).
 struct Director {
     finder: GameFinder,
+    /// A capture made for a slot of the game list: polled through the window table, never the
+    /// finder.
+    slot: Option<SlotFinder>,
+    /// A capture made for a picked window: that window of that process, never the finder.
+    pick: Option<PickFinder>,
     source: Box<dyn WindowSource>,
     backend: Box<dyn WindowCaptureBackend>,
     gate: Arc<FrameGate>,
@@ -2526,6 +3256,8 @@ impl Director {
     ) -> Self {
         Self {
             finder: GameFinder::new(binding),
+            slot: None,
+            pick: None,
             source,
             backend,
             gate,
@@ -2733,6 +3465,9 @@ impl Director {
             poll_ms = FINDER_POLL.as_millis() as u64,
             "game capture started: black frames until the game's window is found and shown"
         );
+        if let Some(slot) = &self.slot {
+            tracing::debug!(slot = %slot.target.slot, "game capture: made for a slot of the game list");
+        }
         while !stop.load(Ordering::SeqCst) && !self.consumer_gone {
             let wake = self.step(Instant::now());
             let wait = wake.saturating_duration_since(Instant::now());
@@ -2774,12 +3509,25 @@ impl Director {
     }
 
     fn poll(&mut self, now: Instant) {
-        let verdict = self.finder.poll(&mut *self.source);
+        let of = match (&self.slot, &self.pick) {
+            (Some(_), _) => WindowOf::Slot,
+            (None, Some(_)) => WindowOf::Pick,
+            (None, None) => WindowOf::Finder,
+        };
+        let verdict = match (self.slot.as_mut(), self.pick.as_mut()) {
+            (Some(slot), _) => slot.poll(&mut *self.source),
+            (None, Some(pick)) => pick.poll(&mut *self.source),
+            (None, None) => self.finder.poll(&mut *self.source),
+        };
+        // Shown, and whose window it is, for input (a press lands only on a window of this
+        // process) — written in one step with the check that a game kind's status never takes a
+        // picked window's: refused, the capture being replaced goes black until it stops.
+        let refused = match (verdict.state, verdict.window.as_ref()) {
+            (GameWindowState::Shown, Some(w)) => !self.status.show_window(w.hwnd, w.pid, of),
+            _ => false,
+        };
         match (verdict.state, verdict.window) {
-            (GameWindowState::Shown, Some(window)) => {
-                self.status.set_state(GameWindowState::Shown);
-                // Whose window it is, for input: a press lands only on a window of this process.
-                self.status.set_window(window.hwnd, window.pid);
+            (GameWindowState::Shown, Some(window)) if !refused => {
                 if let Some(live) = &self.live {
                     // Held or not: a capture kept through a hold runs on, its frames dropped.
                     if live.hwnd == window.hwnd {
@@ -2810,6 +3558,11 @@ impl Director {
                 self.start_live(now, &window);
             }
             (state, _) => {
+                let state = if refused {
+                    GameWindowState::Absent
+                } else {
+                    state
+                };
                 if self.live.is_some() {
                     self.stop_live(now, &format!("the game's window is {}", state.as_str()));
                 }
@@ -3297,6 +4050,9 @@ impl Director {
     }
 }
 
+#[cfg(test)]
+mod table_tests;
+
 /// A scripted window list and window capture, for tests here and in `crate::agent` that drive the
 /// real game capturer.
 #[cfg(test)]
@@ -3323,6 +4079,7 @@ pub(crate) mod fakes {
             minimized: false,
             cloaked: false,
             area: 3600 * 2328,
+            started: None,
         }
     }
 
@@ -3331,6 +4088,8 @@ pub(crate) mod fakes {
     pub(crate) struct ScriptedSource {
         pub(crate) windows: Windows,
         pub(crate) geometry: Arc<Mutex<Result<WindowGeometry, String>>>,
+        /// What [`WindowSource::other_windows`] lists.
+        pub(crate) others: Arc<Mutex<Result<OtherWindows, String>>>,
     }
 
     impl ScriptedSource {
@@ -3353,13 +4112,29 @@ pub(crate) mod fakes {
                     dpi: WindowDpi::UNKNOWN,
                     own: None,
                 }))),
+                others: Arc::new(Mutex::new(Ok(OtherWindows::default()))),
             }
         }
     }
 
     impl WindowSource for ScriptedSource {
+        fn other_windows(&mut self) -> Result<OtherWindows, String> {
+            lock(&self.others).clone()
+        }
+        fn window_info(&mut self, hwnd: usize) -> Option<WindowInfo> {
+            let windows = lock(&self.windows).clone().ok()?;
+            windows.into_iter().find(|w| w.hwnd == hwnd)
+        }
         fn windows(&mut self, _binding: &GameBinding) -> Result<Vec<WindowInfo>, String> {
             lock(&self.windows).clone()
+        }
+        fn windows_of(&mut self, _bindings: &[GameBinding]) -> Result<TableRead, String> {
+            let windows = lock(&self.windows).clone()?;
+            let processes = windows
+                .iter()
+                .map(|w| (w.pid, w.exe_name.clone()))
+                .collect();
+            Ok(TableRead { windows, processes })
         }
         fn geometry(&mut self, _hwnd: usize) -> Result<WindowGeometry, String> {
             lock(&self.geometry).clone()
@@ -4408,6 +5183,89 @@ mod tests {
 
     /* ── The status and the gate ── */
 
+    /// The game scope read under the status's one lock: its window only while the status is a game
+    /// session's; never the window a screen session's capture left before the reset.
+    #[test]
+    fn the_active_game_scope_has_a_window_only_while_active() {
+        let s = GameStatus::new();
+        assert!(s.show_window(0x500, 50, WindowOf::Slot));
+        s.set_geometry(CaptureGeometry {
+            hwnd: 0x500,
+            client: ScreenRect {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            },
+            source: (800, 600),
+        });
+        assert!(s.game_scope().window.is_some(), "the released read");
+        assert_eq!(
+            s.active_game_scope().window,
+            None,
+            "not a game session's status"
+        );
+        s.set_active(true);
+        assert_eq!(s.active_game_scope().window, None, "reset with the kind");
+        assert!(s.show_window(0x100, 11, WindowOf::Slot));
+        s.set_geometry(CaptureGeometry {
+            hwnd: 0x100,
+            client: ScreenRect {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            },
+            source: (800, 600),
+        });
+        assert_eq!(s.active_game_scope().window.map(|w| w.hwnd), Some(0x100));
+    }
+
+    /// Another window shown while the old one was behind: a window place's starts in front; the
+    /// finder's (the released relaunch) carries the flag over, as before.
+    #[test]
+    fn a_new_window_clears_the_focus_flag_only_for_a_window_place() {
+        for (of, unfocused) in [
+            (WindowOf::Finder, true),
+            (WindowOf::Slot, false),
+            (WindowOf::Pick, false),
+        ] {
+            let s = GameStatus::new();
+            assert!(s.show_window(0x100, 11, of));
+            s.set_focus(false);
+            assert!(s.show_window(0x200, 12, of));
+            assert_eq!(s.snapshot().unfocused, unfocused, "{of:?}");
+        }
+    }
+
+    /// The capture's window shown under one lock: a picked window's refused while the status is a
+    /// game session's, nothing written; written in a screen session's; a slot's or the game's
+    /// window always.
+    #[test]
+    fn show_window_refuses_a_pick_only_while_the_status_is_a_game_sessions() {
+        let game = GameStatus::new();
+        game.set_active(true);
+        assert!(!game.show_window(0x500, 50, WindowOf::Pick));
+        let snap = game.snapshot();
+        assert_eq!((snap.state, snap.window), (GameWindowState::Absent, None));
+        assert!(
+            game.show_window(0x100, 11, WindowOf::Slot),
+            "a slot's window"
+        );
+        let snap = game.snapshot();
+        assert_eq!(
+            (snap.state, snap.window),
+            (GameWindowState::Shown, Some((0x100, 11)))
+        );
+        let screen = GameStatus::new();
+        assert!(screen.show_window(0x500, 50, WindowOf::Pick));
+        let snap = screen.snapshot();
+        assert_eq!(
+            (snap.state, snap.window),
+            (GameWindowState::Shown, Some((0x500, 50)))
+        );
+    }
+
     #[test]
     fn the_status_says_nothing_outside_game_mode_and_forgets_the_geometry_when_not_shown() {
         let s = GameStatus::new();
@@ -4463,6 +5321,24 @@ mod tests {
         assert!(!launch.set(false, "nothing launched"), "no change");
         assert!(launch.set(true, "the helper launched the game"));
         assert!(launch.is_launching());
+        // Per game position: another game's launch is its own; past the cap, nothing.
+        assert!(launch.set_at(2, GameLaunch::Failed, "game 3"));
+        assert_eq!(
+            launch.launches(),
+            [
+                GameLaunch::Pending,
+                GameLaunch::None,
+                GameLaunch::Failed,
+                GameLaunch::None
+            ]
+        );
+        assert!(launch.is_launching(), "the first game's is what it was");
+        assert!(!launch.set_at(9, GameLaunch::Pending, "past the cap"));
+        assert_eq!(launch.at(9), GameLaunch::None);
+        // "The PC can launch it": its own value per position, a change wakes the heartbeats too.
+        assert!(launch.set_launchable(1, true, "test") && !launch.set_launchable(1, true, "same"));
+        assert_eq!(launch.launchable(), [false, true, false, false]);
+        assert!(!launch.set_launchable(9, true, "past the cap"));
         tokio::time::timeout(Duration::from_secs(2), async {
             first.await;
             second.await;
@@ -4500,7 +5376,7 @@ mod tests {
             None,
             "captured, but whose window it is is not known yet: fail closed"
         );
-        s.set_window(0x40666, 6888);
+        assert!(s.show_window(0x40666, 6888, WindowOf::Finder));
         let scope = s.game_scope();
         assert_eq!(scope.state, GameWindowState::Shown);
         assert_eq!(
@@ -4512,9 +5388,9 @@ mod tests {
             })
         );
         // Another window bound (a relaunch) while the old capture's geometry stands: not its pid.
-        s.set_window(0x90abc, 7777);
+        assert!(s.show_window(0x90abc, 7777, WindowOf::Finder));
         assert_eq!(s.game_scope().window, None);
-        s.set_window(0x40666, 6888);
+        assert!(s.show_window(0x40666, 6888, WindowOf::Finder));
 
         // Another window takes the front: the viewer is told `unfocused`, and back.
         assert!(s.set_focus(false));
@@ -6033,6 +6909,8 @@ mod tests {
             &GameCaptureRequest {
                 binding: Some(binding()),
                 status,
+                slot: None,
+                picked: None,
             },
             Box::new(ScriptedSource::new(windows)),
             Box::new(ScriptedBackend(backend)),

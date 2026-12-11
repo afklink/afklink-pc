@@ -50,6 +50,11 @@ pub use hotkey_probe::SystemKeyboard;
 mod cursor_sync;
 use cursor_sync::{CursorSync, Elevation, Plan, RelEvent, RelPath, Space, WheelTally};
 
+// Reads in physical pixels whatever the process's DPI awareness (the cursor, the screen, a monitor's
+// rectangle): the pixels the monitor list and the session's monitor rectangles are in.
+#[cfg(windows)]
+mod physical;
+
 // The cursor's picture and the window under it, for the cursor report's line per new shape; its
 // pixel arithmetic is pure and tested everywhere, its reads are Windows'.
 #[cfg(any(windows, test))]
@@ -87,6 +92,11 @@ mod repeat;
 // Units shared by both wheel paths; off Windows only the tests use them.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod wheel;
+
+// "Enhance pointer precision" off while sessions are connected (`afklink_core::pointer_precision`):
+// its Windows side and the process's one hold.
+#[cfg(windows)]
+mod pointer_precision;
 
 #[cfg(any(windows, test))]
 mod fakerinput;
@@ -177,6 +187,14 @@ pub fn create_input_injector() -> Arc<dyn InputInjector> {
     create_input_backend().injector()
 }
 
+/// At start-up, before any session, in the desktop app past its single-instance lock: pointer precision a previous process left switched
+/// off is given back from the stored setting (`afklink_core::pointer_precision`). Without its
+/// marker nothing is touched. A no-op off Windows.
+pub fn repair_pointer_precision_at_startup() {
+    #[cfg(windows)]
+    pointer_precision::process_hold().repair_at_startup();
+}
+
 /// Whether `SendInput` cannot reach this window: its process runs elevated and this agent does not,
 /// so Windows' UIPI drops the input and says it went — what only the driver gets through. Read the
 /// way the foreground window's elevation is for every text, wheel and press (`cursor_sync`): the
@@ -210,6 +228,96 @@ pub fn fakerinput_available() -> Result<bool> {
     {
         Ok(false)
     }
+}
+
+/// `MOUSEEVENTF_ABSOLUTE`'s normalisation range, `0..=65535`.
+const ABS_MAX: f64 = 65535.0;
+
+/// The `SendInput` coordinates that put the cursor on pixel `(px, py)` of `monitor`, one other than
+/// the primary: `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`, normalised over the whole virtual
+/// desktop `virt` (`SM_XVIRTUALSCREEN` … `SM_CYVIRTUALSCREEN`, physical pixels). The event must be
+/// sent from a thread that is per-monitor-v2 aware (`imp::send_desktop_pixel`): Windows reads the
+/// coordinates in the sending thread's view of the desktop, and a DPI-unaware thread's view of a
+/// desktop with mixed scales is not the physical one (measured: rows landed at 5/6 of their place
+/// with a 125 % monitor beside a 150 % primary).
+///
+/// Per axis ([`desktop_axis`]) the coordinate is one that Windows' measured reading,
+/// `floor(d · size / 65536)`, maps onto the pixel, and that no other plausible reading
+/// ([`DESKTOP_READINGS`]: `floor(d · size / 65535)`, and `d · (size − 1) / 65535` floored or rounded,
+/// the documented corner-to-corner mapping) maps off the monitor: at a monitor's first or last
+/// column or row the pixel's centre alone can land on the monitor next door under the last of them.
+/// Among those, the one most readings map onto the pixel itself, then the nearest the centre.
+///
+/// `None` — nothing is sent — when the pixel is not on the monitor, the monitor not on the virtual
+/// desktop, the desktop's size unknown, or no coordinate keeps every reading on the monitor (an
+/// axis of the desktop wider than 16-bit coordinates can address: fail closed, never the neighbour).
+pub(crate) fn desktop_pixel_abs(
+    px: i32,
+    py: i32,
+    virt: Space,
+    monitor: Space,
+) -> Option<(i32, i32)> {
+    if virt.width <= 0 || virt.height <= 0 || monitor.width <= 0 || monitor.height <= 0 {
+        return None;
+    }
+    let axis = |p: i32, origin: i32, size: i32, m_left: i32, m_size: i32| -> Option<i32> {
+        let r = i64::from(p) - i64::from(origin);
+        let lo = i64::from(m_left) - i64::from(origin);
+        let hi = lo + i64::from(m_size) - 1;
+        let size = i64::from(size);
+        if !(0..size).contains(&r) || lo < 0 || hi >= size || !(lo..=hi).contains(&r) {
+            return None;
+        }
+        desktop_axis(r, size, (lo, hi))
+    };
+    Some((
+        axis(px, virt.left, virt.width, monitor.left, monitor.width)?,
+        axis(py, virt.top, virt.height, monitor.top, monitor.height)?,
+    ))
+}
+
+/// Readings of a normalised coordinate `d` on an axis of `size` pixels Windows might apply: the pixel
+/// offset each maps `d` to, clamped to the axis. The first is the one measured.
+pub(crate) const DESKTOP_READINGS: [fn(i64, i64) -> i64; 4] = [
+    |d, size| (d * size / 65536).min(size - 1),
+    |d, size| (d * size / 65535).min(size - 1),
+    |d, size| (d * (size - 1) / 65535).min(size - 1),
+    |d, size| ((d * (size - 1) + 32767) / 65535).min(size - 1),
+];
+
+/// The coordinate for pixel offset `r` on one axis of `size` pixels whose monitor spans offsets
+/// `lo..=hi` ([`desktop_pixel_abs`]). The candidates are the coordinates of a pixel's worth on
+/// either side of `r`'s own (a few hundred at most, on a small desktop), checked in integers.
+fn desktop_axis(r: i64, size: i64, (lo, hi): (i64, i64)) -> Option<i32> {
+    if size <= 1 {
+        return Some(0);
+    }
+    let centre = (((r as f64 + 0.5) / size as f64 * ABS_MAX).round() as i64).clamp(0, 65535);
+    let span = 65536 / size + 2;
+    let first = ((r * 65536).div_euclid(size) - span).max(0);
+    let last = (((r + 1) * 65536).div_euclid(size) + span).min(65535);
+    (first..=last)
+        .filter(|&d| {
+            DESKTOP_READINGS
+                .iter()
+                .all(|read| (lo..=hi).contains(&read(d, size)))
+        })
+        .min_by_key(|&d| {
+            let measured_off = i64::from(DESKTOP_READINGS[0](d, size) != r);
+            let others_off = DESKTOP_READINGS
+                .iter()
+                .filter(|read| read(d, size) != r)
+                .count() as i64;
+            (measured_off, others_off, (d - centre).abs())
+        })
+        .map(|d| d as i32)
+}
+
+/// What a monitor's rectangle is checked against before input is mapped onto it: is the monitor
+/// still there, with that rectangle? `found` is the rectangle of the monitor that holds the
+/// target's centre now (`None`: no monitor does). An empty target never is.
+pub(crate) fn monitor_still_there(target: Space, found: Option<Space>) -> bool {
+    target.width > 0 && target.height > 0 && found == Some(target)
 }
 
 /// What the injector has pressed and not yet released.
@@ -382,20 +490,22 @@ impl SendInputInjector {
         }
     }
 
-    /// One `m` at `(x, y)` (fractions of the primary screen): the pixel it falls in and the screen it
-    /// is on, with the planner's books kept for it (`CursorSync::absolute`). `path` says which path
-    /// carries the move. `None` when the screen size is unknown, and off Windows (no cursor there).
+    /// One `m` at `(x, y)` (fractions of the picture's screen): on the primary, the pixel it falls in
+    /// and the screen it is on (a [`Plan::Absolute`]); on another monitor, that monitor's pixel — a
+    /// [`Plan::Desktop`] for `SendInput`, a HID placement's first step ([`Plan::Place`]) — with the
+    /// planner's books kept for it (`CursorSync::absolute_plan`). `path` says which path carries the
+    /// move. `None` when nothing can be aimed (the screen size unknown; on HID, another monitor and
+    /// an unreadable cursor), and off Windows (no cursor there).
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-    pub(crate) fn plan_abs(
-        &self,
-        x: f64,
-        y: f64,
-        path: RelPath,
-        now: Instant,
-    ) -> Option<(i32, i32, i32, i32)> {
+    pub(crate) fn plan_abs(&self, x: f64, y: f64, path: RelPath, now: Instant) -> Option<Plan> {
         #[cfg(windows)]
         {
-            lock(&self.sync).absolute((x, y), path, &mut cursor_sync::system::SystemCursor, now)
+            lock(&self.sync).absolute_plan(
+                (x, y),
+                path,
+                &mut cursor_sync::system::SystemCursor,
+                now,
+            )
         }
         #[cfg(not(windows))]
         {
@@ -452,6 +562,34 @@ impl SendInputInjector {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn set_space(&self, space: Option<Space>, now: Instant) {
         lock(&self.sync).set_space(space, now);
+    }
+
+    /// The screen the viewer's picture is: the primary monitor (`None`), or the session's active
+    /// monitor when it is another one — set before every event from its own scope
+    /// (`CursorSync::set_monitor`). One lock, the planner's.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn set_monitor(&self, monitor: Option<Space>) {
+        lock(&self.sync).set_monitor(monitor);
+    }
+
+    /// A HID placement's look (`CursorSync::place`): is the cursor on `target` yet, and the next
+    /// step when `step`. `Unreadable` off Windows.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn place(
+        &self,
+        target: (i32, i32),
+        step: bool,
+        now: Instant,
+    ) -> cursor_sync::Placement {
+        #[cfg(windows)]
+        {
+            lock(&self.sync).place(target, step, &mut cursor_sync::system::SystemCursor, now)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (target, step, now);
+            cursor_sync::Placement::Unreadable
+        }
     }
 
     /// Where a mouse button pressed now would land (`CursorSync::press_target`). `None` when the
@@ -515,8 +653,12 @@ impl SendInputInjector {
     #[cfg(windows)]
     fn relative(&self, event: RelEvent, now: Instant) {
         match self.plan_rel(event, false, RelPath::SendInput, now) {
-            // Exactly the code every `r` took before the planner.
-            Plan::Camera => imp::mouse_move_rel(event.dx, event.dy, &self.rel),
+            // Exactly the code every `r` took before the planner — on another monitor, the same
+            // counts scaled to that monitor's size (the picture's).
+            Plan::Camera => {
+                let size = lock(&self.sync).monitor().map(|m| (m.width, m.height));
+                imp::mouse_move_rel(event.dx, event.dy, &self.rel, size)
+            }
             Plan::Absolute {
                 px,
                 py,
@@ -527,10 +669,28 @@ impl SendInputInjector {
                     self.rel_failed("SendInput refused the absolute move");
                 }
             }
+            Plan::Desktop { px, py } => match imp::send_desktop_pixel(px, py) {
+                Some(sent) => {
+                    if !sent {
+                        self.rel_failed("SendInput refused the absolute move on another monitor");
+                    }
+                }
+                None => {
+                    note_off_desktop(px, py);
+                    self.rel_failed("the target pixel is not on the virtual desktop");
+                }
+            },
             Plan::Relative { cx, cy } => {
                 if !imp::send_one(imp::relative_counts_input(cx, cy)) {
                     self.rel_failed("SendInput refused the relative move");
                 }
+            }
+            // Planned for HID only: nothing is sent, said as a failed send.
+            Plan::Place { .. } => {
+                if cfg!(debug_assertions) {
+                    unreachable!("a HID placement planned for SendInput");
+                }
+                self.rel_failed("a HID placement reached SendInput");
             }
             Plan::Nothing => {}
         }
@@ -550,7 +710,10 @@ impl SendInputInjector {
                 y,
                 "absolute position (m): not a number; the planner is not told"
             );
-            if !lock(&self.sync).confined() {
+            let sync = lock(&self.sync);
+            let (confined, monitor) = (sync.confined(), sync.monitor().is_some());
+            drop(sync);
+            if !confined && !monitor {
                 imp::execute(event, &self.rel);
             }
             return;
@@ -558,12 +721,42 @@ impl SendInputInjector {
         let planned = self.plan_abs(x, y, RelPath::SendInput, now);
         let confined = lock(&self.sync).confined();
         match planned {
-            Some((px, py, width, height)) if confined => {
+            Some(Plan::Absolute {
+                px,
+                py,
+                width,
+                height,
+            }) if confined => {
                 if !imp::send_one(imp::absolute_pixel_input(px, py, width, height)) {
                     self.rel_failed("SendInput refused the absolute position");
                 }
             }
-            Some(_) => imp::execute(event, &self.rel),
+            // Another monitor: its pixel over the whole virtual desktop, never the primary's mapping.
+            Some(Plan::Desktop { px, py }) => match imp::send_desktop_pixel(px, py) {
+                Some(sent) => {
+                    if !sent {
+                        self.rel_failed(
+                            "SendInput refused the absolute position on another monitor",
+                        );
+                    }
+                }
+                None => {
+                    note_off_desktop(px, py);
+                    self.rel_failed("the target pixel is not on the virtual desktop");
+                }
+            },
+            Some(Plan::Absolute { .. }) => imp::execute(event, &self.rel),
+            // An `m` on `SendInput` plans only the two above: nothing is sent, said as a failed send.
+            Some(other) => {
+                if cfg!(debug_assertions) {
+                    unreachable!("no absolute plan for an m on SendInput: {other:?}");
+                }
+                tracing::debug!(plan = ?other, "absolute position (m): no absolute plan; not sent");
+                self.rel_failed("an m with no SendInput plan");
+            }
+            None if lock(&self.sync).monitor().is_some() => {
+                tracing::trace!("absolute position (m) on another monitor: nothing to aim at");
+            }
             None => {
                 tracing::trace!("absolute position (m): the screen size is unknown to the planner");
                 if !confined {
@@ -695,15 +888,16 @@ impl InputInjector for SendInputInjector {
         Ok(())
     }
 
-    /// The default rule for the scope (this injector cannot confine input: in game scope it drops
-    /// every press), and a key whose code has no Windows mapping holds nothing: it is never pressed
-    /// (`note_unmapped`).
+    /// The default rule for the scope (this injector cannot confine input nor map it onto another
+    /// monitor: in game scope and on another monitor it drops every press — the agent's backend on
+    /// Windows is `SessionInputBackend`, which does both), and a key whose code has no Windows
+    /// mapping holds nothing: it is never pressed (`note_unmapped`).
     fn press_may_hold(
         &self,
         event: &InputMessage,
         scope: &afklink_core::traits::InputScope,
     ) -> bool {
-        if matches!(scope, afklink_core::traits::InputScope::Game(_)) {
+        if !matches!(scope, afklink_core::traits::InputScope::Desktop) {
             return false;
         }
         match event {
@@ -807,6 +1001,31 @@ impl InputInjector for SendInputInjector {
     }
 }
 
+/// A move onto another monitor refused: its pixel is not on the virtual desktop (the monitor was
+/// unplugged or re-arranged before the session's places noticed). A `warn` at once, then at most one
+/// every 10 s with how many were refused since; nothing is sent.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn note_off_desktop(px: i32, py: i32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SAID_AT: Mutex<Option<Instant>> = Mutex::new(None);
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+    let now = Instant::now();
+    let mut said = lock(&SAID_AT);
+    let quiet = SINCE.fetch_add(1, Ordering::Relaxed);
+    if said.is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_secs(10)) {
+        *said = Some(now);
+        SINCE.store(0, Ordering::Relaxed);
+        tracing::warn!(
+            px,
+            py,
+            refused_since_last_warning = quiet,
+            "move onto another monitor refused: the pixel is on no monitor of the virtual \
+             desktop (the monitor is gone?), or this thread has no physical-pixel view; nothing \
+             sent"
+        );
+    }
+}
+
 /// One debug line per mouse button press or release.
 ///
 /// Button transitions are discrete — a tap is one press and one release — and moves (`m`, `r`)
@@ -904,7 +1123,7 @@ mod imp {
             InputMessage::Move { x, y } => mouse_move(*x, *y),
             // The injector plans every `r` (`cursor_sync`) before it gets here; this is its camera
             // path, the one every `r` took before the planner.
-            InputMessage::Rel { dx, dy, .. } => mouse_move_rel(*dx, *dy, rel),
+            InputMessage::Rel { dx, dy, .. } => mouse_move_rel(*dx, *dy, rel, None),
             InputMessage::Down { b } => mouse_button(*b, true),
             InputMessage::Up { b } => mouse_button(*b, false),
             // `game` does not matter here: every wheel that reaches SendInput scrolls smoothly.
@@ -932,7 +1151,10 @@ mod imp {
             | InputMessage::KeyframeRequest { .. }
             | InputMessage::Visibility { .. }
             | InputMessage::ClipboardSync { .. }
-            | InputMessage::ClipboardSet(_) => {}
+            | InputMessage::ClipboardSet(_)
+            | InputMessage::PlaceSelect { .. }
+            | InputMessage::PlacesQuery
+            | InputMessage::WindowListQuery { .. } => {}
         }
     }
 
@@ -987,10 +1209,10 @@ mod imp {
         }
     }
 
-    /// The OS cursor for the viewer's marker: position relative to the primary monitor (the one
-    /// WGC captures; its top-left corner is the virtual screen's origin), the monitor's size in the
-    /// same pixels, whether the cursor is drawn at all, and its shape (`HCURSOR`). The moves it
-    /// does not show yet are the planner's to fill in.
+    /// The OS cursor for the viewer's marker: position relative to the primary monitor (its
+    /// top-left corner is the virtual screen's origin), the primary's size in the same pixels —
+    /// physical ones, whatever the process's DPI awareness — whether the cursor is drawn at all,
+    /// and its shape (`HCURSOR`). The moves it does not show yet are the planner's to fill in.
     ///
     /// `GetCursorInfo` rather than `GetCursorPos` because it also says whether the cursor shows —
     /// a game hides it, and touch input suppresses it — and one call answers both. It fails while
@@ -1006,8 +1228,18 @@ mod imp {
             cbSize: std::mem::size_of::<CURSORINFO>() as u32,
             ..Default::default()
         };
-        // SAFETY: `info` is a live CURSORINFO we own, with `cbSize` set as the API requires.
-        if let Err(e) = unsafe { GetCursorInfo(&mut info) } {
+        // In physical pixels whatever the process's awareness (`crate::physical`): the monitor
+        // list's rectangles, which the report rebases the position onto, are.
+        // SAFETY: `info` is a live CURSORINFO we own, with `cbSize` set as the API requires; the
+        // metric queries take no pointers.
+        let (read, width, height) = crate::physical::in_physical_pixels(|| unsafe {
+            (
+                GetCursorInfo(&mut info),
+                GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN),
+            )
+        });
+        if let Err(e) = read {
             if !FAILING.swap(true, Ordering::Relaxed) {
                 tracing::debug!("cursor position unavailable (another desktop has input?): {e}");
             }
@@ -1016,9 +1248,6 @@ mod imp {
         if FAILING.swap(false, Ordering::Relaxed) {
             tracing::debug!("cursor position available again");
         }
-        // SAFETY: plain metric queries; no pointers involved.
-        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
         Some(super::CursorSample {
             x: info.ptScreenPos.x,
             y: info.ptScreenPos.y,
@@ -1096,6 +1325,79 @@ mod imp {
         )
     }
 
+    /// The `SendInput` event that puts the cursor on pixel `(px, py)` of a monitor other than the
+    /// primary: [`super::desktop_pixel_abs`] over the virtual desktop as it is now (read in physical
+    /// pixels, like the monitor list), with `MOUSEEVENTF_VIRTUALDESK`. A second helper beside
+    /// [`absolute_pixel_input`], which maps onto the primary and is left as it is. `None` when the
+    /// pixel is not on the virtual desktop (the monitor is gone): nothing is to be sent.
+    ///
+    /// Built only; it must be sent from a per-monitor-v2 thread ([`send_desktop_pixel`] does both).
+    /// The tests' (the live check sends it from other contexts to compare).
+    #[cfg(test)]
+    pub(crate) fn desktop_pixel_input(px: i32, py: i32) -> Option<INPUT> {
+        crate::physical::in_physical_pixels(|| {
+            desktop_pixel_input_on(px, py, virtual_screen(), monitor_of(px, py)?)
+        })
+    }
+
+    /// The monitor that holds `(px, py)` now, in the calling thread's view.
+    fn monitor_of(px: i32, py: i32) -> Option<super::Space> {
+        let (l, t, r, b) = crate::physical::monitor_at(px, py)?;
+        super::Space::from_edges(l, t, r, b)
+    }
+
+    /// Put the cursor on pixel `(px, py)` of a monitor other than the primary: the virtual desktop
+    /// read, the event built and sent, all in one per-monitor-v2 scope of this thread
+    /// (`crate::physical`), so Windows reads the coordinates in the same physical view they were
+    /// computed in, whatever the process's own awareness. `None`: the pixel is not on a monitor of the
+    /// virtual desktop — nothing was sent; `Some(sent)` otherwise.
+    pub(crate) fn send_desktop_pixel(px: i32, py: i32) -> Option<bool> {
+        crate::physical::in_physical_pixels(|| {
+            let input = desktop_pixel_input_on(px, py, virtual_screen(), monitor_of(px, py)?)?;
+            Some(send_one(input))
+        })
+    }
+
+    /// The virtual desktop in the calling thread's view of it.
+    pub(crate) fn virtual_screen() -> super::Space {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        };
+        // SAFETY: plain metric queries; no pointers involved.
+        unsafe {
+            super::Space {
+                left: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                top: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            }
+        }
+    }
+
+    fn desktop_pixel_input_on(
+        px: i32,
+        py: i32,
+        virt: super::Space,
+        monitor: super::Space,
+    ) -> Option<INPUT> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_VIRTUALDESK;
+        let (dx, dy) = super::desktop_pixel_abs(px, py, virt, monitor)?;
+        Some(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        })
+    }
+
     /// The cursor-sync planner's exact move on this path: these counts, as they are. Windows scales
     /// and accelerates them exactly as it does a HID report's, which the planner has taken out.
     pub(crate) fn relative_counts_input(cx: i32, cy: i32) -> INPUT {
@@ -1114,9 +1416,16 @@ mod imp {
         }
     }
 
-    /// The camera's relative move: the fraction times the screen, the remainder carried.
-    pub(crate) fn mouse_move_rel(dx_frac: f64, dy_frac: f64, rel: &Mutex<RelCarry>) {
-        if let Some(input) = relative_input(dx_frac, dy_frac, rel) {
+    /// The camera's relative move: the fraction times the screen, the remainder carried. `size`:
+    /// the picture's monitor when it is not the primary (its size scales the fraction), `None`
+    /// for the primary as always.
+    pub(crate) fn mouse_move_rel(
+        dx_frac: f64,
+        dy_frac: f64,
+        rel: &Mutex<RelCarry>,
+        size: Option<(i32, i32)>,
+    ) {
+        if let Some(input) = relative_input_on(dx_frac, dy_frac, rel, size) {
             unsafe { send(&[input]) };
         }
     }
@@ -1131,14 +1440,27 @@ mod imp {
     /// What does not make a whole pixel is carried to the next message ([`RelCarry`]).
     ///
     /// Built apart from the call, like [`absolute_input`], for the mouse probe.
+    #[cfg(test)]
     pub(crate) fn relative_input(
         dx_frac: f64,
         dy_frac: f64,
         rel: &Mutex<RelCarry>,
     ) -> Option<INPUT> {
+        relative_input_on(dx_frac, dy_frac, rel, None)
+    }
+
+    /// [`relative_input`] scaled to `size` — the picture's monitor when it is not the primary — or,
+    /// `None`, to the primary as always.
+    pub(crate) fn relative_input_on(
+        dx_frac: f64,
+        dy_frac: f64,
+        rel: &Mutex<RelCarry>,
+        size: Option<(i32, i32)>,
+    ) -> Option<INPUT> {
         use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        let (w, h) = size.unwrap_or_else(|| unsafe {
+            (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+        });
         if w <= 0 || h <= 0 {
             tracing::debug!(
                 w,
@@ -1610,6 +1932,301 @@ mod tests {
                 .dx
         };
         assert_eq!(i64::from(dx) * 3600 / 65536, 1506, "E1's 1505 is 1506 now");
+    }
+
+    /// Where a reading of the absolute coordinate `d` puts the cursor on a span of `size` pixels
+    /// from `origin` ([`DESKTOP_READINGS`]; the first is the one measured).
+    fn landing(read: fn(i64, i64) -> i64, d: i32, origin: i32, size: i32) -> i64 {
+        i64::from(origin) + read(i64::from(d), i64::from(size))
+    }
+
+    /// The virtual desktops of the measured layouts (the primary 3600×2400 at the origin; a second
+    /// monitor of 2560×1440 right of it, left of it at x = −2560, above it at y = −1440), a portrait
+    /// monitor, and one larger than the primary — with both monitors of each.
+    fn desktops() -> Vec<(Space, [Space; 2])> {
+        let sp = |left, top, width, height| Space {
+            left,
+            top,
+            width,
+            height,
+        };
+        let primary = sp(0, 0, 3600, 2400);
+        vec![
+            (sp(0, 0, 6160, 2400), [sp(3600, 0, 2560, 1440), primary]),
+            (
+                sp(-2560, 0, 6160, 2400),
+                [sp(-2560, 0, 2560, 1440), primary],
+            ),
+            (
+                sp(0, -1440, 3600, 3840),
+                [sp(0, -1440, 2560, 1440), primary],
+            ),
+            (
+                sp(0, -400, 5040, 2800),
+                [sp(3600, -400, 1440, 2560), primary],
+            ),
+            (
+                sp(-7680, 0, 11_280, 4320),
+                [sp(-7680, 0, 7680, 4320), primary],
+            ),
+        ]
+    }
+
+    /// Every pixel of each monitor (its first and last columns and rows included), through the
+    /// virtual desktop's normalisation and back: the measured reading lands on the pixel itself, 0 px
+    /// off, and no other plausible reading lands off the monitor — never on the one next door.
+    #[test]
+    fn a_pixel_of_a_monitor_lands_on_itself_and_never_on_its_neighbour() {
+        for (virt, monitors) in desktops() {
+            for m in monitors {
+                let rows = [m.top, m.top + 1, m.top + m.height / 2, m.top + m.height - 1];
+                for x in m.left..m.left + m.width {
+                    for y in rows {
+                        let (dx, dy) = desktop_pixel_abs(x, y, virt, m).unwrap();
+                        assert!((0..=65535).contains(&dx) && (0..=65535).contains(&dy));
+                        assert_eq!(
+                            landing(DESKTOP_READINGS[0], dx, virt.left, virt.width),
+                            i64::from(x),
+                            "{m:?} x {x}"
+                        );
+                        for read in DESKTOP_READINGS {
+                            let lx = landing(read, dx, virt.left, virt.width);
+                            let ly = landing(read, dy, virt.top, virt.height);
+                            assert!(
+                                m.contains(lx as i32, ly as i32),
+                                "{m:?} {x},{y} -> {lx},{ly}"
+                            );
+                        }
+                    }
+                }
+                for y in m.top..m.top + m.height {
+                    let (_, dy) = desktop_pixel_abs(m.left, y, virt, m).unwrap();
+                    assert_eq!(
+                        landing(DESKTOP_READINGS[0], dy, virt.top, virt.height),
+                        i64::from(y),
+                        "{m:?} y {y}"
+                    );
+                    for read in DESKTOP_READINGS {
+                        let ly = landing(read, dy, virt.top, virt.height);
+                        assert!((i64::from(m.top)..i64::from(m.top + m.height)).contains(&ly));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Why aiming at the pixel's centre alone was not enough: it is exact under the measured
+    /// reading, but at the first column of a monitor right of the primary the corner-to-corner
+    /// reading puts it one pixel left — on the primary (the live run's 3600 → 3599).
+    #[test]
+    fn the_centre_alone_lands_on_the_neighbour_under_another_reading() {
+        let (virt, x) = (6160, 3600i64);
+        let centre = ((x as f64 + 0.5) / 6160.0 * ABS_MAX).round() as i64;
+        assert_eq!(DESKTOP_READINGS[0](centre, virt), x);
+        assert_eq!(DESKTOP_READINGS[2](centre, virt), x - 1);
+    }
+
+    /// Off the monitor or off the virtual desktop — the monitor is gone, or a size is unknown —
+    /// nothing is sent: the pixel just past each edge, an empty desktop or monitor.
+    #[test]
+    fn a_pixel_off_its_monitor_or_the_virtual_desktop_is_refused() {
+        for (virt, [m, primary]) in desktops() {
+            let (x1, y1) = (m.left + m.width, m.top + m.height);
+            for (x, y) in [
+                (m.left - 1, m.top),
+                (x1, m.top),
+                (m.left, m.top - 1),
+                (m.left, y1),
+                (i32::MIN, i32::MAX),
+            ] {
+                assert_eq!(desktop_pixel_abs(x, y, virt, m), None, "{m:?} {x},{y}");
+            }
+            assert!(desktop_pixel_abs(x1 - 1, y1 - 1, virt, m).is_some());
+            // A monitor the virtual desktop does not hold: refused.
+            let outside = Space {
+                left: virt.left + virt.width,
+                ..m
+            };
+            assert_eq!(desktop_pixel_abs(outside.left, m.top, virt, outside), None);
+            assert!(desktop_pixel_abs(primary.left, primary.top, virt, primary).is_some());
+        }
+        let empty = Space {
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 2400,
+        };
+        let m = Space { width: 10, ..empty };
+        assert_eq!(desktop_pixel_abs(0, 0, empty, m), None);
+        assert_eq!(desktop_pixel_abs(0, 0, m, empty), None);
+        let negative = Space { width: -5, ..empty };
+        assert_eq!(desktop_pixel_abs(0, 0, negative, m), None);
+    }
+
+    /// The protocol's extremes: monitors 16384 wide at origins of ±65536. Nothing overflows. Past
+    /// 21845 px a 16-bit coordinate step is more than a third of a pixel and cannot reach every
+    /// pixel exactly — but no reading of the coordinate chosen ever lands off the monitor (a
+    /// pixel with no such coordinate is refused); below that span the measured reading is exact.
+    #[test]
+    fn the_virtual_desktop_at_the_protocols_extremes_never_lands_off_the_monitor() {
+        let virt = Space {
+            left: -65_536,
+            top: -65_536,
+            width: 65_536 + 65_536 + 16_384,
+            height: 65_536 + 65_536 + 16_384,
+        };
+        for m in [
+            Space {
+                left: -65_536,
+                top: -65_536,
+                width: 16_384,
+                height: 16_384,
+            },
+            Space {
+                left: 65_536,
+                top: 65_536,
+                width: 16_384,
+                height: 16_384,
+            },
+        ] {
+            for (x, y) in [
+                (m.left, m.top),
+                (m.left + m.width - 1, m.top + m.height - 1),
+                (m.left + 1, m.top + m.height / 2),
+            ] {
+                let Some((dx, dy)) = desktop_pixel_abs(x, y, virt, m) else {
+                    continue;
+                };
+                for read in DESKTOP_READINGS {
+                    let lx = landing(read, dx, virt.left, virt.width) as i32;
+                    let ly = landing(read, dy, virt.top, virt.height) as i32;
+                    assert!(m.contains(lx, ly), "{m:?} {x},{y} -> {lx},{ly}");
+                }
+            }
+        }
+        let narrow = Space {
+            left: -16_384,
+            top: 0,
+            width: 21_845,
+            height: 100,
+        };
+        for x in narrow.left..narrow.left + narrow.width {
+            let (dx, _) = desktop_pixel_abs(x, 0, narrow, narrow).unwrap();
+            assert_eq!(
+                landing(DESKTOP_READINGS[0], dx, narrow.left, narrow.width),
+                i64::from(x)
+            );
+        }
+    }
+
+    /// A monitor's rectangle is mapped onto only while a monitor still has exactly that rectangle;
+    /// an empty or negative one never is.
+    #[test]
+    fn a_monitor_is_there_only_with_its_very_rectangle() {
+        let m = Space {
+            left: -2560,
+            top: 0,
+            width: 2560,
+            height: 1440,
+        };
+        assert!(monitor_still_there(m, Some(m)));
+        assert!(!monitor_still_there(m, None), "unplugged");
+        let moved = Space { left: 3600, ..m };
+        assert!(!monitor_still_there(m, Some(moved)), "re-arranged");
+        let empty = Space { width: 0, ..m };
+        assert!(!monitor_still_there(empty, Some(empty)));
+        let negative = Space { height: -1, ..m };
+        assert!(!monitor_still_there(negative, Some(negative)));
+    }
+
+    /// Today's outputs, pinned: the relative move's whole pixels and carry for a table of fractions
+    /// (the camera on the primary), and the wheel's notches — values taken from the code before
+    /// other monitors existed.
+    #[test]
+    fn the_primary_relative_and_wheel_outputs_are_todays() {
+        let mut carry = RelCarry::default();
+        let table = [
+            ((0.01, 0.0), (36, 0)),
+            ((0.000_1, 0.000_1), (0, 0)),
+            ((0.000_1, 0.000_1), (1, 0)),
+            ((-0.5, 0.25), (-1800, 600)),
+            ((2.0, -3.0), (3600, -2400)),
+            ((f64::NAN, 0.1), (0, 0)),
+        ];
+        for ((dx, dy), want) in table {
+            assert_eq!(carry.step(dx, dy, 3600, 2400), want, "{dx},{dy}");
+        }
+        use afklink_protocol::WheelMode;
+        let per = wheel::PIXELS_PER_NOTCH;
+        for (delta, mode, want) in [
+            (100.0, WheelMode::Pixel, 1.0),
+            (3.0, WheelMode::Line, 1.0),
+            (-250.0, WheelMode::Pixel, -2.5),
+        ] {
+            let notches = wheel::notches(delta, mode, per);
+            assert!((notches - want).abs() < 1e-12, "{delta}: {notches}");
+        }
+    }
+
+    /// Today's `SendInput` events on the primary, pinned byte for byte: `m`'s absolute event, the
+    /// point move's pixel-centre event, both without `MOUSEEVENTF_VIRTUALDESK` — values taken from
+    /// the code before other monitors existed — and the other monitors' event is the only one with
+    /// it. Builds the events only; nothing is sent.
+    #[cfg(windows)]
+    #[test]
+    fn the_primary_sendinput_events_are_todays() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
+        };
+        let fields = |input: windows::Win32::UI::Input::KeyboardAndMouse::INPUT| {
+            // SAFETY: the helpers build mouse events; this reads their own fields.
+            unsafe {
+                (
+                    input.Anonymous.mi.dx,
+                    input.Anonymous.mi.dy,
+                    input.Anonymous.mi.dwFlags,
+                )
+            }
+        };
+        let primary = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        for ((x, y), want) in [
+            ((0.0, 0.0), (0, 0)),
+            ((1.0, 1.0), (65535, 65535)),
+            ((0.5, 0.5), (32768, 32768)),
+            ((0.25, 0.75), (16384, 49151)),
+            ((0.1234, 0.9876), (8087, 64722)),
+            ((-0.3, 1.4), (0, 65535)),
+        ] {
+            assert_eq!(
+                fields(imp::absolute_input(x, y)),
+                (want.0, want.1, primary),
+                "{x},{y}"
+            );
+        }
+        for ((px, py, w, h), want) in [
+            ((0, 0, 3600, 2400), (9, 14)),
+            ((1505, 828, 3600, 2400), (27406, 22623)),
+            ((3599, 2399, 3600, 2400), (65526, 65521)),
+            ((2187, 1371, 3600, 2400), (39822, 37451)),
+        ] {
+            assert_eq!(
+                fields(imp::absolute_pixel_input(px, py, w, h)),
+                (want.0, want.1, primary)
+            );
+        }
+        // The primary's top-left pixel is on any virtual desktop: the event exists, and it alone
+        // carries `MOUSEEVENTF_VIRTUALDESK`.
+        let (_, _, flags) = fields(imp::desktop_pixel_input(0, 0).unwrap());
+        assert_eq!(flags, primary | MOUSEEVENTF_VIRTUALDESK);
+        let rel = Mutex::new(RelCarry::default());
+        let input = imp::relative_input_on(0.01, -0.02, &rel, Some((3600, 2400))).unwrap();
+        assert_eq!(fields(input), (36, -48, MOUSEEVENTF_MOVE));
+        let on_monitor = imp::relative_input_on(0.01, -0.02, &rel, Some((2560, 1440))).unwrap();
+        assert_eq!(
+            fields(on_monitor),
+            (26, -29, MOUSEEVENTF_MOVE),
+            "its own size"
+        );
     }
 
     /// An activation click is one array of three: the point move onto the checked pixel, the button

@@ -499,6 +499,15 @@ export const VIEWER_ATTEMPT_PATH = "/api/viewer/attempt";
 export const VIEWER_CLIENT_ERROR_PATH = "/api/viewer/client-error";
 
 /**
+ * `POST` target of the viewer's page on a name that is not ours (a copy of the build someone serves):
+ * once per load, to an absolute address of OUR server for that build — never the page's own origin,
+ * which on a copy is the copier's. No body, no credentials, nothing of the person: the server reads
+ * the request's `Origin` alone and ignores everything else. `400 bad_message` when `Origin` is
+ * missing or not a plain http(s) origin of a DNS name; else `204`. The page only logs the answer.
+ */
+export const VIEWER_FOREIGN_HOST_PATH = "/api/viewer/foreign-host";
+
+/**
  * `POST` target of the website's download beacon: «Скачать для Windows» went, and the browser fetched
  * the exe (`download_sent`, `via` `site`; `DOWNLOAD_VIAS`). Signed in as every viewer route — the
  * session cookie with its Origin check, `fetch` with `keepalive` so leaving the page does not cancel

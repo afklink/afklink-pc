@@ -669,6 +669,18 @@
         {
           "file": "input/clipboard_set.json",
           "variant": "cb_set"
+        },
+        {
+          "file": "input/place_select.json",
+          "variant": "pls"
+        },
+        {
+          "file": "input/places_query.json",
+          "variant": "plq"
+        },
+        {
+          "file": "input/window_list_query.json",
+          "variant": "wlq"
         }
       ]
     },
@@ -722,6 +734,10 @@
           "variant": "hb"
         },
         {
+          "file": "agent-to-viewer/heartbeat_places.json",
+          "variant": "hb"
+        },
+        {
           "file": "agent-to-viewer/cursor.json",
           "variant": "cp"
         },
@@ -756,6 +772,50 @@
         {
           "file": "agent-to-viewer/ks_refused.json",
           "variant": "ks"
+        },
+        {
+          "file": "agent-to-viewer/places.json",
+          "variant": "pl"
+        },
+        {
+          "file": "agent-to-viewer/places_selected.json",
+          "variant": "pl"
+        },
+        {
+          "file": "agent-to-viewer/places_refused.json",
+          "variant": "pl"
+        },
+        {
+          "file": "agent-to-viewer/places_windows.json",
+          "variant": "pl"
+        },
+        {
+          "file": "agent-to-viewer/places_game_session.json",
+          "variant": "pl"
+        },
+        {
+          "file": "agent-to-viewer/heartbeat_places_states.json",
+          "variant": "hb"
+        },
+        {
+          "file": "agent-to-viewer/heartbeat_places_launching.json",
+          "variant": "hb"
+        },
+        {
+          "file": "agent-to-viewer/places_pick_failed.json",
+          "variant": "pl"
+        },
+        {
+          "file": "agent-to-viewer/places_kind_changed.json",
+          "variant": "pl"
+        },
+        {
+          "file": "agent-to-viewer/window_list.json",
+          "variant": "wl"
+        },
+        {
+          "file": "agent-to-viewer/window_list_denied.json",
+          "variant": "wl"
         }
       ]
     },

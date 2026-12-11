@@ -42,6 +42,10 @@
 //! `secure_desktop_ended` — is in [`secure_desktop`] and the message types, held to the contract by
 //! the golden fixtures and by `tests/secure_desktop.rs`.
 //!
+//! Places — the PC's monitors the viewer can switch between inside a session: the heartbeat's `pl`,
+//! the list `pl`, the viewer's `pls` and `plq` — are in [`places`] and the message types, held to
+//! the contract by the golden fixtures.
+//!
 //! The invite-only beta's part of `agent_hello` — the PC's hardware fingerprint — is in [`hw`], held
 //! to the contract by the golden fixture `agent_hello_hw.json` and by `tests/metrics.rs`.
 //!
@@ -68,6 +72,7 @@ pub mod input;
 pub mod invites;
 pub mod metrics;
 pub mod party;
+pub mod places;
 pub mod roles;
 pub mod secure_desktop;
 pub mod start_failure;
@@ -103,6 +108,13 @@ pub use metrics::{
     SessionEndDetail, SESSION_TOMBSTONE_MS, TELEMETRY_FIRST_REPORT_MS,
 };
 pub use party::{PartyAckOp, PartyAckResult, PartyDelegation};
+pub use places::{
+    is_place_id, is_place_text, GamePlace, GameRule, MonitorPlace, Place, PlaceGame,
+    PlaceInputHold, PlaceList, PlaceRefusal, PlaceState, PlaceStates, WindowList, WindowListEntry,
+    WindowListRefusal, WindowPlace, APP_MAX, MAX_PLACES, MONITORS_MAX, MONITOR_NUMBER_MAX,
+    MONITOR_PIXELS_MAX, NAME_MAX, ORIGIN_MAX, PLACES_MESSAGE_BYTES, PLACE_ID_MAX_LEN, TITLE_MAX,
+    WINDOW_LIST_MAX, WINDOW_PIXELS_MAX, WINDOW_PLACES_MAX,
+};
 pub use roles::{
     BindingRole, OwnerRequestKind, OwnerRequestReason, OwnerRequestState, OwnerStateKind,
     OWNER_REQUEST_TTL_MS,

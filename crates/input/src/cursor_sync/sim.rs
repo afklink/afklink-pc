@@ -11,7 +11,9 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use super::{magnitude, speed_factor, CursorLook, CursorWorld, ForegroundInfo, PointerSettings, V};
+use super::{
+    magnitude, speed_factor, CursorLook, CursorWorld, ForegroundInfo, PointerSettings, Space, V,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum Input {
@@ -19,12 +21,19 @@ enum Input {
     Pixel(i32, i32),
 }
 
+#[derive(Clone)]
 pub(crate) struct SimCursor {
     pub(crate) width: i32,
     pub(crate) height: i32,
     /// A second monitor of this width to the primary's left (its pixels at negative x, the
     /// primary's rows); 0 for none. Relative counts reach it, the absolute report does not.
     pub(crate) left_monitor: i32,
+    /// Other monitors of the virtual desktop, each with its own scale (`dpi`): the cursor goes
+    /// anywhere on the union of them and the primary, clamped to the nearest monitor like Windows
+    /// clamps it, and a relative count moves it by the scale of the monitor it is on. The absolute
+    /// report still covers the primary only (measured). Empty: the primary alone (and
+    /// [`Self::left_monitor`]).
+    pub(crate) monitors: Vec<(Space, u32)>,
     pub(crate) dpi: u32,
     pub(crate) epp: bool,
     pub(crate) speed: u32,
@@ -49,6 +58,9 @@ pub(crate) struct SimCursor {
     pub(crate) settings_reads: u32,
 }
 
+/// How near a corner where monitors meet Windows holds the cursor ([`SimCursor::cross`]).
+const STICKY_CORNER_PX: f64 = 6.0;
+
 /// EPP's gain factor for a report of this size (counts, Windows' magnitude): slow moves slower than
 /// linear, fast ones up to 2.6 times — the shape of Windows' default curve, not its numbers.
 pub(crate) fn epp_curve(size: f64) -> f64 {
@@ -71,6 +83,7 @@ impl SimCursor {
             width: 3600,
             height: 2400,
             left_monitor: 0,
+            monitors: Vec::new(),
             dpi,
             epp: false,
             speed: 10,
@@ -90,13 +103,18 @@ impl SimCursor {
         }
     }
 
-    fn scale(&self) -> f64 {
-        f64::from(self.dpi) / 96.0
+    /// The scale (dpi) of the monitor at `p`: an extra monitor's, else the primary's.
+    fn dpi_at(&self, p: (i32, i32)) -> u32 {
+        self.monitors
+            .iter()
+            .find(|(m, _)| m.contains(p.0, p.1))
+            .map_or(self.dpi, |&(_, dpi)| dpi)
     }
 
     /// Px per count Windows gives one report of these counts.
     pub(crate) fn gain(&self, counts: (i32, i32)) -> f64 {
-        let linear = self.scale() * speed_factor(self.speed) * self.extra_gain;
+        let scale = f64::from(self.dpi_at(self.position())) / 96.0;
+        let linear = scale * speed_factor(self.speed) * self.extra_gain;
         if self.epp {
             linear * epp_curve(magnitude((f64::from(counts.0), f64::from(counts.1))))
         } else {
@@ -139,11 +157,14 @@ impl SimCursor {
                 Input::Counts(cx, cy) => {
                     let g = self.gain((cx, cy));
                     let before = self.position();
+                    let from = self.pos;
                     self.pos = (
                         self.pos.0 + f64::from(cx) * g,
                         self.pos.1 + f64::from(cy) * g,
                     );
-                    self.clamp();
+                    if !self.cross(from) {
+                        self.clamp();
+                    }
                     let after = self.position();
                     self.applied.push((
                         (cx, cy),
@@ -158,7 +179,96 @@ impl SimCursor {
         }
     }
 
+    /// Windows' rules for a relative move that leaves the monitor it starts on (with other
+    /// monitors set): one that would end on no monitor is clamped to the one it is on (it does not
+    /// jump onto another), and one that crosses to another monitor within [`STICKY_CORNER_PX`] of a
+    /// corner of either is clamped to it too — Windows holds the cursor
+    /// there so a corner button is easy to hit (measured: stuck one pixel short of the corner where
+    /// a 125 % monitor meets a 150 % primary). `true` when it applied one (the position is set).
+    fn cross(&mut self, from: V) -> bool {
+        if self.monitors.is_empty() {
+            return false;
+        }
+        let rects: Vec<Space> = std::iter::once(Space::primary(self.width, self.height))
+            .chain(self.monitors.iter().map(|&(m, _)| m))
+            .collect();
+        let on = |r: &Space, p: V| {
+            p.0 >= f64::from(r.left)
+                && p.0 < f64::from(r.left) + f64::from(r.width)
+                && p.1 >= f64::from(r.top)
+                && p.1 < f64::from(r.top) + f64::from(r.height)
+        };
+        let Some(source) = rects.iter().copied().find(|r| on(r, from)) else {
+            return false;
+        };
+        let to = self.pos;
+        if on(&source, to) {
+            return false;
+        }
+        let edge = |r: &Space| {
+            (
+                f64::from(r.left),
+                f64::from(r.top),
+                f64::from(r.left) + f64::from(r.width),
+                f64::from(r.top) + f64::from(r.height),
+            )
+        };
+        let (l, t, r, b) = edge(&source);
+        // Where the move leaves the source.
+        let d = (to.0 - from.0, to.1 - from.1);
+        let leave = |p: f64, dp: f64, lo: f64, hi: f64| {
+            if dp > 0.0 {
+                (hi - p) / dp
+            } else if dp < 0.0 {
+                (lo - p) / dp
+            } else {
+                f64::INFINITY
+            }
+        };
+        let k = leave(from.0, d.0, l, r)
+            .min(leave(from.1, d.1, t, b))
+            .clamp(0.0, 1.0);
+        let exit = (from.0 + d.0 * k, from.1 + d.1 * k);
+        let near_corner = |rect: &Space| {
+            let (l, t, r, b) = edge(rect);
+            let near = |v: f64, a: f64, z: f64| {
+                (v - a).abs() <= STICKY_CORNER_PX || (v - z).abs() <= STICKY_CORNER_PX
+            };
+            near(exit.0, l, r) && near(exit.1, t, b)
+        };
+        let dest = rects.iter().copied().find(|r| on(r, to));
+        let stop = match dest {
+            None => true,
+            Some(dest) => near_corner(&source) || near_corner(&dest),
+        };
+        if !stop {
+            return false;
+        }
+        // Kept on the source: clamped to it, as on a single monitor (it slides along the edge).
+        self.pos = (to.0.clamp(l, r - 1e-6), to.1.clamp(t, b - 1e-6));
+        true
+    }
+
     fn clamp(&mut self) {
+        if !self.monitors.is_empty() {
+            // The union of the monitors: a point on none of them goes to the nearest point of one.
+            let primary = Space::primary(self.width, self.height);
+            let all = std::iter::once(primary).chain(self.monitors.iter().map(|&(m, _)| m));
+            let (x, y) = self.pos;
+            let mut best: Option<(f64, V)> = None;
+            for m in all {
+                let cx = x.clamp(f64::from(m.left), f64::from(m.left + m.width) - 1e-6);
+                let cy = y.clamp(f64::from(m.top), f64::from(m.top + m.height) - 1e-6);
+                let d = (cx - x).hypot(cy - y);
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, (cx, cy)));
+                }
+            }
+            if let Some((_, p)) = best {
+                self.pos = p;
+            }
+            return;
+        }
         self.pos = (
             self.pos
                 .0
@@ -171,6 +281,18 @@ impl SimCursor {
     pub(crate) fn warp(&mut self, x: i32, y: i32) {
         self.pos = (f64::from(x), f64::from(y));
         self.clamp();
+    }
+
+    /// Where the cursor will be once everything sent so far has shown (the clock untouched): where
+    /// a button report sent now lands, the device applying its reports in order.
+    pub(crate) fn position_after_sent(&self) -> (i32, i32) {
+        let mut ahead = self.clone();
+        ahead.now = ahead
+            .queue
+            .back()
+            .map_or(ahead.now, |&(at, _)| ahead.now.max(at));
+        ahead.settle();
+        ahead.position()
     }
 
     /// Where `GetCursorPos` says the cursor is.
@@ -207,9 +329,13 @@ impl CursorWorld for SimCursor {
     }
 
     fn settings(&mut self) -> Result<PointerSettings, String> {
+        self.settings_at((0, 0))
+    }
+
+    fn settings_at(&mut self, at: (i32, i32)) -> Result<PointerSettings, String> {
         self.settings_reads += 1;
         Ok(PointerSettings {
-            dpi: self.dpi,
+            dpi: self.dpi_at(at),
             epp: self.epp,
             speed: self.speed,
             thresholds: if self.epp { (6, 10) } else { (0, 0) },

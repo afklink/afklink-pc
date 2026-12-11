@@ -15,7 +15,7 @@ import {
   setName,
 } from "../tauri";
 import { FakerInputSettings } from "./FakerInputSettings";
-import { GameOnlySettings } from "./GameOnlySettings";
+import { type GamePageOpen, gameOnlySection } from "./GamesSettings";
 import { HotkeysSettings } from "./HotkeysSettings";
 import { SendLogsButton, SendLogsDialog, type SendLogsModel, useSendLogs } from "./SendLogs";
 import { UpdatesSettings } from "./UpdatesSettings";
@@ -82,7 +82,7 @@ const LOG_OPTION_LABELS: readonly (readonly [LogOption, TranslationKey])[] = [
  *   «Горячие клавиши»  the two system-wide combinations, «Прервать сеанс» and «Приостановить
  *                  доступ» (`HotkeysSettings`) — also set once, and about this PC as a whole;
  *   «Только игра»  the viewer sees the chosen game's window and nothing else, and input goes to the
- *                  game only (`GameOnlySettings`);
+ *                  game only (`gameOnlySection`: the single game, or the list of games);
  *   the FakerInput driver (`FakerInputSettings`) and «Обновления» (`UpdatesSettings`, which also
  *                  names the build: «0.1.1», or «0.1.1 · a9dd98f · dev» for a development one);
  *   «Диагностика»  collapsed: log level, «Открыть папку логов» and «Отправить логи» (a dialog,
@@ -102,6 +102,7 @@ export function SettingsView({
   status,
   onRefresh,
   focus = null,
+  onOpenGame,
 }: {
   status: StatusDto;
   /** Re-read now — after a change, rather than waiting for the poll tick. */
@@ -112,6 +113,8 @@ export function SettingsView({
    * «Удалить», «Проверить»).
    */
   focus?: SettingsFocus | null;
+  /** A game's page from the list (list mode only: `gameOnlySection`). */
+  onOpenGame: (open: GamePageOpen) => void;
 }) {
   const t = useT();
   const thisPcId = useId();
@@ -150,9 +153,7 @@ export function SettingsView({
 
       <HotkeysSettings />
 
-      <div ref={gameOnlyRef}>
-        <GameOnlySettings home={status.home} />
-      </div>
+      <div ref={gameOnlyRef}>{gameOnlySection(status.home, onOpenGame)}</div>
       <div ref={driverRef}>
         <FakerInputSettings />
       </div>

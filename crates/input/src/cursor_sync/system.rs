@@ -1,7 +1,8 @@
-//! The real [`CursorWorld`]: this PC's cursor, screen, pointer settings and foreground window, read
-//! in the calling thread's DPI awareness (the desktop app's whole process is per-monitor aware, so
-//! physical pixels — the same ones `GetSystemMetrics` and `GetCursorInfo` answer in). Reads only:
-//! nothing here moves, clicks or hooks anything.
+//! The real [`CursorWorld`]: this PC's cursor, screen, pointer settings and foreground window. The
+//! cursor, the screen and the scale are read in physical pixels whatever the process's awareness
+//! (`crate::physical`: the desktop app is per-monitor aware, the command-line agent is not), the
+//! pixels the monitor list and the session's monitor rectangles are in. Reads only: nothing here
+//! moves, clicks or hooks anything.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -37,7 +38,8 @@ impl CursorWorld for SystemCursor {
             ..Default::default()
         };
         // SAFETY: `info` is a live CURSORINFO we own, with `cbSize` set as the API requires.
-        unsafe { GetCursorInfo(&mut info) }.map_err(|e| format!("GetCursorInfo: {e}"))?;
+        crate::physical::in_physical_pixels(|| unsafe { GetCursorInfo(&mut info) })
+            .map_err(|e| format!("GetCursorInfo: {e}"))?;
         Ok(CursorLook {
             x: info.ptScreenPos.x,
             y: info.ptScreenPos.y,
@@ -49,10 +51,21 @@ impl CursorWorld for SystemCursor {
 
     fn screen(&mut self) -> (i32, i32) {
         // SAFETY: plain metric queries; no pointers involved.
-        unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+        crate::physical::in_physical_pixels(|| unsafe {
+            (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+        })
     }
 
     fn settings(&mut self) -> Result<PointerSettings, String> {
+        // The primary monitor: its top-left corner is the virtual screen's origin.
+        self.settings_at((0, 0))
+    }
+
+    fn acceleration_found_on(&mut self) -> bool {
+        crate::pointer_precision::process_hold().found_on()
+    }
+
+    fn settings_at(&mut self, at: (i32, i32)) -> Result<PointerSettings, String> {
         let mut mouse = [0i32; 3];
         // SAFETY: SPI_GETMOUSE writes three ints into `mouse`.
         unsafe {
@@ -75,21 +88,25 @@ impl CursorWorld for SystemCursor {
             )
         }
         .map_err(|e| format!("SPI_GETMOUSESPEED: {e}"))?;
-        // The primary monitor: the captured one, whose top-left corner is the virtual screen's origin.
-        // SAFETY: plain call.
-        let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
-        // SAFETY: two live u32 outputs. The answer follows the calling thread's DPI awareness: the
-        // monitor's own DPI when per-monitor aware, the system's when system aware, 96 when unaware —
-        // the same view the screen size and the cursor position are read in.
-        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
-            .map_err(|e| format!("GetDpiForMonitor: {e}"))?;
+        // The monitor the picture is on: the primary at the origin, or the session's active monitor
+        // (a point of it; the primary when none holds it). Read per-monitor-v2 aware, like the
+        // cursor and the screen: the monitor's own DPI, in the same view as the positions.
+        let (dpi, awareness) = crate::physical::in_physical_pixels(|| {
+            // SAFETY: plain call.
+            let monitor =
+                unsafe { MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTOPRIMARY) };
+            let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+            // SAFETY: two live u32 outputs.
+            unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+                .map(|()| (dpi_x, awareness()))
+                .map_err(|e| format!("GetDpiForMonitor: {e}"))
+        })?;
         Ok(PointerSettings {
-            dpi: dpi_x,
+            dpi,
             epp: mouse[2] != 0,
             speed: u32::try_from(speed).unwrap_or(0),
             thresholds: (mouse[0], mouse[1]),
-            awareness: awareness(),
+            awareness,
         })
     }
 

@@ -20,8 +20,8 @@ use super::typing::{Hkl, KeyState, Keyboard, LanguageHotkey, Produced, LALT, LCT
 use super::{Driver, HidRuntime, Host, Report, SendInputPath, State, Target, TargetEval};
 use crate::cursor_sync::sim::SimCursor;
 use crate::cursor_sync::{
-    target_pixel, CursorLook, CursorSync, CursorWorld, Elevation, Plan, RelEvent, RelPath,
-    WheelTally,
+    target_pixel, CursorLook, CursorSync, CursorWorld, Elevation, Placement, Plan, RelEvent,
+    RelPath, WheelTally,
 };
 
 /// A game that hides the cursor while one of its buttons is held — Lineage 2 turning its camera with
@@ -477,6 +477,8 @@ pub(crate) struct World {
     pub(crate) game: Option<FakeGame>,
     /// The buttons of the last relative-mouse report: what Windows' async key state says.
     pub(crate) device_buttons: u8,
+    /// Where the simulated cursor was when a button went down on the device (with a planner).
+    pub(crate) press_positions: Vec<(i32, i32)>,
     /// The button watch's probes: `(ms, game window, detail)`.
     pub(crate) probes: Vec<(u64, usize, bool)>,
     /// What the router told the planner of its buttons: `(held, change)`.
@@ -718,6 +720,17 @@ impl Driver for FakeDevice {
             if let Some(game) = w.game.as_mut() {
                 game.report(before, report[3], now);
             }
+            if report[3] & !before != 0 {
+                // The device applies its reports in order: the press lands after every move
+                // written before it.
+                let at = w.cursor.as_mut().map(|cursor| {
+                    cursor.sim.now = cursor.sim.now.max(now);
+                    cursor.sim.position_after_sent()
+                });
+                if let Some(at) = at {
+                    w.press_positions.push(at);
+                }
+            }
         }
         if let Some(cursor) = w.cursor.as_mut() {
             // The report reaches the simulated Windows, which shows it a moment later.
@@ -819,17 +832,34 @@ impl SendInputPath for FakeSendInput {
 
     /// With a planner, the planner's pixel on the simulated screen; without one, the pixel on the
     /// fake host's 1000×1000 screen, by the same function.
-    fn plan_abs(&self, x: f64, y: f64, now: Instant) -> Option<(i32, i32, i32, i32)> {
+    fn plan_abs(&self, x: f64, y: f64, now: Instant) -> Option<Plan> {
         let mut w = world(&self.0);
         match w.cursor.as_mut() {
             Some(Cursor { sync, sim }) => {
                 sim.now = sim.now.max(now);
-                sync.absolute((x, y), RelPath::Hid, sim, now)
+                sync.absolute_plan((x, y), RelPath::Hid, sim, now)
             }
             None => {
                 let (px, py) = target_pixel((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)), 1000, 1000);
-                Some((px, py, 1000, 1000))
+                Some(Plan::Absolute {
+                    px,
+                    py,
+                    width: 1000,
+                    height: 1000,
+                })
             }
+        }
+    }
+
+    /// The planner's look on the simulated cursor; without one, nothing to read.
+    fn place(&self, target: (i32, i32), step: bool, now: Instant) -> Placement {
+        let mut w = world(&self.0);
+        match w.cursor.as_mut() {
+            Some(Cursor { sync, sim }) => {
+                sim.now = sim.now.max(now);
+                sync.place(target, step, sim, now)
+            }
+            None => Placement::Unreadable,
         }
     }
 
@@ -1069,6 +1099,7 @@ impl Harness {
             queued_moves: Vec::new(),
             game: None,
             device_buttons: 0,
+            press_positions: Vec::new(),
             probes: Vec::new(),
             hid_buttons: Vec::new(),
         }));
@@ -1096,6 +1127,55 @@ impl Harness {
         let mut sync = CursorSync::new();
         sync.begin_session(&mut sim, self.now);
         self.world().cursor = Some(Cursor { sync, sim });
+    }
+
+    /// [`Self::plan_moves`] with `monitor` beside the primary at `monitor_dpi`, and the session's
+    /// picture on it — for the router and the planner both, as the backend sets them per event.
+    pub(crate) fn plan_moves_on(
+        &mut self,
+        dpi: u32,
+        monitor: crate::cursor_sync::Space,
+        monitor_dpi: u32,
+    ) {
+        let mut sim = SimCursor::new(dpi, self.now);
+        sim.monitors.push((monitor, monitor_dpi));
+        let mut sync = CursorSync::new();
+        sync.begin_session(&mut sim, self.now);
+        sync.set_monitor(Some(monitor));
+        self.world().cursor = Some(Cursor { sync, sim });
+        self.rt.set_monitor(Some(monitor));
+    }
+
+    /// Where a press sent now would land, as the guard of AFKLink's own windows judges it: the
+    /// router's pending placement's pixel, else the planner's press target.
+    pub(crate) fn press_target(&mut self) -> Option<(i32, i32)> {
+        if let Some(pixel) = self.rt.placement_target() {
+            return Some(pixel);
+        }
+        let now = self.now;
+        let mut w = self.world();
+        let cursor = w.cursor.as_mut()?;
+        cursor.sim.now = cursor.sim.now.max(now);
+        cursor.sync.press_target(&mut cursor.sim, now)
+    }
+
+    /// Where the wheel or Mouse Keys sent now would act, as the guard of AFKLink's own windows
+    /// judges them: the planner's press target alone.
+    pub(crate) fn cursor_target(&mut self) -> Option<(i32, i32)> {
+        let now = self.now;
+        let mut w = self.world();
+        let cursor = w.cursor.as_mut()?;
+        cursor.sim.now = cursor.sim.now.max(now);
+        cursor.sync.press_target(&mut cursor.sim, now)
+    }
+
+    /// The session's picture moves to `monitor` (`None`: the primary), as the backend tells the
+    /// router and the planner with the next event.
+    pub(crate) fn set_monitor(&mut self, monitor: Option<crate::cursor_sync::Space>) {
+        if let Some(cursor) = self.world().cursor.as_mut() {
+            cursor.sync.set_monitor(monitor);
+        }
+        self.rt.set_monitor(monitor);
     }
 
     /// The lowest numbered move a cursor report taken now would say does not show yet: the
