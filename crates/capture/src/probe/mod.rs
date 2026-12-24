@@ -12,6 +12,8 @@
 //!   on the hotspot (the pixel `GetCursorInfo` reports and a click lands on) when the game does not
 //!   support the display's scale? Two captures of the window, with and without the cursor, cropped
 //!   around the hotspot.
+//! - [`stills`]: what one still of a place costs and whether a second capture of a window the
+//!   session already captures disturbs it (the tiles' stills, `afklink_core::stills`). Numbers only.
 //!
 //! What they **never** do, because the target game (Lineage 2, `ScrydeGame.bin`, elevated) runs a
 //! kernel anti-cheat (`active64.sys`): inject input of any kind (no `SendInput`, no HID report, no
@@ -38,6 +40,7 @@ mod cursor_capture;
 mod focus;
 mod game_watch;
 mod second_monitor;
+mod stills;
 mod win;
 mod window_capture;
 

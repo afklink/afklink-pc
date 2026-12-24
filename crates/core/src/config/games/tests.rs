@@ -401,7 +401,7 @@ fn a_file_an_older_build_saved_is_migrated_again() {
 fn with_a_list_the_keys_are_ignored_and_rewritten() {
     let entry = json!({
         "id": "g1", "exe_path": EXE, "window_class": CLASS, "display_name": "ScrydeGame.bin",
-        "rule": "launcher", "windows": [{ "id": "w1" }]
+        "rule": "teleport", "windows": [{ "id": "w1" }]
     });
     for keys in [
         json!({ "game_helper": true, "game_launch_exe": LEARNED }),
@@ -424,7 +424,7 @@ fn with_a_list_the_keys_are_ignored_and_rewritten() {
         assert_mirrors(&tmp, &cfg);
         assert_eq!(
             tmp.json()["games"][0]["rule"],
-            "launcher",
+            "teleport",
             "kept as written"
         );
         assert!(
@@ -469,6 +469,54 @@ fn removing_the_first_of_two_games_makes_the_second_first() {
         old_reader(&tmp).game.map(|g| g.exe_path),
         Some(r"C:\Two\two.exe".to_string())
     );
+}
+
+/// Removing the only game — autostart on, a chosen and a learned launch exe — leaves a file with no
+/// key of it: no list, and none of the single-game keys an older build would read it from.
+#[test]
+fn removing_the_only_game_leaves_no_key_of_it_in_the_file() {
+    let tmp = TempConfig::with(&old_file(json!({ "game_only": true })));
+    let (mut cfg, _) = tmp.load();
+    assert!(cfg.set_game(Some(binding())));
+    assert!(cfg.set_game_helper(true));
+    cfg.set_game_launch_exe(Some(CHOSEN.into()));
+    cfg.set_game_launch_learned(Some(LEARNED.into()));
+    cfg.save().expect("save");
+    assert!(tmp.text().contains("game_launch_learned"), "{}", tmp.text());
+    let only = list(&cfg)[0].id().to_string();
+    assert_eq!(cfg.edit_game(&only, GameEdit::Remove), Ok(true));
+    cfg.save().expect("save");
+    let file = tmp.json();
+    for key in [
+        "games",
+        "game",
+        "game_helper",
+        "game_launch_exe",
+        "game_launch_learned",
+    ] {
+        assert!(file.get(key).is_none(), "{key} left: {file}");
+    }
+    let text = tmp.text();
+    for path in [EXE, CHOSEN, LEARNED] {
+        assert!(!text.contains(&path.replace('\\', "\\\\")), "{text}");
+    }
+    assert_eq!(
+        file["game_only"],
+        json!(true),
+        "the mode is not switched off"
+    );
+    assert_eq!(
+        old_reader(&tmp),
+        OldReader {
+            game_only: true,
+            game_helper: false,
+            game_launch_exe: None,
+            game_launch_learned: None,
+            game: None,
+        }
+    );
+    let (again, writes) = tmp.load();
+    assert_eq!((writes, list(&again).len(), again.game()), (0, 0, None));
 }
 
 /// The same exe and class keep the ids and name; another class of the same exe is another game
@@ -795,8 +843,8 @@ fn a_listed_program_answers_with_its_game() {
     assert_eq!(list(&cfg), before, "nothing written");
 }
 
-/// The caps, the only window and the only game, an unknown id, a binding that matches nothing,
-/// and an unreadable list are refused, and nothing changes.
+/// The caps, a game's only window, an unknown id, a binding that matches nothing, and an
+/// unreadable list are refused, and nothing changes. The only game is not refused.
 #[test]
 fn what_cannot_be_is_refused() {
     let (_tmp, mut cfg) = two_games();
@@ -829,11 +877,12 @@ fn what_cannot_be_is_refused() {
         Err(Refused::Other(_))
     ));
     assert_eq!(list(&cfg), before);
-    // The only game.
+    // The only game goes as one of several does: the list is then empty.
     let second = list(&cfg)[1].id().to_string();
     assert_eq!(cfg.edit_game(&second, GameEdit::Remove), Ok(true));
+    assert_eq!(cfg.edit_game(&first, GameEdit::Remove), Ok(true));
+    assert!(list(&cfg).is_empty());
     assert!(refused(cfg.edit_game(&first, GameEdit::Remove)));
-    assert_eq!(list(&cfg).len(), 1);
     // An unreadable list: no edit; an added game gives it up, as the owner's choice does.
     let (mut broken, _) = with_games(json!("broken")).load();
     assert!(refused(broken.edit_game("g1", GameEdit::AddWindow)));
@@ -1128,4 +1177,161 @@ fn the_picker_on_one_game_rebinds_as_released() {
         rebound(GameBinding::new(r"D:\Games\Moved\ScrydeGame.bin", CLASS)),
         (true, kept(false, None, 1, None), None)
     );
+}
+
+/* ── The launcher rule ─────────────────────────────────────────────────────────────────────── */
+
+const LAUNCHER_EXE: &str = r"C:\Program Files (x86)\Steam\bin\cef\cef.win7x64\steamwebhelper.exe";
+const LAUNCHER_PROGRAM: &str = r"C:\Program Files (x86)\Steam\steam.exe";
+
+fn launcher() -> LauncherBinding {
+    LauncherBinding {
+        exe: LAUNCHER_EXE.into(),
+        class: "SDL_app".into(),
+        title: "Steam".into(),
+        program: LAUNCHER_PROGRAM.into(),
+    }
+}
+
+/// A launcher is picked by id, and the rule follows it: the rule only with a usable launcher, the
+/// launcher kept when the rule changes; forgotten under the rule, the game has no launcher. The
+/// rule `launcher` mirrors `false` for an older build, and the binding round-trips.
+#[test]
+fn the_launcher_rule_goes_only_with_its_launcher() {
+    let (tmp, mut cfg) = two_games();
+    let second = list(&cfg)[1].id().to_string();
+    assert!(matches!(
+        cfg.edit_game(&second, GameEdit::Rule(GameRule::Launcher)),
+        Err(Refused::Other(_))
+    ));
+    assert_eq!(list(&cfg)[1].rule(), GameRule::None);
+    assert_eq!(cfg.set_launcher(&second, Some(launcher())), Ok(true));
+    assert_eq!(cfg.set_launcher(&second, Some(launcher())), Ok(false));
+    assert_eq!(list(&cfg)[1].launcher(), None, "not the rule yet");
+    assert_eq!(
+        cfg.edit_game(&second, GameEdit::Rule(GameRule::Launcher)),
+        Ok(true)
+    );
+    assert_eq!(list(&cfg)[1].launcher(), Some(&launcher()));
+    assert_eq!(cfg.set_launcher(&second, None), Ok(true));
+    assert_eq!(list(&cfg)[1].launcher(), None, "forgotten: no launcher");
+    assert_eq!(list(&cfg)[1].rule(), GameRule::Launcher);
+    assert_eq!(cfg.set_launcher(&second, Some(launcher())), Ok(true));
+    assert_eq!(
+        cfg.edit_game(&second, GameEdit::Rule(GameRule::None)),
+        Ok(true)
+    );
+    assert_eq!(list(&cfg)[1].launcher_binding(), Some(&launcher()), "kept");
+    assert_eq!(
+        cfg.edit_game(&second, GameEdit::Rule(GameRule::Launcher)),
+        Ok(true)
+    );
+    cfg.save().expect("save");
+    let written = tmp.json();
+    assert_eq!(written["games"][1]["rule"], "launcher");
+    assert_eq!(written["games"][1]["launcher"]["title"], "Steam");
+    assert!(
+        written["games"][0].get("launcher").is_none(),
+        "none: not written"
+    );
+    let (again, _) = tmp.load();
+    assert_eq!(list(&again)[1].launcher(), Some(&launcher()));
+
+    // Game 1 under the rule: the single-game keys an older build reads say no autostart.
+    let first = list(&cfg)[0].id().to_string();
+    cfg.set_launcher(&first, Some(launcher())).expect("picked");
+    assert_eq!(
+        cfg.edit_game(&first, GameEdit::Rule(GameRule::Launcher)),
+        Ok(true)
+    );
+    assert!(!cfg.game_helper());
+    cfg.save().expect("save");
+    assert_mirrors(&tmp, &cfg);
+    assert!(!old_reader(&tmp).game_helper, "launcher mirrors false");
+}
+
+/// A launcher binding that cannot be used is refused, and one in the file is no launcher: an empty
+/// title, class, exe or program, the game's own window.
+#[test]
+fn a_broken_launcher_is_refused_and_read_as_none() {
+    let (_tmp, mut cfg) = two_games();
+    let first = list(&cfg)[0].id().to_string();
+    let broken = [
+        LauncherBinding {
+            title: " ".into(),
+            ..launcher()
+        },
+        LauncherBinding {
+            class: String::new(),
+            ..launcher()
+        },
+        LauncherBinding {
+            exe: " ".into(),
+            ..launcher()
+        },
+        LauncherBinding {
+            program: String::new(),
+            ..launcher()
+        },
+        LauncherBinding {
+            exe: EXE.to_lowercase(),
+            class: CLASS.into(),
+            ..launcher()
+        },
+    ];
+    for b in &broken {
+        assert!(b.unusable(&binding()).is_some());
+        assert!(matches!(
+            cfg.set_launcher(&first, Some(b.clone())),
+            Err(Refused::Other(_))
+        ));
+    }
+    assert_eq!(format!("{:?}", launcher()), "LauncherBinding { .. }");
+
+    // In the file: rule `launcher` with a broken or unreadable launcher is no launcher; the list
+    // and the game stay.
+    for bad in [
+        json!({ "exe": LAUNCHER_EXE, "class": "SDL_app", "title": "", "program": LAUNCHER_PROGRAM }),
+        json!({ "exe": EXE, "class": CLASS, "title": "Steam", "program": LAUNCHER_PROGRAM }),
+        json!({ "exe": LAUNCHER_EXE }),
+        json!("steam"),
+    ] {
+        let tmp = with_games(json!([{
+            "id": "g1", "exe_path": EXE, "window_class": CLASS, "rule": "launcher",
+            "launcher": bad.clone(), "windows": [{ "id": "w1" }]
+        }]));
+        let (cfg, _) = tmp.load();
+        let game = &list(&cfg)[0];
+        assert_eq!(game.rule(), GameRule::Launcher, "{bad}");
+        assert_eq!(game.launcher(), None, "{bad}");
+        assert!(!cfg.game_helper());
+        let policy = crate::game_access::GamePolicy::from_config(&cfg);
+        assert!(policy.games[0].launcher.is_none(), "{bad}");
+        assert!(!policy.games[0].shown.launch, "{bad}");
+    }
+}
+
+/// Another program bound to the game forgets its launcher, and the rule `launcher` becomes `none`;
+/// the same program keeps it. The migration from the single-game keys never yields `launcher`.
+#[test]
+fn another_program_forgets_the_launcher_and_migration_never_yields_it() {
+    let (_tmp, mut cfg) = two_games();
+    let first = list(&cfg)[0].id().to_string();
+    cfg.set_launcher(&first, Some(launcher())).expect("picked");
+    cfg.edit_game(&first, GameEdit::Rule(GameRule::Launcher))
+        .expect("rule");
+    assert!(cfg.set_game(Some(GameBinding::new(&EXE.to_lowercase(), CLASS))));
+    assert_eq!(list(&cfg)[0].launcher(), Some(&launcher()), "same program");
+    assert!(cfg.set_game(Some(GameBinding::new(r"D:\Games\Moved\g.exe", CLASS))));
+    let game = &list(&cfg)[0];
+    assert_eq!(
+        (game.rule(), game.launcher_binding()),
+        (GameRule::None, None)
+    );
+
+    for helper in [true, false] {
+        let (cfg, rule) = migrate(json!({ "game_helper": helper, "game": game_key() }));
+        assert_ne!(rule, GameRule::Launcher);
+        assert_eq!(list(&cfg)[0].launcher_binding(), None);
+    }
 }

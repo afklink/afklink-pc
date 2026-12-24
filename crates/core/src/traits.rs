@@ -471,6 +471,12 @@ pub struct GameInputWindow {
     /// exclusive — the capture's crop placed back on screen (`crate::game::ClientCrop::on_screen`):
     /// the picture the viewer sees, which `m`, `r.x/y` and `cp` are fractions of.
     pub client: ScreenRect,
+    /// The window is a game's launcher shown in a place (the launcher rule, game-only-list §6.2):
+    /// a press or the wheel only onto that window itself — the top-level window under the point is
+    /// it, of its process — not another window of its process; keys and text only while it is in
+    /// front, not in a menu, system-menu, move or size mode, with the keyboard focus inside it;
+    /// F12, Ctrl+Shift+I/J/C and Alt+Space never reach it.
+    pub launcher: bool,
 }
 
 /// Whether the game's window has the front, as the injector sees it.

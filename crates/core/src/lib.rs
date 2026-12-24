@@ -47,6 +47,7 @@ pub mod scale;
 pub mod secure_desktop;
 pub mod session_log;
 pub mod step_watch;
+pub mod stills;
 pub mod summary;
 pub mod sync;
 pub mod traits;

@@ -103,6 +103,11 @@ fn build_backends(opts: &Options, salt: Vec<u8>) -> Backends {
         input = if opts.no_input { "none" } else { "auto" },
         "backends"
     );
+    // The tiles' stills (`afklink_core::stills`) — none under `--capture-corpus`, as the list below.
+    let still_source = match opts.capture_corpus {
+        Some(_) => None,
+        None => afklink_capture::still_source(salt.clone()),
+    };
     Backends {
         // The monitor list for the sessions' places — none under `--capture-corpus`, whose picture
         // is no monitor of this PC.
@@ -119,6 +124,7 @@ fn build_backends(opts: &Options, salt: Vec<u8>) -> Backends {
                 as Box<dyn afklink_core::traits::Encoder>)
         }),
         injector,
+        still_source,
     }
 }
 

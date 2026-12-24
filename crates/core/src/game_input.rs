@@ -274,6 +274,7 @@ mod tests {
                 hwnd: 0x40666,
                 pid: 6888,
                 client: rect(12, 47, 3588, 2315),
+                launcher: false,
             })
         );
         status.set_state(GameWindowState::Minimized);

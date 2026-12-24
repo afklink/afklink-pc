@@ -28,6 +28,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 qrcode = { workspace = true }
 fast_image_resize = "6.1.0"
+# `stills`: the tiles' JPEG — the crate's own baseline encoder, pure Rust; the contract's
+# `bytesMax` was measured with it. Only `jpeg` (which also builds its decoder, `zune-jpeg`).
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 # `viewer_keys`: ECDSA P-256 (the viewers' device and recovery keys) and SHA-256. Already built for
 # the transport (rcgen/dimpl under str0m) with exactly these features, so naming them here adds no
 # package and no second aws-lc-sys build; without its defaults it builds no `untrusted` either (only

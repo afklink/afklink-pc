@@ -5,12 +5,12 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use windows::core::{BOOL, HSTRING, PWSTR};
+use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows::Win32::Foundation::{
-    CloseHandle, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_NO_MORE_FILES, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT,
-    WIN32_ERROR, WPARAM,
+    CloseHandle, FreeLibrary, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, HANDLE, HMODULE, HWND,
+    LPARAM, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -24,6 +24,13 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::LibraryLoader::{
+    FindResourceW, LoadLibraryExW, LoadResource, LockResource, SizeofResource,
+    LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+};
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
@@ -47,19 +54,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
     PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindowAsync, GUITHREADINFO,
     GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GWL_EXSTYLE, GW_HWNDPREV,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_RESTORE, WM_CLOSE, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, RT_MANIFEST, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, WM_CLOSE, WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 use crate::launch::{Start, Started};
 use crate::log::{unix_ms, HelperLog, Level, Log};
-use crate::record::{file_name, read_games, same_path, task_level, Record, RunLevel};
+use crate::record::{
+    file_name, manifest_execution_level, manifest_text, read_games, run_level_for, same_path,
+    LauncherEntry, Record, RunLevel,
+};
 use crate::supervisor::{
-    all_suspended, choose_window, focus_ladder, front_allows, is_afklink, over_game, slow_tick,
-    Above, Answer, Candidate, CloseRequest, ClosedWindow, Cover, Covering, Desktop, FocusOutcome,
-    FocusSteps, Foreground, FrontProcess, GameProcess, GameWindow, HelperState, LaunchError, Lift,
-    NotUndone, Observation, Rect, ShownWindow, Signal, StateFile, Supervisor, TerminateOutcome,
-    POLL, STATE_FORMAT, TERMINATE_EXIT_CODE, UNASSIGNED_VK,
+    all_suspended, candidate_of, choose_window, focus_ladder, front_allows, is_afklink, over_game,
+    slow_tick, Above, Answer, Candidate, CloseRequest, ClosedWindow, Cover, Covering, Desktop,
+    FocusOutcome, FocusSteps, Foreground, FrontProcess, GameProcess, GameWindow, HelperState,
+    LaunchError, Lift, NotUndone, Observation, Rect, ShownWindow, Signal, StateFile, Supervisor,
+    TerminateOutcome, POLL, STATE_FORMAT, TERMINATE_EXIT_CODE, UNASSIGNED_VK,
 };
 use crate::{RECORD_FILE, SIGNAL_NAME, STATE_FILE, STATE_REFRESH, USER_DIR};
 
@@ -375,6 +385,91 @@ fn text(buffer: &[u16]) -> String {
     String::from_utf16_lossy(&buffer[..len])
 }
 
+/// A program loaded as data only, freed when dropped.
+struct Module(HMODULE);
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        // SAFETY: loaded as a data file below; a failed free leaves nothing to do.
+        let _ = unsafe { FreeLibrary(self.0) };
+    }
+}
+
+/// The program's manifest (`RT_MANIFEST` #1, the one Windows reads when it starts the process),
+/// read as data — nothing in the file runs. `Ok(None)`: it has none. The setup's own read.
+fn read_manifest(exe: &str) -> Result<Option<String>, String> {
+    // SAFETY: loaded as an image resource and data file only: no code, no imports, no DllMain.
+    let module = Module(
+        unsafe {
+            LoadLibraryExW(
+                &HSTRING::from(exe),
+                None,
+                LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+            )
+        }
+        .map_err(|e| e.to_string())?,
+    );
+    // SAFETY: MAKEINTRESOURCE(1) in the module just loaded.
+    let found = unsafe { FindResourceW(Some(module.0), PCWSTR(1 as _), RT_MANIFEST) };
+    if found.is_invalid() {
+        return Ok(None);
+    }
+    // SAFETY: the resource found above, in the same module, which stays loaded until the end.
+    let bytes = unsafe {
+        let size = SizeofResource(Some(module.0), found) as usize;
+        let data = LoadResource(Some(module.0), found).map_err(|e| e.to_string())?;
+        let ptr = LockResource(data) as *const u8;
+        if ptr.is_null() || size == 0 {
+            return Ok(None);
+        }
+        std::slice::from_raw_parts(ptr, size).to_vec()
+    };
+    Ok(Some(manifest_text(&bytes)))
+}
+
+const LAYERS: &str = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
+
+/// The compatibility layers set for `exe` under `root\key`: `Ok(None)`, none.
+fn layers_value(root: HKEY, key: &str, exe: &str) -> Result<Option<String>, String> {
+    let (key, exe) = (HSTRING::from(key), HSTRING::from(exe));
+    let mut bytes = 0u32;
+    // SAFETY: a size query of one string value; no data written.
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            &key,
+            &exe,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(format!("RegGetValueW: {}", status.0));
+    }
+    let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
+    // SAFETY: the buffer is `bytes` long, as the size query said.
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            &key,
+            &exe,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!("RegGetValueW: {}", status.0));
+    }
+    Ok(Some(text(&buffer)))
+}
+
 fn class_of(hwnd: HWND) -> String {
     let mut class = [0u16; 256];
     // SAFETY: a writable buffer of its own size.
@@ -401,6 +496,10 @@ fn pid_of(hwnd: HWND) -> (u32, u32) {
 struct Search<'a> {
     record: &'a Record,
     pids: &'a [u32],
+    /// The game's launcher and the processes of its window exe: their windows of its class are
+    /// candidates too, marked the launcher's; their other windows are not looked at.
+    launcher: Option<&'a LauncherEntry>,
+    launcher_pids: &'a [u32],
     /// Their visible windows of the bound class, in Windows' order: the game's window is chosen
     /// among them ([`choose_window`]).
     candidates: Vec<Candidate>,
@@ -413,20 +512,23 @@ unsafe extern "system" fn find_window(hwnd: HWND, data: LPARAM) -> BOOL {
     // SAFETY: EnumWindows is synchronous; `data` points to its caller's live Search.
     let search = unsafe { &mut *(data.0 as *mut Search<'_>) };
     let (pid, _) = pid_of(hwnd);
+    let game = search.pids.contains(&pid);
+    let of_launcher = search.launcher_pids.contains(&pid);
     // SAFETY: a read-only query.
-    if !search.pids.contains(&pid) || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+    if !(game || of_launcher) || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         return BOOL(1);
     }
     let class = class_of(hwnd);
-    if search.record.class_matches(&class) {
+    match candidate_of(search.record, search.launcher, game, of_launcher, &class) {
         // Whether the app names it is asked after the walk.
-        search.candidates.push(Candidate {
+        Some(launcher) => search.candidates.push(Candidate {
             window: hwnd.0 as usize,
             pid,
             named: Ok(false),
-        });
-    } else {
-        search.others.push((hwnd, pid, class));
+            launcher,
+        }),
+        None if game => search.others.push((hwnd, pid, class)),
+        None => {}
     }
     BOOL(1)
 }
@@ -624,7 +726,40 @@ impl Desktop for WindowsDesktop {
         Instant::now()
     }
 
-    fn observe(&mut self, record: &Record) -> Result<Observation, String> {
+    fn program_level(&mut self, sid: &str, exe: &str) -> Result<(RunLevel, String), String> {
+        let manifest = read_manifest(exe).map_err(|e| format!("not read as a program: {e}"))?;
+        let level = match &manifest {
+            Some(text) => manifest_execution_level(text),
+            None => Ok(None),
+        };
+        let mut layers = Vec::new();
+        for (place, root, key) in [
+            (
+                "the owner's settings",
+                HKEY_USERS,
+                format!(r"{sid}\{LAYERS}"),
+            ),
+            (
+                "the machine's settings",
+                HKEY_LOCAL_MACHINE,
+                LAYERS.to_string(),
+            ),
+        ] {
+            let value = layers_value(root, &key, exe)
+                .map_err(|e| format!("compatibility layers in {place} not read: {e}"))?;
+            layers.extend(value.map(|v| (place.to_string(), v)));
+        }
+        Ok(run_level_for(
+            level.as_ref().copied().map_err(String::as_str),
+            &layers,
+        ))
+    }
+
+    fn observe(
+        &mut self,
+        record: &Record,
+        launcher: Option<&LauncherEntry>,
+    ) -> Result<Observation, String> {
         let (launched_exit, launched_exit_note) =
             match self.launched.as_mut().map(|s| (s.id(), s.try_wait())) {
                 None | Some((_, Ok(None))) => (None, None),
@@ -642,6 +777,7 @@ impl Desktop for WindowsDesktop {
             file_name(&record.launch_exe).to_lowercase(),
             file_name(&record.window_exe).to_lowercase(),
         ];
+        let launcher_name = launcher.map(|l| file_name(&l.window_exe).to_lowercase());
         // SAFETY: a process snapshot; no process memory is read.
         let snapshot = Handle(
             unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
@@ -654,6 +790,7 @@ impl Desktop for WindowsDesktop {
         let mut game_pids = Vec::new();
         let mut loader_pids = Vec::new();
         let mut unreadable = Vec::new();
+        let mut launcher_pids = Vec::new();
         // SAFETY: a correctly sized entry and a live snapshot.
         let mut next = unsafe { Process32FirstW(snapshot.0, &mut entry) };
         loop {
@@ -663,7 +800,9 @@ impl Desktop for WindowsDesktop {
                 Err(e) => return Err(format!("process list: {e}")),
             }
             let pid = entry.th32ProcessID;
-            if names.contains(&text(&entry.szExeFile).to_lowercase()) {
+            let name = text(&entry.szExeFile).to_lowercase();
+            let game_named = names.contains(&name);
+            if game_named || launcher_name.as_ref() == Some(&name) {
                 let path = session_of(pid)
                     .map_err(|e| unknown(&e))
                     .and_then(|session| {
@@ -680,9 +819,15 @@ impl Desktop for WindowsDesktop {
                             loader_pids.push(pid);
                         }
                     }
+                    // Never the game's: only its windows are looked at.
+                    Ok(Some(path)) if launcher.is_some_and(|l| l.is_window_exe(&path)) => {
+                        launcher_pids.push(pid);
+                    }
                     // Another session's, or the same name in another folder: not the game.
                     Ok(_) | Err(Unknown::Gone) => {}
-                    Err(Unknown::Denied) => unreadable.push(pid),
+                    Err(Unknown::Denied) if game_named => unreadable.push(pid),
+                    // Named like the launcher only: its windows are not looked at.
+                    Err(Unknown::Denied) => {}
                 }
             }
             // SAFETY: as above.
@@ -696,6 +841,8 @@ impl Desktop for WindowsDesktop {
         let mut search = Search {
             record,
             pids: &game_pids,
+            launcher,
+            launcher_pids: &launcher_pids,
             candidates: Vec::new(),
             others: Vec::new(),
         };
@@ -711,15 +858,24 @@ impl Desktop for WindowsDesktop {
             candidate.named = front_named(candidate.pid, candidate.window);
         }
         let chosen = choose_window(&search.candidates, front.0 as usize, &game_pids);
-        let window_pids: Vec<u32> = search.candidates.iter().map(|c| c.pid).collect();
+        let window_pids: Vec<u32> = search
+            .candidates
+            .iter()
+            .filter(|c| !c.launcher)
+            .map(|c| c.pid)
+            .collect();
         let game_window = |(id, pid): (usize, u32)| GameWindow {
             id,
             pid,
             // SAFETY: a read-only query.
             minimized: unsafe { IsIconic(HWND(id as *mut _)) }.as_bool(),
+            launcher: false,
         };
         let window = chosen.window.map(game_window);
-        let named = chosen.named.map(game_window);
+        let named = chosen.named.map(|w| GameWindow {
+            launcher: chosen.launcher,
+            ..game_window(w)
+        });
         // Titles only while the game's window is not up: then they are what the log says of it.
         let mut shown: Vec<ShownWindow> = if window.is_none() {
             search
@@ -897,12 +1053,17 @@ impl Desktop for WindowsDesktop {
         Ok(pid)
     }
 
-    fn focus(&mut self, record: &Record, window: GameWindow) -> FocusOutcome {
+    fn focus(
+        &mut self,
+        record: &Record,
+        launcher: Option<&LauncherEntry>,
+        window: GameWindow,
+    ) -> FocusOutcome {
         let refused = |detail: String| FocusOutcome {
             method: None,
             detail,
         };
-        let hwnd = match self.still_game(record, window) {
+        let hwnd = match self.still_game(record, launcher, window) {
             Ok(hwnd) => hwnd,
             Err(why) => return refused(why),
         };
@@ -1003,7 +1164,8 @@ impl Desktop for WindowsDesktop {
     }
 
     fn unpin(&mut self, record: &Record, window: GameWindow) -> Result<String, NotUndone> {
-        self.still_game(record, window).map_err(NotUndone::Gone)?;
+        self.still_game(record, None, window)
+            .map_err(NotUndone::Gone)?;
         let notopmost = "SetWindowPos HWND_NOTOPMOST";
         // SAFETY: a read-only query.
         let front = unsafe { GetForegroundWindow() };
@@ -1050,7 +1212,7 @@ impl WindowsDesktop {
         after: HWND,
         call: &str,
     ) -> Result<(), String> {
-        let hwnd = self.still_game(record, window)?;
+        let hwnd = self.still_game(record, None, window)?;
         // SAFETY: the game's own, just checked, window; flags as above.
         unsafe {
             SetWindowPos(
@@ -1067,8 +1229,15 @@ impl WindowsDesktop {
     }
 
     /// Handles are reused: the game's window checked to be still the game's right before an action
-    /// on it — the same process, in this session, one of the record's exes, the bound class.
-    fn still_game(&self, record: &Record, window: GameWindow) -> Result<HWND, String> {
+    /// on it — the same process, in this session, one of the record's exes, the bound class; a
+    /// launcher's window ([`GameWindow::launcher`]), `launcher`'s window exe and class — none given
+    /// (raising, pinning), never.
+    fn still_game(
+        &self,
+        record: &Record,
+        launcher: Option<&LauncherEntry>,
+        window: GameWindow,
+    ) -> Result<HWND, String> {
         let hwnd = HWND(window.id as *mut _);
         // SAFETY: read-only queries.
         if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
@@ -1081,9 +1250,18 @@ impl WindowsDesktop {
                 window.pid
             ));
         }
+        let path = || process_path(pid);
+        let class = || class_of(hwnd);
         let still_game = session_of(pid).is_ok_and(|s| s == self.session)
-            && process_path(pid).is_ok_and(|p| record.is_game_exe(&p))
-            && record.class_matches(&class_of(hwnd));
+            && match (window.launcher, launcher) {
+                (false, _) => {
+                    path().is_ok_and(|p| record.is_game_exe(&p)) && record.class_matches(&class())
+                }
+                (true, Some(l)) => {
+                    path().is_ok_and(|p| l.is_window_exe(&p)) && l.class_matches(&class())
+                }
+                (true, None) => false,
+            };
         if !still_game {
             return Err("the window is not the game's any more".into());
         }
@@ -1542,11 +1720,11 @@ pub(crate) fn run() -> i32 {
         .map_err(|e| format!("{RECORD_FILE} not read: {e}"))
         .and_then(|bytes| read_games(&bytes));
     let token = token_elevated();
-    // The task's level: the highest any game needs.
+    // The task's level: the highest any game, or its launcher, needs.
     let level = record
         .as_ref()
         .ok()
-        .map(|games| task_level(games.iter().map(|g| g.record.run_level)));
+        .and_then(|games| games.first().map(|g| g.task));
     let (dir, elevated, place_note) = data_place(&install, &token, level);
     let mut log = HelperLog::new(&dir);
     log.line(
@@ -1650,13 +1828,21 @@ pub(crate) fn run() -> i32 {
             }
         };
         let file = crate::state_file(game.index);
-        let mut supervisor = Supervisor::new(game.record, Instant::now()).serve(
-            game.index,
-            game.slots,
-            game.launches.is_ok(),
-            alone,
-            game.start,
-        );
+        if let Some((launcher, _)) = &game.launcher {
+            log.line(
+                Level::Info,
+                &format!("launcher: program {}", launcher.program),
+            );
+        }
+        let mut supervisor = Supervisor::new(game.record, Instant::now())
+            .serve(
+                game.index,
+                game.slots,
+                game.launches.is_ok(),
+                alone,
+                game.start,
+            )
+            .with_launcher(game.launcher);
         // What the last run left for the app's window — «Игра не запускается» lasts until the game
         // runs, not until this process ends. Read before this run's first write replaces it.
         match previous_state(&dir, &file) {
@@ -1770,7 +1956,7 @@ mod tests {
             task_priority: Some(crate::TASK_PRIORITY),
             helper_revision: Some(crate::HELPER_REVISION),
         };
-        let seen = desktop.observe(&record).unwrap();
+        let seen = desktop.observe(&record, None).unwrap();
         assert!(seen.game_pids.contains(&std::process::id()));
         assert!(seen.loader_pids.is_empty(), "the window exe is no loader");
         assert!(seen.window.is_none());
@@ -1787,7 +1973,7 @@ mod tests {
                 .into_owned(),
             ..record.clone()
         };
-        let seen = desktop.observe(&as_loader).unwrap();
+        let seen = desktop.observe(&as_loader, None).unwrap();
         assert!(seen.loader_pids.contains(&std::process::id()));
         assert!(desktop
             .game_process(
@@ -1811,7 +1997,7 @@ mod tests {
             .into_owned();
         assert!(
             !desktop
-                .observe(&record)
+                .observe(&record, None)
                 .unwrap()
                 .game_pids
                 .contains(&std::process::id()),
@@ -1858,6 +2044,7 @@ mod tests {
                     window,
                     pid: me,
                     named: front_named(me, window),
+                    launcher: false,
                 })
                 .collect();
             choose_window(&candidates, front, &[me])

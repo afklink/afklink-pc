@@ -128,8 +128,9 @@ pub const GAMES_MAX: usize = 4;
 const SLOTS_MAX: u32 = 12;
 
 /// A game of a record: what makes a window its, how many clients it may have, the level
-/// it needs (the task runs at the highest of the games'), and what the helper starts for it — only
-/// when its rule is «Запускать игру». No names, no titles, no place in the owner's list.
+/// it needs (the task runs at the highest of the games' and their launchers'), and what the helper
+/// starts for it — the game only when its rule is «Запускать игру», its launcher only when it is
+/// «Открывать лаунчер» (one or the other). No names, no titles, no place in the owner's list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameEntry {
     pub window_exe: String,
@@ -138,6 +139,43 @@ pub struct GameEntry {
     pub run_level: RunLevel,
     pub run_level_why: String,
     pub launch: Option<String>,
+    /// Absent from a record without one: an earlier setup's record reads the same, and one
+    /// written without a launcher is the bytes an earlier setup wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<LauncherEntry>,
+}
+
+impl GameEntry {
+    /// The levels its programs need: the game's, and its launcher's.
+    pub fn levels(&self) -> impl Iterator<Item = RunLevel> + '_ {
+        std::iter::once(self.run_level).chain(self.launcher.as_ref().map(|l| l.run_level))
+    }
+}
+
+/// A game's launcher (Steam, a game's own updater): the program the helper starts for the game,
+/// at the level that program asks for, and its window — with the class, what makes a window the
+/// launcher's. Never the game: its processes are not counted, waited for, closed, killed or
+/// pinned as the game's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherEntry {
+    /// Started with no arguments, in its folder.
+    pub program: String,
+    /// The exe that owns the launcher's window (Steam's `steamwebhelper.exe`).
+    pub window_exe: String,
+    pub window_class: String,
+    pub run_level: RunLevel,
+    pub run_level_why: String,
+}
+
+impl LauncherEntry {
+    /// `path` is the exe of the launcher's window.
+    pub fn is_window_exe(&self, path: &str) -> bool {
+        same_path(path, &self.window_exe)
+    }
+
+    pub fn class_matches(&self, class: &str) -> bool {
+        class.trim().eq_ignore_ascii_case(self.window_class.trim())
+    }
 }
 
 /// `record.json`: as [`Record`], for every game, sorted by window exe and class.
@@ -212,6 +250,22 @@ pub fn check_games(games: &[GameEntry]) -> Result<(), String> {
         if game.slots == 0 {
             return Err(format!("game {i} has no window"));
         }
+        if let Some(launcher) = &game.launcher {
+            if game.launch.is_some() {
+                return Err(format!("game {i} has both a launch exe and a launcher"));
+            }
+            check_exe(&launcher.program, "the launcher's program")?;
+            check_path(&launcher.window_exe, "the launcher window's exe")?;
+            check_class(&launcher.window_class)?;
+            // Its processes would be counted as a game's, and closed with it as hung.
+            let exes = (launcher.program.clone(), Some(launcher.window_exe.clone()));
+            if games
+                .iter()
+                .any(|g| share_program(&exes, &(g.window_exe.clone(), g.launch.clone())))
+            {
+                return Err(format!("game {i}'s launcher is a game's program"));
+            }
+        }
     }
     if !games.windows(2).all(|w| order(&w[0]) < order(&w[1])) {
         return Err("the games are not sorted by window exe and class".into());
@@ -249,6 +303,10 @@ pub struct Served {
     pub launches: Result<(), String>,
     /// How its program is started from the task ([`Start::of`]).
     pub start: Start,
+    /// Its launcher, and how that is started ([`Start::of`] at the launcher's own level).
+    pub launcher: Option<(LauncherEntry, Start)>,
+    /// The task's level: the highest of the record's games' and launchers' ([`task_level`]).
+    pub task: RunLevel,
 }
 
 /// The record's only game, with one window: served as before places (the supervisor's `alone`).
@@ -260,7 +318,7 @@ pub fn alone(served: &[Served]) -> bool {
 /// or any entry that fails, is no record.
 pub fn read_games(bytes: &[u8]) -> Result<Vec<Served>, String> {
     let all = GamesRecord::parse(bytes)?;
-    let task = task_level(all.games.iter().map(|g| g.run_level));
+    let task = task_level(all.games.iter().flat_map(GameEntry::levels));
     let served = all.games.iter().enumerate().map(|(i, game)| Served {
         record: Record {
             format: RECORD_FORMAT,
@@ -285,6 +343,11 @@ pub fn read_games(bytes: &[u8]) -> Result<Vec<Served>, String> {
             Some(_) => Ok(()),
         },
         start: Start::of(task, game.run_level),
+        task,
+        launcher: game
+            .launcher
+            .as_ref()
+            .map(|l| (l.clone(), Start::of(task, l.run_level))),
     });
     Ok(served.collect())
 }
@@ -300,7 +363,7 @@ fn check_header(sid: &str, sha256: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The level the helper's task runs at: the highest any game needs.
+/// The level the helper's task runs at: the highest any game, or any game's launcher, needs.
 pub fn task_level(levels: impl IntoIterator<Item = RunLevel>) -> RunLevel {
     if levels.into_iter().any(|l| l == RunLevel::Highest) {
         RunLevel::Highest
@@ -322,9 +385,14 @@ pub fn check_path(path: &str, what: &str) -> Result<(), String> {
 
 /// The launch exe: an absolute path to an `.exe` — never a script, a shortcut or a command line.
 pub fn check_launch_exe(path: &str) -> Result<(), String> {
-    check_path(path, "the launch exe")?;
+    check_exe(path, "the launch exe")
+}
+
+/// A program the helper starts (`what`, for the error): as [`check_launch_exe`].
+fn check_exe(path: &str, what: &str) -> Result<(), String> {
+    check_path(path, what)?;
     if !path.to_ascii_lowercase().ends_with(".exe") {
-        return Err("the launch exe is not an .exe".into());
+        return Err(format!("{what} is not an .exe"));
     }
     Ok(())
 }
@@ -748,6 +816,7 @@ pub(crate) mod tests {
             run_level: level,
             run_level_why: "test".into(),
             launch: launch.then(|| format!(r"D:\Games\{dir}\game.exe")),
+            launcher: None,
         };
         GamesRecord {
             format: RECORD_FORMAT_GAMES,
@@ -798,6 +867,99 @@ pub(crate) mod tests {
         two.games[0].slots = 2;
         assert!(!alone(&read(&two).unwrap()), "one game with two windows");
         assert_eq!((&lua[0].launches, lua[0].start), (&Ok(()), Start::AsTask));
+    }
+
+    fn steam(level: RunLevel) -> LauncherEntry {
+        LauncherEntry {
+            program: r"C:\Program Files (x86)\Steam\steam.exe".into(),
+            window_exe: r"C:\Program Files (x86)\Steam\bin\cef\steamwebhelper.exe".into(),
+            window_class: "SDL_app".into(),
+            run_level: level,
+            run_level_why: "test".into(),
+        }
+    }
+
+    /// Game B (no launch exe) with a launcher at `level`.
+    fn with_launcher(level: RunLevel) -> GamesRecord {
+        let mut record = games();
+        record.games[1].launcher = Some(steam(level));
+        record
+    }
+
+    /// A launcher round-trips; a record without one is written without the field — the bytes an
+    /// earlier setup wrote — and an earlier setup's record reads as one without.
+    #[test]
+    fn a_launcher_round_trips_and_is_absent_from_a_record_without_one() {
+        let record = with_launcher(RunLevel::Lua);
+        let json = record.to_json().unwrap();
+        assert_eq!(GamesRecord::parse(json.as_bytes()).unwrap(), record);
+        let plain = games().to_json().unwrap();
+        assert!(!plain.contains("launcher"), "{plain}");
+        assert_eq!(GamesRecord::parse(plain.as_bytes()).unwrap(), games());
+        let served = read(&record).unwrap();
+        assert_eq!(
+            served[1].launcher.as_ref().map(|(l, _)| l),
+            Some(&steam(RunLevel::Lua))
+        );
+        assert!(served[0].launcher.is_none() && served[2].launcher.is_none());
+        // Its game is still not launched by the helper, and its programs are never the game's.
+        assert!(served[1].launches.is_err());
+        for exe in [
+            &steam(RunLevel::Lua).program,
+            &steam(RunLevel::Lua).window_exe,
+        ] {
+            assert!(!served[1].record.is_game_exe(exe) && !served[1].record.is_loader(exe));
+        }
+    }
+
+    /// The task runs at the highest of the games' and the launchers' levels; each program is
+    /// started at its own: an ordinary launcher under an administrator task with the shell's
+    /// token, an administrator launcher as the task — which lifts the task, and the ordinary
+    /// games with it go with the shell's token.
+    #[test]
+    fn a_launcher_is_started_at_its_own_level_and_lifts_the_task() {
+        let ordinary = read(&with_launcher(RunLevel::Lua)).unwrap();
+        assert_eq!(ordinary[1].launcher.as_ref().unwrap().1, Start::Unelevated);
+        let mut lua = with_launcher(RunLevel::Highest);
+        lua.games = vec![lua.games[1].clone(), lua.games[2].clone()];
+        lua.games[0].run_level = RunLevel::Lua;
+        let admin = read(&lua).unwrap();
+        assert_eq!(admin[0].task, RunLevel::Highest);
+        assert_eq!(admin[0].launcher.as_ref().unwrap().1, Start::AsTask);
+        assert_eq!(
+            (admin[0].start, admin[1].start),
+            (Start::Unelevated, Start::Unelevated)
+        );
+        lua.games[0].launcher = Some(steam(RunLevel::Lua));
+        let none = read(&lua).unwrap();
+        assert_eq!(none[0].task, RunLevel::Lua);
+        assert_eq!(none[0].launcher.as_ref().unwrap().1, Start::AsTask);
+    }
+
+    /// A launcher beside a launch exe, with a path or class the record refuses, or that is one of
+    /// a game's programs, refuses the whole record.
+    #[test]
+    fn a_bad_launcher_refuses_the_whole_record() {
+        let bad: Vec<fn(&mut LauncherEntry)> = vec![
+            |l| l.program = "steam.exe".into(),
+            |l| l.program = r"C:\Steam\steam.bat".into(),
+            |l| l.program = String::new(),
+            |l| l.window_exe = r"bin\steamwebhelper.exe".into(),
+            |l| l.window_exe = r" C:\Steam\x.exe".into(),
+            |l| l.window_class = " ".into(),
+            |l| l.window_class = "a\u{7}b".into(),
+            |l| l.window_exe = r"D:\Games\B\game.bin".into(),
+            |l| l.program = r"d:\games\a\GAME.EXE".into(),
+        ];
+        for (i, spoil) in bad.into_iter().enumerate() {
+            let mut record = with_launcher(RunLevel::Lua);
+            spoil(record.games[1].launcher.as_mut().unwrap());
+            assert!(read(&record).is_err(), "case {i}");
+        }
+        let mut both = with_launcher(RunLevel::Lua);
+        both.games[1].launch = Some(r"D:\Games\B\game.exe".into());
+        assert!(read(&both).is_err(), "a launch exe and a launcher");
+        assert!(read(&with_launcher(RunLevel::Lua)).is_ok());
     }
 
     /// One entry that fails refuses the whole record: no game is served from it.

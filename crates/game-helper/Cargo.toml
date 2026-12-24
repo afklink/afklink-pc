@@ -40,6 +40,10 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dwm",
     "Wdk_System_SystemInformation",
     "Win32_System_WindowsProgramming",
+    # The launcher program's level before each start (its manifest read as data, its
+    # compatibility layers): the workspace already builds both (capture, input, the app).
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
 ] }
 
 [lints]

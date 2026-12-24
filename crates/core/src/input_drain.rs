@@ -379,8 +379,9 @@ fn kind(m: &InputMessage) -> &'static str {
         InputMessage::ClipboardSync { .. } => "cb_sync",
         InputMessage::ClipboardSet(_) => "cb_set",
         InputMessage::PlaceSelect { .. } => "pls",
-        InputMessage::PlacesQuery => "plq",
+        InputMessage::PlacesQuery { .. } => "plq",
         InputMessage::WindowListQuery { .. } => "wlq",
+        InputMessage::StillQuery { .. } => "sq",
     }
 }
 

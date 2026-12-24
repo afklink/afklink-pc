@@ -1,5 +1,5 @@
 import { RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "../i18n";
 import { cn } from "../lib/utils";
 import { type GameWindowDto, listGameWindows } from "../tauri";
@@ -59,9 +59,24 @@ function keyed(windows: GameWindowDto[]): { key: string; w: GameWindowDto }[] {
 export function WindowPicker({
   onPick,
   onClose,
+  title,
+  hint,
+  refusal = null,
+  note,
+  titled = false,
 }: {
   onPick: (w: GameWindowDto) => void;
   onClose: () => void;
+  /** «Окно игры» unless given (the launcher's: «Окно лаунчера»). */
+  title?: string;
+  /** The line under the title; the game's unless given. */
+  hint?: string;
+  /** Why the window picked last was refused: red, in the hint's place (the dialog keeps its height). */
+  refusal?: string | null;
+  /** What to know before the choice, over the list (the launcher's warning). */
+  note?: ReactNode;
+  /** Only windows with a title: a launcher is told by its title. */
+  titled?: boolean;
 }) {
   const t = useT();
   const [listing, setListing] = useState<Listing>({ kind: "loading" });
@@ -108,6 +123,13 @@ export function WindowPicker({
     return () => window.clearTimeout(stopTimer.current);
   }, [load]);
 
+  // A launcher is told by its title: untitled windows are not offered for it.
+  const windows =
+    listing.kind === "ready" && titled
+      ? listing.windows.filter((w) => w.title.trim() !== "")
+      : listing.kind === "ready"
+        ? listing.windows
+        : [];
   // What a re-read leaves on screen, dimmed only past 150 ms; back at once with the answer.
   const dim = cn(
     "transition-opacity",
@@ -115,8 +137,11 @@ export function WindowPicker({
   );
 
   return (
-    <Dialog title={t("app.gameOnlyPickerTitle")} wide onClose={onClose}>
-      <p className="mb-3 text-hint text-faint">{t("app.gameOnlyPickerHint")}</p>
+    <Dialog title={title ?? t("app.gameOnlyPickerTitle")} wide onClose={onClose}>
+      <p className={cn("mb-3 text-hint", refusal === null ? "text-faint" : "text-danger")}>
+        {refusal ?? hint ?? t("app.gameOnlyPickerHint")}
+      </p>
+      {note ? <div className="mb-3">{note}</div> : null}
       <div
         className="h-72 overflow-y-auto rounded-control border border-line"
         aria-busy={reading || undefined}
@@ -125,11 +150,11 @@ export function WindowPicker({
           <p className={cn(MESSAGE, "text-faint")}>{t("common.loading")}</p>
         ) : listing.kind === "failed" ? (
           <p className={cn(MESSAGE, "text-danger", dim)}>{t("app.gameOnlyPickerFailed")}</p>
-        ) : listing.windows.length === 0 ? (
+        ) : windows.length === 0 ? (
           <p className={cn(MESSAGE, "text-faint", dim)}>{t("app.gameOnlyPickerEmpty")}</p>
         ) : (
           <ul className={dim}>
-            {keyed(listing.windows).map(({ key, w }) => (
+            {keyed(windows).map(({ key, w }) => (
               <li key={key} className="border-t border-line first:border-t-0">
                 <button
                   type="button"

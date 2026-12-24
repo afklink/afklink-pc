@@ -133,10 +133,16 @@ pub fn modifiers_of<'a>(codes: impl IntoIterator<Item = &'a str>) -> u8 {
         .fold(0, |m, b| m | b)
 }
 
-fn is_function_key(code: &str) -> bool {
-    code.strip_prefix('F')
-        .and_then(|n| n.parse::<u8>().ok())
-        .is_some_and(|n| (1..=24).contains(&n))
+/// The number of a function key's `code`: `F1`–`F24`, written exactly so. `F012` or `F+12`, which a
+/// plain number parse would take too, is no key: code is compared by its text in more than one place
+/// (the game guard's tables, the held keys), so a key has one spelling. The input backends' keymaps
+/// read function keys by this too.
+pub fn function_key(code: &str) -> Option<u8> {
+    let digits = code.strip_prefix('F')?;
+    if !digits.starts_with(|c: char| matches!(c, '1'..='9')) {
+        return None;
+    }
+    digits.parse().ok().filter(|n| (1..=24).contains(n))
 }
 
 impl Combo {
@@ -165,7 +171,7 @@ impl Combo {
         if self.code.is_empty() || modifier_bit(&self.code).is_some() || self.code.contains('+') {
             return Err(Invalid::UnknownKey);
         }
-        if !(self.ctrl || self.alt || self.win || is_function_key(&self.code)) {
+        if !(self.ctrl || self.alt || self.win || function_key(&self.code).is_some()) {
             return Err(Invalid::NeedsModifier);
         }
         Ok(())
@@ -472,6 +478,7 @@ pub(crate) mod tests {
             "Shift+KeyQ",
             "Ctrl+ShiftLeft",
             "F25",
+            "F03",
         ] {
             assert_eq!(Combo::parse(bad), None, "{bad:?}");
         }
@@ -483,6 +490,19 @@ pub(crate) mod tests {
             HotkeyAction::Pause.default_combo().to_text(),
             "Ctrl+Shift+F3"
         );
+    }
+
+    #[test]
+    fn a_function_key_has_one_spelling() {
+        for n in 1..=24 {
+            assert_eq!(function_key(&format!("F{n}")), Some(n));
+        }
+        for bad in [
+            "F", "F0", "F00", "F01", "F012", "F+1", "F+12", "F-1", "F25", "F268", "F12 ", " F12",
+            "F1+2", "F１", "f12", "12", "",
+        ] {
+            assert_eq!(function_key(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

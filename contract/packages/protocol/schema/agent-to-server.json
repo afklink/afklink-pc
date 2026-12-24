@@ -1213,6 +1213,7 @@
                 "game_only",
                 "game_only_for_guests",
                 "game_helper",
+                "game_launcher",
                 "autostart",
                 "auto_update",
                 "log_level"

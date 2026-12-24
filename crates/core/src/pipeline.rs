@@ -593,6 +593,8 @@ pub struct Supervisor {
     target: Arc<QualityTarget>,
     /// The same flag a viewer's PLI sets: the next encoded frame is a keyframe.
     pending_kf: Arc<AtomicBool>,
+    /// Moves on whenever the frame channel is emptied. See [`Self::capture_epoch`].
+    capture_epoch: u64,
     capture: Capture,
     capture_failures: u32,
     next_check: Instant,
@@ -646,6 +648,7 @@ impl Supervisor {
             frame_tx,
             target,
             pending_kf,
+            capture_epoch: 0,
             capture: Capture::Running,
             capture_failures: 0,
             next_check: now + CAPTURE_CHECK_EVERY,
@@ -714,6 +717,13 @@ impl Supervisor {
     /// and the one this supervisor sets after a capture restart.
     pub fn keyframe_flag(&self) -> Arc<AtomicBool> {
         self.pending_kf.clone()
+    }
+
+    /// Which stretch of capture the frames received now belong to: a frame kept from an earlier one
+    /// (before a hold, a restart, another monitor or mode) must not be sent again.
+    #[must_use]
+    pub fn capture_epoch(&self) -> u64 {
+        self.capture_epoch
     }
 
     /// Why the session has to end, once the pipeline has been given up on.
@@ -942,7 +952,7 @@ impl Supervisor {
             if !watching {
                 current.stop();
             }
-            (watching, frames.try_iter().count())
+            (watching, discard_stale(&mut self.capture_epoch, frames))
         };
         self.health.leave();
         let took = began.elapsed();
@@ -1014,7 +1024,7 @@ impl Supervisor {
                 (Ok(()), "released", 0)
             } else {
                 current.stop();
-                let stale = frames.try_iter().count();
+                let stale = discard_stale(&mut self.capture_epoch, frames);
                 let result = match self.capture_source.make() {
                     Ok(mut fresh) => {
                         match fresh.start(self.frame_tx.clone(), self.target.clone()) {
@@ -1217,7 +1227,7 @@ impl Supervisor {
             // What the old capture left in the channel shows the screen before the failure. Emptied
             // here — after its thread is gone, before the new one can add anything — so none of it
             // passes for the new capture's first frame, and none of the new capture's is discarded.
-            let stale = frames.try_iter().count();
+            let stale = discard_stale(&mut self.capture_epoch, frames);
             // The session's mode decides the factory: in game mode this is the game capturer, after
             // any failure — never the monitor.
             let result = match self.capture_source.make() {
@@ -1320,7 +1330,7 @@ impl Supervisor {
             let mut current = lock(&self.capturer);
             current.stop();
             // The old monitor's frames still in the channel never reach the encoder.
-            let stale = frames.try_iter().count();
+            let stale = discard_stale(&mut self.capture_epoch, frames);
             let result = match self.capture_source.make() {
                 Ok(mut fresh) => match fresh.start(self.frame_tx.clone(), self.target.clone()) {
                     Ok(()) => {
@@ -1490,6 +1500,13 @@ impl Supervisor {
             );
         }
     }
+}
+
+/// Empty the frame channel of what a capture stopped or held left in it, ending its epoch
+/// ([`Supervisor::capture_epoch`]): the one way the channel is emptied. The frames discarded.
+fn discard_stale(epoch: &mut u64, frames: &Receiver<Frame>) -> usize {
+    *epoch += 1;
+    frames.try_iter().count()
 }
 
 impl Drop for Supervisor {
@@ -1693,6 +1710,8 @@ pub(crate) mod fakes {
         pub errors: u32,
         /// This many upcoming encodes panic.
         pub panics: u32,
+        /// This many upcoming encodes make a delta, whatever was asked.
+        pub deltas: u32,
         pub keyframes_requested: u32,
         pub encoded: u32,
     }
@@ -1722,7 +1741,11 @@ pub(crate) mod fakes {
                 anyhow::bail!("openh264 encode: rc=-1");
             }
             w.encoded += 1;
-            let is_keyframe = std::mem::take(&mut self.force_key) || w.encoded == 1;
+            let mut is_keyframe = std::mem::take(&mut self.force_key) || w.encoded == 1;
+            if w.deltas > 0 {
+                w.deltas -= 1;
+                is_keyframe = false;
+            }
             let mut data = vec![0, 0, 0, 1, if is_keyframe { 0x65 } else { 0x41 }];
             // A frame a test marked (its first byte not zero) carries the mark through.
             if let Some(&mark) = frame.data.first().filter(|&&b| b != 0) {
@@ -1784,6 +1807,7 @@ pub(crate) mod fakes {
                 }) as Box<dyn Encoder>)
             }),
             injector: Arc::new(NoopInjector),
+            still_source: None,
         })
     }
 

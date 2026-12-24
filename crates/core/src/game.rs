@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::agent::Backends;
-use crate::config::Config;
+use crate::config::{Config, LauncherBinding};
 use crate::places::Target;
 use crate::quality::QualityTarget;
 use crate::scale::fit_within;
@@ -309,16 +309,11 @@ impl CaptureModeCell {
     }
 }
 
-/// The PC's game helper (the desktop app's «Запускать игру автоматически», `afklink_game_helper`)
-/// has launched the bound game itself during a session and waits for its window: from its launch to
-/// the window, a failed start or its giving up — or is about to launch it again: its window gone
-/// while its process runs (a crash report keeping it alive) and while the helper closes it
-/// as hung, when a launch follows. Never for a game started by hand before its window is up, one
-/// Windows refused to close, or the pause before the next launch after a failed start.
+/// Launch progress reported by the desktop app. With places, `Pending` can also mean the game
+/// waits its turn before any failed attempt; the window table shows it only on ordered slots.
 ///
-/// Set only by the desktop app, from the helper's `state.json` (`launch_pending`, while the app
-/// lets the helper act); never by the CLI, which has no helper. Shared by every live session's
-/// heartbeat, which says `game.launching` while the window is `absent` or `starting` — the viewer's
+/// Set only by the desktop app, from the helper's state while the app lets it act. Shared by every
+/// live session's heartbeat, which says `game.launching` while the window is missing — the viewer's
 /// «Игра запускается» in place of «Игра не запущена»
 /// (`afklink_protocol::GameHeartbeat::with_launching`).
 #[derive(Debug, Default)]
@@ -380,8 +375,7 @@ impl HelperLaunch {
             "game helper's launch: {}",
             match launch {
                 GameLaunch::Pending =>
-                    "the helper launched the game and waits for its window; heartbeats say \
-                     `launching` while the window is absent or starting",
+                    "the helper waits to launch or for the game's window; heartbeats can say `launching`",
                 GameLaunch::None =>
                     "no launch of the helper's waits for the window any more; heartbeats stop \
                      saying `launching`",
@@ -1154,10 +1148,16 @@ pub trait WindowSource: Send {
     /// (the rest cannot match and are not read).
     fn windows(&mut self, binding: &GameBinding) -> Result<Vec<WindowInfo>, String>;
 
-    /// [`Self::windows`] for every binding of `bindings` in one walk, for the window table
-    /// ([`WindowTable::refresh`]): no title is read (`title` is empty), the process start time is
-    /// ([`WindowInfo::started`]), and the processes named like a bound exe come with it.
-    fn windows_of(&mut self, bindings: &[GameBinding]) -> Result<TableRead, String>;
+    /// [`Self::windows`] for every binding of `bindings` and of `launchers` in one walk, for the
+    /// window table ([`WindowTable::refresh`]): the process start time is read
+    /// ([`WindowInfo::started`]), and the processes named like a bound exe come with it. No title is
+    /// read (`title` is empty) but a launcher window's — one whose class and exe path are a
+    /// launcher's — for the table to compare in memory; never logged or kept.
+    fn windows_of(
+        &mut self,
+        bindings: &[GameBinding],
+        launchers: &[GameBinding],
+    ) -> Result<TableRead, String>;
 
     /// Where `hwnd` is now.
     fn geometry(&mut self, hwnd: usize) -> Result<WindowGeometry, String>;
@@ -1207,6 +1207,8 @@ pub struct FinderVerdict {
     pub window: Option<WindowInfo>,
     /// Why, for the log.
     pub why: String,
+    /// `window` is a game's launcher shown in a slot's place (the window table's verdict only).
+    pub launcher: bool,
 }
 
 /// Which window is the game, and in what state, across polls: the same window as long as it
@@ -1432,7 +1434,12 @@ impl GameFinder {
             );
             self.state = Some(state);
         }
-        FinderVerdict { state, window, why }
+        FinderVerdict {
+            state,
+            window,
+            why,
+            launcher: false,
+        }
     }
 }
 
@@ -1449,7 +1456,7 @@ fn fit(binding: &GameBinding, w: &WindowInfo) -> (bool, Result<bool, String>) {
 }
 
 /// The state of a game's window that exists, and why.
-fn shown_state(w: &WindowInfo) -> (GameWindowState, &'static str) {
+pub(crate) fn shown_state(w: &WindowInfo) -> (GameWindowState, &'static str) {
     if !w.visible {
         (
             GameWindowState::Starting,
@@ -1535,12 +1542,114 @@ pub enum SlotState {
     Minimized,
     /// Filled by a window not shown yet, or empty while the process that last filled it runs.
     Starting,
-    /// Empty and claimed while its game's launch is under way.
+    /// Ordered and empty while its game's launch is pending.
     Launching,
-    /// Empty, its game marked as not starting.
+    /// Empty, its game marked as not starting — or, under the launcher rule, its launcher did not
+    /// open three times in a row.
     Failed,
-    /// Anything else.
+    /// Empty, no process of its own, and its game's launcher window shown in its place: exactly one
+    /// visible window of the launcher's program and class, with the title the owner picked.
+    Launcher,
+    /// Anything else — under the launcher rule also two or more windows of the launcher's program
+    /// and class, or none with its title: black, and nothing opened.
     Closed,
+}
+
+/// After the game helper is asked to open a launcher, its window comes within this long, or the
+/// opening counts as one failure.
+pub const LAUNCHER_OPEN_WITHIN: Duration = Duration::from_secs(60);
+
+/// Openings of a launcher in a row that bring no window before its places say `failed` and the
+/// launcher is not opened again, until no session under the rule is connected.
+pub const LAUNCHER_FAILURES_MAX: u32 = 3;
+
+/// After a launcher's last window goes (it closes itself after «Играть»), it is not opened again for
+/// this long from when it was last seen, and its game's vacant places say `starting`: the game is
+/// starting from it, its process not yet tied to a place.
+pub const LAUNCHER_REST: Duration = Duration::from_secs(90);
+
+/// What one look saw of a game's launcher (the launcher rule, game-only-list §6.1): the visible
+/// top-level windows of the launcher's program and class, and of them those with the title the owner
+/// picked. Counts and handles only: no title, no path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LauncherSeen {
+    /// No visible window of its program and class: the launcher may be opened.
+    None,
+    /// Exactly one, with the title: the window a closed place shows.
+    One(Filling),
+    /// Anything else — black, and nothing opened.
+    Unclear(&'static str),
+}
+
+/// A game under the launcher rule, as the table keeps it across looks, by its position in the list.
+#[derive(Debug, Clone)]
+struct LauncherRow {
+    /// Whose launcher it is: the game's id and the launcher's program and class (lower case). A
+    /// different game or another launcher at the same position starts clean.
+    key: (String, String, String),
+    seen: LauncherSeen,
+    /// When a look last saw a window of it (its program and class): what its rest runs from.
+    last_seen: Option<Instant>,
+    /// When the current opening began — its clock runs on while the place is left and comes back,
+    /// and reaches [`LAUNCHER_OPEN_WITHIN`] as one failure if no window of it came meanwhile.
+    waiting: Option<Instant>,
+    /// Openings in a row that brought no window within [`LAUNCHER_OPEN_WITHIN`].
+    failures: u32,
+    /// At the last look of the queue: the game helper is asked to open it now (a vacant queued
+    /// place, the PC can open it, not failed, not resting, no window of it, the windows read).
+    asked: bool,
+    /// At the last look of the queue: the PC can open it now (the desktop app's word).
+    openable: bool,
+}
+
+impl LauncherRow {
+    fn failed(&self) -> bool {
+        self.failures >= LAUNCHER_FAILURES_MAX
+    }
+
+    /// Its window was seen and is gone, less than [`LAUNCHER_REST`] ago at `now`: not opened, and
+    /// its game's vacant places are starting.
+    fn resting(&self, now: Instant) -> bool {
+        self.seen == LauncherSeen::None
+            && self
+                .last_seen
+                .is_some_and(|at| now.saturating_duration_since(at) < LAUNCHER_REST)
+    }
+}
+
+/// [`LauncherSeen`] of `launcher` in `read`. A window of the launcher's class whose program cannot
+/// be read could be the launcher's: unclear, so black (fail closed).
+fn launcher_seen(launcher: &LauncherBinding, read: &TableRead) -> (LauncherSeen, (usize, usize)) {
+    let window = launcher.window();
+    let mut matching = 0;
+    let mut titled = Vec::new();
+    for w in read
+        .windows
+        .iter()
+        .filter(|w| w.visible && window.class_matches(&w.class))
+    {
+        match fit(&window, w).1 {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => {
+                return (
+                    LauncherSeen::Unclear("a window of its class whose program cannot be read"),
+                    (matching, titled.len()),
+                )
+            }
+        }
+        matching += 1;
+        if launcher.title_is(&w.title) {
+            titled.push(Filling::of(w));
+        }
+    }
+    let seen = match (matching, titled.as_slice()) {
+        (0, _) => LauncherSeen::None,
+        (1, [one]) => LauncherSeen::One(*one),
+        (1, _) => LauncherSeen::Unclear("its one window has not the title picked"),
+        _ => LauncherSeen::Unclear("two or more windows of its program and class"),
+    };
+    (seen, (matching, titled.len()))
 }
 
 /// A game's launch, as [`WindowTable::state`] is told it per game: [`HelperLaunch`] by the game's
@@ -1608,8 +1717,8 @@ struct SlotRow {
     /// the game's exe name.
     last_pid: Option<u32>,
     last_runs: bool,
-    /// The game's claim (one slot per game): the next new window of the game goes here.
-    claimed: bool,
+    /// Identifies this vacancy so a buffered selection expires if the slot fills and closes again.
+    vacant_since: Option<Instant>,
 }
 
 impl SlotRow {
@@ -1626,10 +1735,14 @@ impl SlotRow {
 #[derive(Debug, Default)]
 struct Table {
     slots: Vec<SlotRow>,
+    /// Slots in request order, with the live sessions that asked for each one.
+    orders: Vec<(String, Vec<String>)>,
     /// When the look last applied began (read or failed): one that began before it is dropped.
     applied: Option<Instant>,
     /// The last look could not read the windows (said once). A slot capture shows nothing then.
     failing: bool,
+    /// By game position: the launcher of a game under the launcher rule, else `None`.
+    launchers: Vec<Option<LauncherRow>>,
 }
 
 /// Which window fills which slot of the game list — one table for the whole PC, so every session
@@ -1639,14 +1752,15 @@ struct Table {
 /// its handle and process are in the walk, its class the game's and its exe not shown to be
 /// another; (2) a new window — the finder's rule, exe path **and** class ([`fit`]), and no slot of
 /// an earlier game — goes to an empty slot its own process last filled (a window a game destroys
-/// and makes again returns to its slot), else to the game's claimed slot, else to its first free
+/// and makes again returns to its slot), else to the game's first ordered slot, else to its first free
 /// slot in order; a process filling a slot is no other slot's last process; new
 /// windows of one look in order of their process's start time, then [`best_match`]'s rank, then
 /// the walk's; (3) a window beyond the slots is not a place, and fills a slot freed at a later look.
 /// A slot whose id left the list is gone; one whose game's binding changed empties.
 ///
 /// Threads: nothing polls the table. It is refreshed by the places task's list read (on a blocking
-/// thread) and by the poll of a capture made for a slot (its `game-capture` thread). The windows
+/// thread), by the poll of a capture made for a slot (its `game-capture` thread) and by a still of
+/// a game place, before it is taken and before it is sent (a blocking thread). The windows
 /// are read before the lock; the lock covers only the table's own data — no Win32 call, no wait.
 #[derive(Debug, Default)]
 pub struct WindowTable {
@@ -1676,10 +1790,14 @@ impl WindowTable {
             .filter(|g| g.binding.unusable().is_none())
             .map(|g| g.binding.clone())
             .collect();
-        let read = if bindings.is_empty() {
+        let launchers: Vec<GameBinding> = games
+            .iter()
+            .filter_map(|g| g.launcher.as_ref().map(LauncherBinding::window))
+            .collect();
+        let read = if bindings.is_empty() && launchers.is_empty() {
             Ok(TableRead::default())
         } else {
-            source.windows_of(&bindings)
+            source.windows_of(&bindings, &launchers)
         };
         let mut t = lock(&self.table);
         if t.applied.is_some_and(|at| began < at) {
@@ -1719,80 +1837,200 @@ impl WindowTable {
     pub fn state(&self, slot: &str, launches: &[GameLaunch]) -> Option<SlotState> {
         let t = lock(&self.table);
         let row = t.slots.iter().find(|r| r.id == slot)?;
+        let ordered = t.orders.iter().any(|(id, _)| id == slot);
         Some(match row.seen() {
             Some(GameWindowState::Shown) => SlotState::Open,
             Some(GameWindowState::Minimized) => SlotState::Minimized,
             Some(_) => SlotState::Starting,
+            // The launcher rule: the game's launcher, and the agent's own word on its opening.
+            None if t.launcher(row.game).is_some() => {
+                let launcher = t.launcher(row.game).expect("just looked");
+                match launcher.seen {
+                    LauncherSeen::One(f) if f.state == GameWindowState::Shown => {
+                        SlotState::Launcher
+                    }
+                    LauncherSeen::One(_) => SlotState::Minimized,
+                    LauncherSeen::Unclear(_) => SlotState::Closed,
+                    LauncherSeen::None if launcher.resting(Instant::now()) => SlotState::Starting,
+                    LauncherSeen::None if launcher.failed() => SlotState::Failed,
+                    LauncherSeen::None if ordered && launcher.openable && !t.failing => {
+                        SlotState::Launching
+                    }
+                    LauncherSeen::None => SlotState::Closed,
+                }
+            }
             None => match launches.get(row.game).copied().unwrap_or_default() {
-                GameLaunch::Pending if row.claimed => SlotState::Launching,
+                GameLaunch::Pending if ordered => SlotState::Launching,
                 GameLaunch::Failed => SlotState::Failed,
                 _ => SlotState::Closed,
             },
         })
     }
 
-    /// Claim the empty `slot` for its game's next new window (a launch for it); the game's other
-    /// claim goes. False, and nothing claimed, for a slot not in the table or filled; a claim
-    /// already in force is kept, nothing said.
-    pub fn claim(&self, slot: &str) -> bool {
-        let mut t = lock(&self.table);
-        let Some((game, claimed)) = t
-            .slots
-            .iter()
-            .find(|r| r.id == slot && r.window.is_none())
-            .map(|r| (r.game, r.claimed))
-        else {
-            tracing::debug!("window table: a claim of a slot not in the table or filled refused");
-            return false;
-        };
-        if claimed {
-            return true;
-        }
-        for row in t.slots.iter_mut().filter(|r| r.game == game) {
-            row.claimed = row.id == slot;
-        }
-        tracing::debug!(
-            game,
-            "window table: a slot claimed for the game's next window"
-        );
-        true
+    /// The window the place of `slot` shows: the window filling it, else its game's launcher
+    /// window under the launcher rule ([`SlotState::Launcher`], or minimized) — handle and process.
+    /// What the game helper is asked to bring forward for it.
+    pub fn shown_window(&self, slot: &str) -> Option<(usize, u32)> {
+        let t = lock(&self.table);
+        let row = t.slots.iter().find(|r| r.id == slot)?;
+        row.window
+            .or_else(|| t.launcher_window(row))
+            .map(|w| (w.hwnd, w.pid))
     }
 
-    /// Drop game `game`'s claim. The owner of the launch calls it when the launch is no longer
-    /// pending (its window came, it failed) or the session that asked for it leaves the slot.
-    pub fn release_claim(&self, game: usize) {
-        let mut t = lock(&self.table);
-        for row in t.slots.iter_mut().filter(|r| r.game == game && r.claimed) {
-            row.claimed = false;
-            tracing::debug!(game, "window table: the game's claim released");
+    /// Every launcher's last sighting moved `by` into the past: its rest as time passes, for tests.
+    #[cfg(test)]
+    pub(crate) fn age_launchers(&self, by: Duration) {
+        for row in lock(&self.table).launchers.iter_mut().flatten() {
+            row.last_seen = row.last_seen.and_then(|at| at.checked_sub(by));
         }
+    }
+
+    /// No session under the rule is connected: every launcher's failures and wait are forgotten
+    /// (`why` says so), as the helper's launches start again for the next session.
+    pub(crate) fn rest_launchers(&self, why: &str) {
+        let mut t = lock(&self.table);
+        for (g, row) in t.launchers.iter_mut().enumerate() {
+            let Some(row) = row else { continue };
+            if row.failures > 0 || row.waiting.is_some() {
+                tracing::debug!(
+                    game = g,
+                    failures = row.failures,
+                    waiting = row.waiting.is_some(),
+                    why,
+                    "window table: the launcher's failures are forgotten"
+                );
+                (row.failures, row.waiting) = (0, None);
+            }
+            row.asked = false;
+        }
+    }
+
+    pub(crate) fn vacancy(&self, slot: &str) -> Option<Instant> {
+        lock(&self.table).vacancy(slot)
+    }
+
+    /// Update the queue and return the games and sessions that still need the helper. A game
+    /// under the launcher rule is asked of the helper only while `Table::step_launchers` opens its
+    /// launcher (`launchable`: by position, the PC can open it now).
+    pub(crate) fn orders<'a>(
+        &self,
+        requests: impl IntoIterator<Item = (&'a str, &'a str, Option<Instant>)>,
+        allowed: impl Fn(&str, &str) -> Result<usize, &'static str>,
+        launchable: &[bool],
+        now: Instant,
+    ) -> (Vec<usize>, Vec<String>) {
+        let mut t = lock(&self.table);
+        t.prune_orders(|session, slot| allowed(session, slot).err());
+        for (session, slot, expected) in requests {
+            let game = match allowed(session, slot) {
+                Ok(game) => game,
+                Err(why) => {
+                    tracing::trace!(session, slot, why, "window table: launch request refused");
+                    continue;
+                }
+            };
+            let vacancy = t.vacancy(slot);
+            if vacancy.is_none() || expected.is_some_and(|at| vacancy != Some(at)) {
+                tracing::trace!(session, slot, game, "window table: vacancy changed");
+                continue;
+            }
+            let index = t.orders.iter().position(|(id, _)| id == slot);
+            let sessions = match index {
+                Some(index) => &mut t.orders[index].1,
+                None => {
+                    t.orders.push((slot.to_string(), Vec::new()));
+                    &mut t.orders.last_mut().expect("just ordered").1
+                }
+            };
+            if !sessions.iter().any(|id| id == session) {
+                sessions.push(session.to_string());
+                tracing::debug!(session, slot, game, "window table: vacant slot ordered");
+            }
+        }
+        let mut games = Vec::new();
+        let mut sessions = Vec::new();
+        // The games with a queued place that is vacant — no window and no process of its own, by
+        // the same reading as `state` (a process still running is starting first).
+        let mut vacant = Vec::new();
+        for (slot, owners) in &t.orders {
+            if let Ok(game) = allowed(&owners[0], slot) {
+                games.push(game);
+                if t.slots.iter().any(|r| r.id == *slot && r.seen().is_none()) {
+                    vacant.push(game);
+                }
+            }
+            sessions.extend_from_slice(owners);
+        }
+        t.step_launchers(&vacant, launchable, now);
+        // A game under the launcher rule is asked of the helper only while it is being opened.
+        games.retain(|&g| t.launcher(g).is_none_or(|l| l.asked));
+        (games, sessions)
+    }
+
+    pub(crate) fn end_launches(&self, session: &str) {
+        lock(&self.table).prune_orders(|id, _| (id == session).then_some("session ended"));
     }
 
     /// What a capture of `slot` is to show, as the finder's verdict: nothing while the windows
     /// cannot be read (fail closed, as the finder), else what is seen of the slot.
+    /// An empty slot of a game under the launcher rule shows its launcher's one window, in that
+    /// window's state ([`FinderVerdict::launcher`]: input is held to it more narrowly). Never a
+    /// title.
     pub(crate) fn verdict(&self, slot: &str) -> FinderVerdict {
         let t = lock(&self.table);
         let row = t.slots.iter().find(|r| r.id == slot).filter(|_| !t.failing);
+        let launcher = row.and_then(|r| t.launcher_window(r));
+        let window = row.and_then(|r| r.window).or(launcher);
+        let resting = row
+            .and_then(|r| t.launcher(r.game))
+            .is_some_and(|l| l.resting(Instant::now()));
         FinderVerdict {
             state: row
                 .and_then(SlotRow::seen)
+                .or(launcher.map(|f| f.state))
+                .or(resting.then_some(GameWindowState::Starting))
                 .unwrap_or(GameWindowState::Absent),
-            window: row.and_then(|r| r.window).map(|f| WindowInfo {
+            window: window.map(|f| WindowInfo {
                 hwnd: f.hwnd,
                 pid: f.pid,
                 ..WindowInfo::default()
             }),
             why: String::new(),
+            launcher: launcher.is_some(),
         }
     }
 }
 
 impl Table {
+    fn vacancy(&self, slot: &str) -> Option<Instant> {
+        self.slots
+            .iter()
+            .find(|r| r.id == slot && r.seen().is_none())
+            .and_then(|r| r.vacant_since)
+    }
+
+    fn prune_orders(&mut self, reason: impl Fn(&str, &str) -> Option<&'static str>) {
+        self.orders.retain_mut(|(slot, sessions)| {
+            sessions.retain(|id| {
+                let Some(why) = reason(id, slot) else {
+                    return true;
+                };
+                tracing::debug!(id, slot, why, "window table: launch request removed");
+                false
+            });
+            !sessions.is_empty()
+        });
+    }
+
     /// The rule of [`WindowTable`] over one look.
     fn assign(&mut self, games: &[crate::game_access::ListedGame], read: &TableRead) {
         let before = std::mem::take(&mut self.slots);
         // Windows that fill a slot of an earlier game in this pass: one window, one slot.
         let mut taken: HashSet<(usize, u32)> = HashSet::new();
+        // Games a new window of which filled a slot at this look: the game came (a launcher's
+        // opening under way ends without a failure).
+        let mut came: HashSet<usize> = HashSet::new();
         for (g, game) in games.iter().enumerate() {
             let usable = game.binding.unusable().is_none();
             let exe = game.binding.exe_file_name();
@@ -1814,7 +2052,10 @@ impl Table {
                                 .any(|(p, name)| *p == pid && name.eq_ignore_ascii_case(exe))
                         }),
                         last_pid,
-                        claimed: was.is_some_and(|r| r.claimed),
+                        vacant_since: was
+                            .filter(|r| r.seen().is_none())
+                            .and_then(|r| r.vacant_since)
+                            .or(self.applied),
                     }
                 })
                 .collect();
@@ -1855,9 +2096,18 @@ impl Table {
                 let to = rows
                     .iter()
                     .position(|r| empty(r) && r.last_runs && r.last_pid == Some(w.pid))
-                    .or_else(|| rows.iter().position(|r| empty(r) && r.claimed))
-                    .or_else(|| rows.iter().position(empty));
-                let Some(row) = to.map(|i| &mut rows[i]) else {
+                    .map(|i| (i, "its own process"))
+                    .or_else(|| {
+                        let ordered = |(id, _): &(String, _)| {
+                            rows.iter().position(|r| empty(r) && r.id == *id)
+                        };
+                        self.orders
+                            .iter()
+                            .find_map(ordered)
+                            .map(|i| (i, "first order"))
+                    })
+                    .or_else(|| rows.iter().position(empty).map(|i| (i, "first free")));
+                let Some((i, why)) = to else {
                     tracing::trace!(
                         game = g,
                         hwnd = %format!("{:#x}", w.hwnd),
@@ -1866,20 +2116,21 @@ impl Table {
                     );
                     continue;
                 };
+                let row = &mut rows[i];
                 tracing::debug!(
                     game = g,
                     slot = row.n,
                     hwnd = %format!("{:#x}", w.hwnd),
                     pid = w.pid,
                     started = ?w.started,
-                    claimed = row.claimed,
-                    "window table: a slot filled (its process's own, else the claimed one, else the \
-                     first free)"
+                    why,
+                    "window table: a slot filled"
                 );
                 row.window = Some(Filling::of(w));
                 row.last_pid = Some(w.pid);
                 row.last_runs = true;
-                row.claimed = false;
+                came.insert(g);
+                self.prune_orders(|_, id| (id == row.id).then_some("slot filled"));
             }
             taken.extend(
                 rows.iter()
@@ -1895,6 +2146,195 @@ impl Table {
         for row in self.slots.iter_mut().filter(|r| r.window.is_none()) {
             if row.last_pid.is_some_and(|p| filling.contains(&p)) {
                 (row.last_pid, row.last_runs) = (None, false);
+            }
+        }
+        let slots = &self.slots;
+        self.orders.retain(|(id, _)| {
+            let present = slots.iter().any(|r| r.id == *id);
+            if !present {
+                tracing::debug!(slot = id, "window table: ordered slot left the list");
+            }
+            present
+        });
+        self.see_launchers(games, read, &came);
+    }
+
+    /// Each game's launcher under the launcher rule, as this look sees it ([`launcher_seen`]); what
+    /// a game kept from the last look — its opening's wait and failures — stays with it. A change
+    /// is said with the counts only (never a title or a path).
+    fn see_launchers(
+        &mut self,
+        games: &[crate::game_access::ListedGame],
+        read: &TableRead,
+        came: &HashSet<usize>,
+    ) {
+        let before = std::mem::take(&mut self.launchers);
+        self.launchers = games
+            .iter()
+            .enumerate()
+            .map(|(g, game)| {
+                let launcher = game.launcher.as_ref()?;
+                let key = (
+                    game.id.clone(),
+                    launcher.exe.trim().replace('/', "\\").to_lowercase(),
+                    launcher.class.trim().to_lowercase(),
+                );
+                let was = before.iter().flatten().find(|r| r.key == key);
+                let (seen, counts) = launcher_seen(launcher, read);
+                let last_seen = match seen {
+                    LauncherSeen::None => was.and_then(|r| r.last_seen),
+                    _ => Some(self.applied.unwrap_or_else(Instant::now)),
+                };
+                if was.map(|r| r.seen) != Some(seen) {
+                    let (verdict, why, window) = match seen {
+                        LauncherSeen::None => ("none", "no visible window of it", None),
+                        LauncherSeen::One(f) => ("one", f.state.as_str(), Some(f)),
+                        LauncherSeen::Unclear(why) => ("unclear", why, None),
+                    };
+                    tracing::debug!(
+                        game = g,
+                        verdict,
+                        why,
+                        windows = counts.0,
+                        titled = counts.1,
+                        hwnd = %window.map_or_else(|| "-".to_string(), |f| format!("{:#x}", f.hwnd)),
+                        pid = window.map_or(0, |f| f.pid),
+                        rest = seen == LauncherSeen::None && last_seen.is_some(),
+                        rest_s = LAUNCHER_REST.as_secs(),
+                        "window table: the game's launcher (none: its empty places may open it — \
+                         after a rest of rest_s from when it was last seen, while rest=true: they \
+                         are starting; one: they show that window; unclear: black, nothing opened)"
+                    );
+                }
+                // The game's own window came: an opening under way ends, as one that opened.
+                let game_came = came.contains(&g);
+                let waiting = was.and_then(|r| r.waiting).filter(|_| !game_came);
+                if game_came && was.is_some_and(|r| r.waiting.is_some() || r.failures > 0) {
+                    tracing::debug!(
+                        game = g,
+                        "window table: the game's window came: the launcher's opening ends, its \
+                         failures start again"
+                    );
+                }
+                Some(LauncherRow {
+                    key,
+                    seen,
+                    last_seen,
+                    waiting,
+                    failures: was.filter(|_| !game_came).map_or(0, |r| r.failures),
+                    asked: was.is_some_and(|r| r.asked),
+                    openable: was.is_some_and(|r| r.openable),
+                })
+            })
+            .collect();
+    }
+
+    fn launcher(&self, game: usize) -> Option<&LauncherRow> {
+        self.launchers.get(game).and_then(Option::as_ref)
+    }
+
+    /// The launcher window an empty slot shows: its game's one launcher window, while the slot has
+    /// no window and no process of its own.
+    fn launcher_window(&self, row: &SlotRow) -> Option<Filling> {
+        match self.launcher(row.game)?.seen {
+            LauncherSeen::One(f) if row.seen().is_none() && !self.failing => Some(f),
+            _ => None,
+        }
+    }
+
+    /// The one point of when a launcher is opened, at each look of the queue — `ordered`: the games
+    /// with a queued place that is vacant (no window, no process of its own) — and of its outcome.
+    /// Asked of the game helper while no window of its program and class is there, the PC can open
+    /// it now (`launchable`), its openings have not failed, it does not rest and the windows read.
+    /// A window of its program and class seen: it opened, the failures start again. An opening's
+    /// clock runs from its first ask, on while the place is left and comes back; none
+    /// [`LAUNCHER_OPEN_WITHIN`] after it — one failure, asked or not meanwhile, and the next
+    /// opening starts with the next ask (the PC unable to open it, or the game's own window coming,
+    /// ends an opening without one); at [`LAUNCHER_FAILURES_MAX`] it is no longer opened. While
+    /// the windows cannot be read nothing is asked and nothing counted.
+    fn step_launchers(&mut self, ordered: &[usize], launchable: &[bool], now: Instant) {
+        let failing = self.failing;
+        for (g, row) in self.launchers.iter_mut().enumerate() {
+            let Some(row) = row else { continue };
+            row.openable = launchable.get(g) == Some(&true);
+            if failing {
+                if std::mem::take(&mut row.asked) {
+                    tracing::debug!(
+                        game = g,
+                        "window table: the windows cannot be read: the launcher is not asked for \
+                         until they read again"
+                    );
+                }
+                continue;
+            }
+            if row.seen != LauncherSeen::None {
+                let since = row.waiting.take();
+                if since.is_some() || row.failures > 0 {
+                    tracing::debug!(
+                        game = g,
+                        after_ms = since
+                            .map_or(0, |at| now.saturating_duration_since(at).as_millis() as u64),
+                        failures_before = row.failures,
+                        "window table: a window of the launcher's program and class is there: \
+                         it opened, its failures start again"
+                    );
+                }
+                (row.failures, row.asked) = (0, false);
+                continue;
+            }
+            // The PC cannot open it now (the desktop app's word, not the session's): an opening
+            // under way ends, nothing counted.
+            if !row.openable && row.waiting.take().is_some() {
+                tracing::debug!(
+                    game = g,
+                    failures = row.failures,
+                    "window table: the PC cannot open the launcher now: its opening ends, nothing \
+                     counted"
+                );
+            }
+            if let Some(since) = row
+                .waiting
+                .filter(|at| now.saturating_duration_since(*at) >= LAUNCHER_OPEN_WITHIN)
+            {
+                row.waiting = None;
+                row.failures += 1;
+                tracing::info!(
+                    game = g,
+                    failures = row.failures,
+                    max = LAUNCHER_FAILURES_MAX,
+                    waited_ms = now.saturating_duration_since(since).as_millis() as u64,
+                    "window table: the launcher did not open within {} s{}",
+                    LAUNCHER_OPEN_WITHIN.as_secs(),
+                    if row.failed() {
+                        ": it is not opened again, its empty places say `failed`, until no \
+                         session under the rule is connected"
+                    } else {
+                        "; the next ask starts the next opening"
+                    }
+                );
+            }
+            // Its window went less than the rest ago: the game is starting from it, not reopened.
+            let asked = ordered.contains(&g) && row.openable && !row.failed() && !row.resting(now);
+            if asked && row.waiting.is_none() {
+                row.waiting = Some(now);
+                tracing::debug!(
+                    game = g,
+                    failures = row.failures,
+                    within_s = LAUNCHER_OPEN_WITHIN.as_secs(),
+                    "window table: the game helper is asked to open the launcher; its window is \
+                     waited for"
+                );
+            }
+            if std::mem::replace(&mut row.asked, asked) && !asked {
+                tracing::debug!(
+                    game = g,
+                    failures = row.failures,
+                    resting = row.resting(now),
+                    waiting = row.waiting.is_some(),
+                    "window table: the launcher is not asked for now (no vacant queued place, the \
+                     PC cannot open it, it failed, or it rests after its window went); an opening \
+                     under way keeps its clock"
+                );
             }
         }
     }
@@ -1928,7 +2368,9 @@ impl SlotFinder {
             tracing::debug!(
                 slot = %self.target.slot,
                 to = verdict.state.as_str(),
-                "slot window state changed"
+                launcher = verdict.launcher,
+                "slot window state changed (launcher=true: the game's launcher window is shown in \
+                 the place)"
             );
         }
         verdict
@@ -1964,6 +2406,7 @@ impl PickFinder {
             state,
             window,
             why: why.to_string(),
+            launcher: false,
         }
     }
 }
@@ -1999,6 +2442,9 @@ pub struct GameSnapshot {
     /// Another window has the front (the input side's focus watch says so): the heartbeat says
     /// `unfocused` while the window is shown.
     pub unfocused: bool,
+    /// `window` is a game's launcher shown in a place ([`WindowOf::Launcher`]): input goes to it
+    /// more narrowly ([`GameInputWindow::launcher`]).
+    pub launcher: bool,
 }
 
 impl GameSnapshot {
@@ -2010,6 +2456,7 @@ impl GameSnapshot {
             geometry: None,
             window: None,
             unfocused: false,
+            launcher: false,
         }
     }
 
@@ -2025,11 +2472,13 @@ impl GameSnapshot {
 }
 
 /// Whose window a capture shows ([`GameStatus::show_window`]): the bound game's (the finder's), a
-/// slot's, or a picked window's.
+/// slot's, a slot's game's launcher shown in its place (input held to it more narrowly), or a
+/// picked window's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowOf {
     Finder,
     Slot,
+    Launcher,
     Pick,
 }
 
@@ -2156,6 +2605,16 @@ impl GameStatus {
         if before.is_some() && of != WindowOf::Finder {
             snap.unfocused = false;
         }
+        let launcher = of == WindowOf::Launcher;
+        if std::mem::replace(&mut snap.launcher, launcher) != launcher {
+            tracing::debug!(
+                hwnd = %format!("{hwnd:#x}"),
+                pid,
+                launcher,
+                "game status: the window shown is {} (input follows)",
+                if launcher { "the game's launcher" } else { "no launcher" }
+            );
+        }
         let changed = snap.told_state() != told;
         drop(snap);
         if changed {
@@ -2264,6 +2723,7 @@ impl GameStatus {
                 hwnd,
                 pid,
                 client: g.client,
+                launcher: snap.launcher,
             })
         });
         GameScope {
@@ -3509,15 +3969,16 @@ impl Director {
     }
 
     fn poll(&mut self, now: Instant) {
-        let of = match (&self.slot, &self.pick) {
-            (Some(_), _) => WindowOf::Slot,
-            (None, Some(_)) => WindowOf::Pick,
-            (None, None) => WindowOf::Finder,
-        };
         let verdict = match (self.slot.as_mut(), self.pick.as_mut()) {
             (Some(slot), _) => slot.poll(&mut *self.source),
             (None, Some(pick)) => pick.poll(&mut *self.source),
             (None, None) => self.finder.poll(&mut *self.source),
+        };
+        let of = match (&self.slot, &self.pick) {
+            (Some(_), _) if verdict.launcher => WindowOf::Launcher,
+            (Some(_), _) => WindowOf::Slot,
+            (None, Some(_)) => WindowOf::Pick,
+            (None, None) => WindowOf::Finder,
         };
         // Shown, and whose window it is, for input (a press lands only on a window of this
         // process) — written in one step with the check that a game kind's status never takes a
@@ -4128,7 +4589,11 @@ pub(crate) mod fakes {
         fn windows(&mut self, _binding: &GameBinding) -> Result<Vec<WindowInfo>, String> {
             lock(&self.windows).clone()
         }
-        fn windows_of(&mut self, _bindings: &[GameBinding]) -> Result<TableRead, String> {
+        fn windows_of(
+            &mut self,
+            _bindings: &[GameBinding],
+            _launchers: &[GameBinding],
+        ) -> Result<TableRead, String> {
             let windows = lock(&self.windows).clone()?;
             let processes = windows
                 .iter()
@@ -5385,6 +5850,7 @@ mod tests {
                 hwnd: 0x40666,
                 pid: 6888,
                 client: rect(12, 47, 3588, 2315),
+                launcher: false,
             })
         );
         // Another window bound (a relaunch) while the old capture's geometry stands: not its pid.

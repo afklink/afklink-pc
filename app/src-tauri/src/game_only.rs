@@ -10,19 +10,18 @@
 //! session is whose is the role the server gave each viewer's binding, decided per session in
 //! `afklink_core::game_access` — never anything the viewer says.
 //!
-//! No command forgets the game: a «Сбросить» would have no use of its own — another game is chosen
-//! over the bound one, the whole screen again is the mode's switch — and all it could add is the
-//! mode on without a game, black for the viewer. The game stays bound while the mode is
-//! off. (`AgentControl::set_game_binding` still takes `None`: the core's API, not this window's.)
-//! The list's commands (`add_game`, `edit_game`) remove a game only while another one stays.
+//! The game stays bound while the mode is off. The list's `edit_game` removes any game, the only one
+//! too: the list is then empty, as on a fresh install, and with the mode on a viewer it applies to
+//! gets black frames, never the desktop — the mode is not switched off by the removal. When no game
+//! needs the game helper after a removal, the helper is removed with it.
 
 use serde::Serialize;
 use tauri::State;
 
-use afklink_core::config::{GameEdit, GamesRead, Refused};
+use afklink_core::config::{GameEdit, GameEntry, GamesRead, Refused};
 use afklink_core::game::GameBinding;
 use afklink_core::{AgentControl, Config};
-use afklink_game_helper::{check_class, check_path};
+use afklink_game_helper::{check_class, check_path, file_name};
 
 use crate::fakerinput_setup::{DriverRead, DriverState};
 use crate::game_helper::{self, GameHelper, GameLaunchDto, HelperDto};
@@ -66,12 +65,35 @@ pub struct GameEntryDto {
     name: Option<String>,
     exe_path: String,
     exe_name: String,
-    /// Its rule for a closed window: `none` or `launch`.
+    /// Its rule for a closed window: `none`, `launch` or `launcher`.
     rule: &'static str,
     windows: Vec<WindowSlotDto>,
+    /// The launcher window the owner picked, when the game can use it (whatever its rule now:
+    /// picking the rule again finds it). Never its title.
+    launcher: Option<LauncherDto>,
     /// The helper's part: its launch exe, the learned launcher offered, its failed-launch mark.
     #[serde(flatten)]
     launch: GameLaunchDto,
+}
+
+/// A game's launcher as Settings shows it: «Лаунчер: <the program that opens it>» (`steam.exe` for
+/// Steam), the full path its tooltip.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct LauncherDto {
+    path: String,
+    name: String,
+}
+
+impl LauncherDto {
+    fn of(game: &GameEntry) -> Option<Self> {
+        let launcher = game
+            .launcher_binding()
+            .filter(|l| l.unusable(game.binding()).is_none())?;
+        Some(Self {
+            name: file_name(&launcher.program).to_string(),
+            path: launcher.program.clone(),
+        })
+    }
 }
 
 /// A window of a game: its place in the viewer.
@@ -94,6 +116,7 @@ fn listed(config: &Config) -> Vec<GameEntryDto> {
             exe_path: g.binding().exe_path.clone(),
             exe_name: g.binding().shown_name().to_string(),
             rule: g.rule().as_str(),
+            launcher: LauncherDto::of(g),
             windows: g
                 .windows()
                 .iter()
@@ -110,6 +133,10 @@ fn listed(config: &Config) -> Vec<GameEntryDto> {
 /// A window the picker offers.
 #[derive(Serialize, Debug, PartialEq, Eq)]
 pub struct GameWindowDto {
+    /// The window and its process: what a launcher's pick names, read again from Windows
+    /// ([`picked_window`]).
+    hwnd: usize,
+    pid: u32,
     exe_path: String,
     exe_name: String,
     window_class: String,
@@ -156,7 +183,7 @@ pub(crate) fn dto(control: &AgentControl, helper: &GameHelper) -> GameOnlyDto {
 
 /// A refusal as the window gets it: `in_list:<id>` — the program is that game's already (the window
 /// opens its page) — or `refused`.
-fn refusal(why: Refused) -> String {
+pub(crate) fn refusal(why: Refused) -> String {
     match why {
         Refused::InList(id) => format!("in_list:{id}"),
         Refused::Other(_) => "refused".to_string(),
@@ -222,27 +249,45 @@ pub(crate) fn add_in(
 }
 
 /// Change the game with id `game` (`AgentControl::edit_game`); the rule and the launch exe are not
-/// among the changes the window can send: they run the helper's setup (`set_game_helper`,
+/// among the changes the window can send: they run the helper's setup (`set_game_rule`,
 /// `choose_game_launch`). Only saved: when the change moves what the helper's record lists,
-/// Settings asks for «Разрешить» (`game_helper::mismatch`). Refused as [`add_game`].
+/// Settings asks for «Разрешить» (`game_helper::mismatch`). A removal may remove the helper too,
+/// behind Windows' prompt (`GameHelper::remove_game`): off the window's thread, main window only.
+/// Refused as [`add_game`].
 #[tauri::command]
-pub fn edit_game(
+pub async fn edit_game(
+    window: tauri::WebviewWindow,
     control: State<'_, AgentControl>,
     helper: State<'_, GameHelper>,
     game: String,
     edit: GameEdit,
 ) -> Result<GameOnlyDto, String> {
+    game_helper::local_window(&window)?;
     let places = afklink_core::places::PLACES_ENABLED;
-    edit_in(&control, &helper, places, &game, edit)
+    let (control, helper) = ((*control).clone(), (*helper).clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        // The handle asks the main thread: off the async runtime, and only for the removal's prompt.
+        let owner = (edit == GameEdit::Remove)
+            .then(|| game_helper::owner_of(&window))
+            .flatten();
+        edit_in(&control, &helper, places, &game, edit, owner)
+    })
+    .await
+    .map_err(|e| {
+        tracing::warn!(target: SYSTEM_TARGET, "the game's change did not finish: {e}");
+        refusal(Refused::Other("not finished"))
+    })?
 }
 
-/// [`edit_game`] where places are served (`places`) or not.
+/// [`edit_game`] where places are served (`places`) or not; `owner`: the window Windows' prompt
+/// belongs to.
 pub(crate) fn edit_in(
     control: &AgentControl,
     helper: &GameHelper,
     places: bool,
     game: &str,
     edit: GameEdit,
+    owner: Option<usize>,
 ) -> Result<GameOnlyDto, String> {
     if let GameEdit::Program {
         exe_path,
@@ -261,6 +306,10 @@ pub(crate) fn edit_in(
     } else {
         tracing::info!(target: SYSTEM_TARGET, "a game is changed in Settings: {}", edit.what());
         served(places)?;
+    }
+    if edit == GameEdit::Remove {
+        helper.remove_game(game, owner).map_err(refusal)?;
+        return Ok(dto(control, helper));
     }
     control
         .edit_game(game, edit, &game_helper::programs_apart)
@@ -400,6 +449,8 @@ fn list() -> Result<Vec<GameWindowDto>, String> {
                     }
                 };
             GameWindowDto {
+                hwnd: w.hwnd,
+                pid: w.pid,
                 exe_path: w.exe_path,
                 exe_name: w.exe_name,
                 window_class: w.class,
@@ -427,6 +478,37 @@ fn list() -> Result<Vec<GameWindowDto>, String> {
 
 #[cfg(not(windows))]
 fn list() -> Result<Vec<GameWindowDto>, String> {
+    Err("windows can only be listed on Windows".into())
+}
+
+/// The window the owner picked as a game's launcher, as Windows has it now: its process, its
+/// program and class, and its title — read for this one window, kept only in the launcher binding
+/// (no `Debug` of it: never in a log line).
+pub(crate) struct PickedWindow {
+    pub(crate) pid: u32,
+    pub(crate) exe_path: String,
+    pub(crate) class: String,
+    pub(crate) title: String,
+}
+
+/// The window `hwnd` of process `pid`, as the picker lists it now (not what the window sent): a
+/// window gone, or now another process's, is none.
+#[cfg(windows)]
+pub(crate) fn picked_window(hwnd: usize, pid: u32) -> Result<PickedWindow, String> {
+    afklink_capture::game::list_windows()?
+        .into_iter()
+        .find(|w| w.hwnd == hwnd && w.pid == pid)
+        .map(|w| PickedWindow {
+            pid: w.pid,
+            exe_path: w.exe_path,
+            class: w.class,
+            title: w.title,
+        })
+        .ok_or_else(|| "the picked window is gone, or not the picker's any more".to_string())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn picked_window(_: usize, _: u32) -> Result<PickedWindow, String> {
     Err("windows can only be listed on Windows".into())
 }
 
@@ -545,10 +627,42 @@ mod tests {
             (Some("Основа"), "launch")
         );
         assert_eq!(shown[1].windows.len(), 1);
+        assert_eq!(shown[1].launcher, None);
         assert_eq!(
             shown[1].launch,
             GameLaunchDto::default(),
             "the helper's part comes after"
         );
+    }
+
+    /// A launcher is shown by the program that opens it, never by its title.
+    #[test]
+    fn a_launcher_is_shown_by_its_program_never_its_title() {
+        use afklink_core::config::LauncherBinding;
+        let dir = std::env::temp_dir().join(format!("afklink-game-only-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let mut config = Config::load_or_create_at(dir.join("config.json")).expect("a config");
+        config.set_game(Some(GameBinding::new(r"D:\Games\A\a.exe", "A")));
+        let id = config.first_game().expect("a game").id().to_string();
+        let steam = LauncherBinding {
+            exe: r"C:\Steam\bin\cef\steamwebhelper.exe".into(),
+            class: "SDL_app".into(),
+            title: "A private title".into(),
+            program: r"C:\Steam\steam.exe".into(),
+        };
+        config
+            .edit_game(&id, GameEdit::Launcher(Some(steam)))
+            .expect("picked");
+        let shown = listed(&config);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            shown[0].launcher,
+            Some(LauncherDto {
+                path: r"C:\Steam\steam.exe".into(),
+                name: "steam.exe".into(),
+            })
+        );
+        let json = serde_json::to_string(&shown[0]).expect("serialised");
+        assert!(!json.contains("private"), "{json}");
     }
 }

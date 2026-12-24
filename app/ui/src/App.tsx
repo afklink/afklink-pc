@@ -108,6 +108,8 @@ export function App() {
   // The game's page: its position and the list as its last command answered — the page renders
   // from it, and its title is the game's name.
   const [page, setPage] = useState<GamePageOpen | null>(null);
+  // A helper change of the page is waiting (Windows' prompt): the way back waits too.
+  const [pageBusy, setPageBusy] = useState(false);
   const pageGame = page?.dto.games?.[page.at];
   const [wantPairing, setWantPairing] = useState(false);
   const panel = status?.pairing_panel ?? "closed";
@@ -249,11 +251,18 @@ export function App() {
             view !== "game" ? t(SCREEN_TITLE[view]) : pageGame ? <GameName game={pageGame} /> : null
           }
           onBack={back}
+          backDisabled={view === "game" && pageBusy}
           backRef={backRef}
         >
           {view === "game" ? (
             page === null ? null : (
-              <GamePage key={page.at} open={page} onOpen={setPage} onClose={back} />
+              <GamePage
+                key={page.at}
+                open={page}
+                onOpen={setPage}
+                onClose={back}
+                onBusy={setPageBusy}
+              />
             )
           ) : (
             <ScreenBody
@@ -347,14 +356,16 @@ const SCROLLER = "relative flex flex-1 flex-col overflow-y-auto";
  * A screen behind the main view: the way back and the title in a top row of their own, the content
  * scrolling below.
  */
-function Screen({
+export function Screen({
   title,
   onBack,
+  backDisabled = false,
   backRef,
   children,
 }: {
   title: ReactNode;
   onBack: () => void;
+  backDisabled?: boolean;
   backRef: RefObject<HTMLButtonElement | null>;
   children: ReactNode;
 }) {
@@ -366,6 +377,7 @@ function Screen({
           ref={backRef}
           variant="ghost"
           size="icon"
+          disabled={backDisabled}
           onClick={onBack}
           aria-label={t("common.back")}
           title={t("common.back")}

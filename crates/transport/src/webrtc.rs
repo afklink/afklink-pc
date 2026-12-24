@@ -1359,12 +1359,14 @@ pub const QUEUE_RESUME_MS: u32 = 150;
 /// timeout produced nothing, so the burst also stops the moment a call yields no packet.
 const BURST_PER_TURN: u32 = 32;
 
-/// How long delta frames may be held for a keyframe before it is asked for again.
+/// How long a broken chain waits for a keyframe before it is asked for again
+/// ([`RefChain::ask_due`]).
 ///
 /// The encoder answers a request on the next frame it encodes (`afklink_encode`, `pending_keyframe`
 /// survives until then), and between the request and that frame there are at most the two frames
-/// of the media channel and one being encoded — about 50 ms at 60 fps, 100 at 30. Held deltas half
-/// a second after asking mean the request itself was lost (the event queue refused it) or its
+/// of the media channel and one being encoded — about 50 ms at 60 fps, 100 at 30; on a still
+/// screen, the encode loop's wait for a frame (100 ms). A chain still broken half a second after
+/// asking means the request itself was lost (the event queue refused it) or its
 /// keyframe was discarded in its turn, and waiting longer is only a longer freeze.
 const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
 
@@ -1397,6 +1399,7 @@ impl ChainBreak {
 /// A broken chain: since when, why, and what has been done about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Broken {
+    /// The latest loss: whether a keyframe could be sent now ([`ChainBreak::NoVideo`]: it could not).
     why: ChainBreak,
     since: Instant,
     /// Encoded frames lost to the drop itself (the breaker's discards, the unsent ones).
@@ -1413,9 +1416,8 @@ struct Broken {
 enum Gate {
     /// Write it: the chain is whole, or this is a keyframe, which makes it whole again.
     Write,
-    /// Withhold it: a delta frame whose reference the viewer never got. `ask` when a keyframe
-    /// request goes out with it — the first held frame, then every [`KEYFRAME_RETRY`].
-    Hold { ask: bool },
+    /// Withhold it: a delta frame whose reference the viewer never got.
+    Hold,
 }
 
 /// Whether the viewer's decoder holds every reference the next frame needs.
@@ -1427,7 +1429,8 @@ enum Gate {
 /// in this file calls [`Self::lost`]: the breaker's discards, frames encoded before the connection
 /// was up, frames the negotiation gave no way to send, and frames str0m's writer refused. From then
 /// until a keyframe is written, delta frames are held rather than sent — each one references a
-/// picture the decoder does not have — and a keyframe is asked for.
+/// picture the decoder does not have — and a keyframe is asked for, by the peer loop and not with a
+/// frame ([`Self::ask_due`]): a still screen brings no frame to ask with.
 ///
 /// Held rather than sent because sending them buys nothing on any viewer: a decoder that conceals
 /// shows artefacts for the frames before the keyframe arrives, and one that does not — WebKit on
@@ -1447,6 +1450,7 @@ impl RefChain {
     fn lost(&mut self, why: ChainBreak, now: Instant) -> bool {
         match self.broken.as_mut() {
             Some(b) => {
+                b.why = why;
                 b.lost = b.lost.saturating_add(1);
                 false
             }
@@ -1468,17 +1472,25 @@ impl RefChain {
         self.broken
     }
 
-    /// A keyframe was asked for outside [`Self::admit`] — on `Connected`, before any frame of the
-    /// connection has been offered. Retries count from here.
-    fn asked(&mut self, now: Instant) {
-        if let Some(b) = self.broken.as_mut() {
-            b.asked_at = Some(now);
-            b.asks = b.asks.saturating_add(1);
+    /// Whether a connected peer asks for a keyframe now, `queue_ms` behind: the chain is broken, a
+    /// keyframe could be sent (not [`ChainBreak::NoVideo`]) and would not be discarded (the breaker
+    /// lets go at [`QUEUE_RESUME_MS`]), and none was asked for within [`KEYFRAME_RETRY`]. Counted as
+    /// asked.
+    fn ask_due(&mut self, queue_ms: u32, now: Instant) -> Option<Broken> {
+        let b = self.broken.as_mut()?;
+        let waited = b
+            .asked_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= KEYFRAME_RETRY);
+        if b.why == ChainBreak::NoVideo || queue_ms > QUEUE_RESUME_MS || !waited {
+            return None;
         }
+        b.asked_at = Some(now);
+        b.asks = b.asks.saturating_add(1);
+        Some(*b)
     }
 
     /// The gate, for a frame about to be written.
-    fn admit(&mut self, keyframe: bool, now: Instant) -> Gate {
+    fn admit(&mut self, keyframe: bool) -> Gate {
         let Some(b) = self.broken.as_mut() else {
             return Gate::Write;
         };
@@ -1487,14 +1499,7 @@ impl RefChain {
             return Gate::Write;
         }
         b.held = b.held.saturating_add(1);
-        let ask = b
-            .asked_at
-            .is_none_or(|at| now.saturating_duration_since(at) >= KEYFRAME_RETRY);
-        if ask {
-            b.asked_at = Some(now);
-            b.asks = b.asks.saturating_add(1);
-        }
-        Gate::Hold { ask }
+        Gate::Hold
     }
 
     /// A frame reached str0m. A keyframe repairs the chain; returns the episode it ended, if any.
@@ -3439,6 +3444,14 @@ impl PeerLoop {
             }
 
             let now = Instant::now();
+            // The one place a broken chain asks for its keyframe, frame or no frame. Needs no wake of
+            // its own: str0m's one-second stats timer turns this loop however still the screen is.
+            if self.connected {
+                let queue_ms = self.queue_age.load(Ordering::Relaxed);
+                if let Some(b) = self.chain.ask_due(queue_ms, now) {
+                    self.request_keyframe(b, now);
+                }
+            }
             self.watch_dtls(now);
             self.publish_path_if_due(now);
             // str0m sending to a pair the viewer does not answer on, while the viewer is elsewhere:
@@ -5459,15 +5472,8 @@ impl PeerLoop {
                     tracing::debug!("the orchestrator is gone; connection not reported");
                 }
                 // The encoder started with the answer, so its opening IDR — and every frame since —
-                // was made before there was anywhere to send it. The frames arriving from here
-                // reference that IDR; ask for a keyframe now rather than on the first of them, so
-                // the viewer's first picture is not a round trip of undecodable deltas away.
-                if let Some(b) = self.chain.broken() {
-                    let now = Instant::now();
-                    self.chain.asked(now);
-                    let asked = self.chain.broken().unwrap_or(b);
-                    self.request_keyframe(asked, now);
-                }
+                // was made before there was anywhere to send it. The keyframe that needs is asked
+                // for in this same turn of the loop (`RefChain::ask_due`).
             }
             // Not the end of the session any more: a lost path opens the grace window. See
             // `on_ice_state` and `ICE_GRACE`.
@@ -6457,8 +6463,8 @@ impl PeerLoop {
 
     /// Ask the encoder for a keyframe on this peer's own account: the reference chain is broken.
     ///
-    /// `try_send`, because this runs inside `write_media`, which cannot wait. A refusal is retried
-    /// by [`RefChain::admit`] after [`KEYFRAME_RETRY`], and the viewer's own PLI, where it has one,
+    /// `try_send`, because the peer loop cannot wait on the event queue. A refusal is retried
+    /// by [`RefChain::ask_due`] after [`KEYFRAME_RETRY`], and the viewer's own PLI, where it has one,
     /// is the other way back.
     fn request_keyframe(&mut self, b: Broken, now: Instant) {
         match self
@@ -6466,7 +6472,13 @@ impl PeerLoop {
             .try_send(PeerEvent::KeyframeRequest(KeyframeAsk::ChainBroken))
         {
             Ok(()) => {
-                self.keyframe_request_refused = false;
+                let was_refused = std::mem::take(&mut self.keyframe_request_refused);
+                // Asked up to twice a second for as long as nothing is encoded (a page hidden, a
+                // capture with no frame yet): the first two said, then one in twenty.
+                if b.asks > 2 && !b.asks.is_multiple_of(20) && !was_refused {
+                    tracing::trace!(asks = b.asks, "keyframe asked for again");
+                    return;
+                }
                 tracing::debug!(
                     why = b.why.as_str(),
                     lost = b.lost,
@@ -6489,8 +6501,8 @@ impl PeerLoop {
                         error = %e,
                         why = b.why.as_str(),
                         held = b.held,
-                        "keyframe request refused by the event queue; retried in {} ms while delta \
-                         frames are held",
+                        "keyframe request refused by the event queue; retried in {} ms while the \
+                         chain is broken",
                         KEYFRAME_RETRY.as_millis()
                     );
                 }
@@ -6700,21 +6712,17 @@ impl PeerLoop {
             }
         }
 
-        match self.chain.admit(sample.is_keyframe, now) {
+        match self.chain.admit(sample.is_keyframe) {
             Gate::Write => {}
-            Gate::Hold { ask } => {
+            Gate::Hold => {
                 // Counted with the discards: an encoded frame the viewer does not get.
                 self.discarded.fetch_add(1, Ordering::Relaxed);
                 if let Some(b) = self.chain.broken() {
-                    if ask {
-                        self.request_keyframe(b, now);
-                    } else {
-                        tracing::trace!(
-                            why = b.why.as_str(),
-                            held = b.held,
-                            "delta frame held: it references a frame the viewer never got"
-                        );
-                    }
+                    tracing::trace!(
+                        why = b.why.as_str(),
+                        held = b.held,
+                        "delta frame held: it references a frame the viewer never got"
+                    );
                 }
                 return;
             }
@@ -7438,24 +7446,24 @@ mod tests {
         // .979 queue 0 -> resume, however few were discarded.
         assert_eq!(b.admit(0), Shed::Resumed { discarded: 2 });
 
-        // The resuming frame is a delta: held, and a keyframe asked for with it.
-        assert_eq!(chain.admit(false, at(200)), Gate::Hold { ask: true });
+        // The resuming frame is a delta: held, and a keyframe asked for.
+        assert_eq!(chain.admit(false), Gate::Hold);
+        assert!(chain.ask_due(0, at(200)).is_some());
         // The next ones before the retry interval are held without asking again.
-        assert_eq!(chain.admit(false, at(217)), Gate::Hold { ask: false });
-        assert_eq!(chain.admit(false, at(233)), Gate::Hold { ask: false });
+        for ms in [217, 233] {
+            assert_eq!(chain.admit(false), Gate::Hold);
+            assert_eq!(chain.ask_due(0, at(ms)), None);
+        }
         // The keyframe goes, and once written the chain is whole.
-        assert_eq!(chain.admit(true, at(250)), Gate::Write);
+        assert_eq!(chain.admit(true), Gate::Write);
         let ended = chain.written(true).expect("the keyframe ends the episode");
         assert_eq!(
             (ended.why, ended.lost, ended.held, ended.asks),
             (ChainBreak::Breaker, 2, 3, 1)
         );
-        assert_eq!(
-            chain.admit(false, at(267)),
-            Gate::Write,
-            "deltas flow again"
-        );
+        assert_eq!(chain.admit(false), Gate::Write, "deltas flow again");
         assert_eq!(chain.written(false), None);
+        assert_eq!(chain.ask_due(0, at(5_000)), None, "nothing to ask for");
     }
 
     #[test]
@@ -7463,19 +7471,47 @@ mod tests {
         let t0 = Instant::now();
         let mut chain = RefChain::default();
         chain.lost(ChainBreak::BeforeConnect, t0);
-        // Asked on `Connected`, before any frame of the connection was offered.
-        chain.asked(t0);
+        // On `Connected`, before any frame of the connection was offered.
+        assert!(chain.ask_due(0, t0).is_some());
         assert_eq!(
-            chain.admit(false, t0 + Duration::from_millis(30)),
-            Gate::Hold { ask: false },
+            chain.ask_due(0, t0 + Duration::from_millis(30)),
+            None,
             "the request on Connected covers the first deltas"
         );
-        assert_eq!(
-            chain.admit(false, t0 + KEYFRAME_RETRY),
-            Gate::Hold { ask: true },
-            "half a second of held deltas means the request was lost: ask again"
+        assert!(
+            chain.ask_due(0, t0 + KEYFRAME_RETRY).is_some(),
+            "half a second without one means the request was lost: ask again"
         );
         assert_eq!(chain.broken().map(|b| b.asks), Some(2));
+    }
+
+    /// The breaker discarded a frame and none follows: nothing is asked for while a keyframe would be
+    /// discarded too, then once.
+    #[test]
+    fn a_discarded_frame_asks_for_a_keyframe_once_the_queue_drained() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut chain = RefChain::default();
+        chain.lost(ChainBreak::Breaker, t0);
+        for (queue, ms) in [(1_031, 0), (900, 600), (QUEUE_RESUME_MS + 1, 1_200)] {
+            assert_eq!(chain.ask_due(queue, at(ms)), None, "{queue} ms queued");
+        }
+        assert_eq!(
+            chain.ask_due(QUEUE_RESUME_MS, at(1_300)).map(|b| b.asks),
+            Some(1)
+        );
+        assert_eq!(chain.ask_due(0, at(1_400)), None, "once");
+    }
+
+    /// A peer that cannot send H.264 asks for no keyframe, though its chain broke before that was
+    /// known.
+    #[test]
+    fn a_peer_with_no_way_to_send_video_asks_for_no_keyframe() {
+        let t0 = Instant::now();
+        let mut chain = RefChain::default();
+        chain.lost(ChainBreak::BeforeConnect, t0);
+        chain.lost(ChainBreak::NoVideo, t0);
+        assert_eq!(chain.ask_due(0, t0 + KEYFRAME_RETRY), None);
     }
 
     #[test]
@@ -7483,7 +7519,7 @@ mod tests {
         let t0 = Instant::now();
         let mut chain = RefChain::default();
         assert_eq!(
-            chain.admit(true, t0),
+            chain.admit(true),
             Gate::Write,
             "a whole chain gates nothing"
         );
@@ -7496,12 +7532,13 @@ mod tests {
         // A delta the writer refused breaks it.
         assert!(chain.lost(ChainBreak::WriteError, t0));
         // The keyframe passes the gate, but its write fails too: still broken.
-        assert_eq!(chain.admit(true, t0), Gate::Write);
+        assert_eq!(chain.admit(true), Gate::Write);
         assert!(!chain.lost(ChainBreak::WriteError, t0));
         assert!(chain.broken().is_some());
-        assert_eq!(chain.admit(false, t0), Gate::Hold { ask: true });
+        assert_eq!(chain.admit(false), Gate::Hold);
+        assert!(chain.ask_due(0, t0).is_some());
         // The next keyframe is written: whole again.
-        assert_eq!(chain.admit(true, t0), Gate::Write);
+        assert_eq!(chain.admit(true), Gate::Write);
         let ended = chain.written(true).expect("repaired");
         assert_eq!(
             (ended.why, ended.lost, ended.held),
@@ -11121,11 +11158,36 @@ mod tests {
             .iter()
             .position(|e| matches!(e, PeerEvent::Connected))
             .expect("connected first");
-        assert_eq!(
-            connected_at,
-            seen.len() - 2,
+        // In the same turn of the loop: only the rest of that turn's drain comes between.
+        assert!(
+            seen[connected_at + 1..seen.len() - 1]
+                .iter()
+                .all(|e| matches!(e, PeerEvent::BitrateEstimate { .. })),
             "the request follows Connected at once: {seen:?}"
         );
+
+        // The screen is still: not one more frame. The request is made again all the same, until a
+        // keyframe is sent, and then no more.
+        let keyframe_asked =
+            |e: &PeerEvent| matches!(e, PeerEvent::KeyframeRequest(KeyframeAsk::ChainBroken));
+        let seen = pump_until(&mut viewer, &mut peer.events, S(3), keyframe_asked).await;
+        assert!(seen.last().is_some_and(keyframe_asked), "{seen:?}");
+        let data = vec![0, 0, 0, 1, 0x65, 0x88, 0x84];
+        peer.queued_media_bytes
+            .fetch_add(u32::try_from(data.len()).expect("small"), Ordering::Relaxed);
+        peer.media_tx
+            .send(MediaSample {
+                data,
+                is_keyframe: true,
+                timestamp_ms: 900,
+                qp: None,
+            })
+            .await
+            .expect("media");
+        // A request already under way when the keyframe was written may still come.
+        pump_for(&mut viewer, &mut peer.events, Duration::from_millis(100)).await;
+        let seen = pump_for(&mut viewer, &mut peer.events, S(2)).await;
+        assert!(!seen.iter().any(keyframe_asked), "{seen:?}");
         peer.closer.close();
     }
 

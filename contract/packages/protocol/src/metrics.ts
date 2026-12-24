@@ -348,6 +348,38 @@ export type ConnectStage = (typeof CONNECT_STAGES)[number];
  * (`cancel`), or it failed (`fail`, with `fail_stage`).
  */
 export const CONNECT_OUTCOMES = ["ok", "cancel", "fail"] as const;
+
+/**
+ * How far the viewer got signing its offer with the device's key (`connect_attempt.signing`):
+ *
+ *   signed       the full proof went: the signature, the key card and the bases
+ *   signed_bare  the signature alone, without the key card and the bases
+ *   no_key       this client has no key to sign with: its storage answered with none, there is no
+ *                storage or no account, or a lost key's recovery waits for the viewer to end
+ *   failed       the key's code did not load, the stored key could not be read (storage failed or timed
+ *                out, a damaged record), or signing was rejected
+ *   late_*       the time to sign ran out at that step: `start` — the key's code or its start, `key` —
+ *                reading the key from storage, `hold` — waiting for a lost key's recovery (either also
+ *                the short wait, up to 1 s, for the PC statuses after the key is read), `sign` — the
+ *                signature itself
+ *
+ * Absent: nothing to sign (no nonce came), or no session was created. Never a key, never an error's text.
+ */
+export const CONNECT_SIGNINGS = [
+  "signed",
+  "signed_bare",
+  "no_key",
+  "failed",
+  "late_start",
+  "late_key",
+  "late_hold",
+  "late_sign",
+] as const;
+export type ConnectSigning = (typeof CONNECT_SIGNINGS)[number];
+
+/** Where «Подключить все» was pressed: the list of PCs, or the bot's button. */
+export const CONNECT_ALL_FROM = ["list", "bot"] as const;
+export type ConnectAllFrom = (typeof CONNECT_ALL_FROM)[number];
 export type ConnectOutcome = (typeof CONNECT_OUTCOMES)[number];
 
 /**
@@ -453,6 +485,8 @@ export const PC_SETTING_KEYS = [
   "game_only",
   "game_only_for_guests",
   "game_helper",
+  /** Whether some game of the owner's list has the rule «Открывать лаунчер» (a boolean). */
+  "game_launcher",
   "autostart",
   "auto_update",
   "log_level",
@@ -619,3 +653,16 @@ export const RATING_LIMITS = {
  * this pause does not hide it. The device keeps only the time of its last skipped `exit`.
  */
 export const RATING_SKIP_PAUSE_MS = 24 * 3_600_000;
+
+/* --- confirming this device ---------------------------------------------------------------- */
+
+/**
+ * `POST` target of «Подтвердить устройство» pressed on a refused session's card
+ * (`keyConfirmPressedSchema`, `metrics-wire.ts`), signed in as every viewer route, `fetch` with
+ * `keepalive`: the refused session's id alone. `204` when taken, a repeat for the session too; a
+ * session that is not this account's, `404 unknown_session` and nothing written; past the account's
+ * attempts budget, `429 rate_limited`. The page only logs the answer (a server older than the path
+ * answers `404`). Whether the device was then confirmed is the PC's word: a later session it accepted
+ * with `summary.key_verdict` `signed`.
+ */
+export const VIEWER_KEY_CONFIRM_PATH = "/api/viewer/key-confirm";

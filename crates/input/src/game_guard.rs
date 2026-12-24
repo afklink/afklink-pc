@@ -45,6 +45,16 @@
 //! - **Alt+F4 passes, for everyone** — owner and guest, in every mode. It may close the game; it is
 //!   also how a stuck window is closed. Each one let through is logged at `debug`.
 //! - **Text goes by the driver's typing**: the game's chat hears only HID keys.
+//! - **A game's launcher shown in a place is narrower** ([`GameInputWindow::launcher`],
+//!   game-only-list §6.2): a press or the wheel only when the top-level window under the point is
+//!   the launcher's window itself, of its process — a dropdown or a dialog of its process is
+//!   another top-level window and takes nothing; keys and text only while one read of the
+//!   window's GUI thread (`GetGUIThreadInfo`) shows no menu, system-menu, popup-menu, move or size
+//!   mode and the keyboard focus inside the window; F12, Ctrl+Shift+I/J/C and Alt+Space are
+//!   blocked as the escape keys are ([`launcher_escape`]; Alt+F4 still passes).
+//! - **Another window in front of the same place releases everything**: a look that goes from one
+//!   window having the front to another (a launcher's to the game's, or a relaunch) releases what
+//!   was held, as losing the front does.
 //!
 //! Outside game-only mode the guard only routes text: to the driver's typing when the foreground
 //! window runs elevated and the agent does not (UIPI blocks `SendInput`'s Unicode) and the driver is
@@ -138,6 +148,34 @@ fn on_game(at: &WindowAt, game_pid: u32) -> bool {
     at.pid == game_pid || at.root_pid == game_pid
 }
 
+/// Where a press (or the wheel) may land in `window`: by the press rule ([`on_game`]); a launcher's
+/// window only inside itself — its top-level window is the launcher's, of its process — never
+/// another top-level window of its process (a dropdown, a dialog).
+fn lands_in(at: &WindowAt, window: &GameInputWindow) -> bool {
+    if window.launcher {
+        at.root == window.hwnd && at.root_pid == window.pid
+    } else {
+        on_game(at, window.pid)
+    }
+}
+
+/// What of the viewer's a launcher's window did not take ([`GameGuard::launcher_drop`]).
+#[derive(Clone, Copy, Debug)]
+enum LauncherDrop {
+    Key,
+    Wheel,
+    Press,
+}
+
+/// What a window's GUI thread is doing (`GetGUIThreadInfo`), for keys into a launcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuiThread {
+    /// The mode the thread is in, if any: `menu`, `system menu`, `popup menu`, `move or size`.
+    pub(crate) mode: Option<&'static str>,
+    /// The top-level window of the thread's keyboard focus (`GetAncestor(GA_ROOT)`); 0 for none.
+    pub(crate) focus_root: usize,
+}
+
 /// What the guard reads of the PC — behind a trait, so the tests drive a fake one.
 pub(crate) trait GuardHost {
     /// `GetForegroundWindow`: 0 for none.
@@ -164,6 +202,9 @@ pub(crate) trait GuardHost {
     /// Mouse buttons held down on either path, from the paths' own books (nothing read from
     /// Windows): for the transition line.
     fn held_buttons(&mut self) -> u32;
+    /// `GetGUIThreadInfo` of the thread that owns `window`: its menu or move-size mode and where its
+    /// keyboard focus is. `Err` when it cannot be read.
+    fn gui_thread(&mut self, window: usize) -> Result<GuiThread, String>;
 }
 
 /// Where a key message came from in the viewer (`k.src`); `None` for any other message.
@@ -202,6 +243,52 @@ fn escape(code: &str, held: &BTreeSet<String>, blocked: &BTreeSet<String>) -> Op
         "AltLeft" | "AltRight" if down(&["Escape"]) => Some("Alt+Esc"),
         "ControlLeft" | "ControlRight" if down(&["Escape"]) => Some("Ctrl+Esc"),
         _ => None,
+    }
+}
+
+/// The keys a launcher on a built-in browser opens its developer tools or its system menu with —
+/// running code, or a menu the viewer cannot see — by name and the key groups that make them.
+const LAUNCHER_COMBOS: &[(&str, &[&[&str]])] = &[
+    ("F12", &[&["F12"]]),
+    ("Ctrl+Shift+I", &[&CTRL, &SHIFT, &["KeyI"]]),
+    ("Ctrl+Shift+J", &[&CTRL, &SHIFT, &["KeyJ"]]),
+    ("Ctrl+Shift+C", &[&CTRL, &SHIFT, &["KeyC"]]),
+    ("Alt+Space", &[&ALT, &["Space"]]),
+];
+
+/// [`escape`] for a launcher's window: those, and the keys of [`LAUNCHER_COMBOS`] — whichever key of
+/// a combination comes second is the one blocked, F12 with any modifiers. Alt+F4 still passes.
+fn launcher_escape(
+    code: &str,
+    held: &BTreeSet<String>,
+    blocked: &BTreeSet<String>,
+) -> Option<&'static str> {
+    escape(code, held, blocked).or_else(|| {
+        LAUNCHER_COMBOS
+            .iter()
+            .find(|(_, groups)| {
+                groups.iter().any(|g| g.contains(&code))
+                    && groups
+                        .iter()
+                        .all(|g| g.contains(&code) || g.iter().any(|c| held.contains(*c)))
+            })
+            .map(|(name, _)| *name)
+    })
+}
+
+/// Why a key or text may not go into a launcher's window now (`gui`: its GUI thread, read once for
+/// the event): a menu or move-size mode, or the keyboard focus outside the window; `None` when it
+/// may.
+fn launcher_keys_held(window: &GameInputWindow, gui: &Result<GuiThread, String>) -> Option<String> {
+    match gui {
+        Err(e) => Some(format!("its GUI thread cannot be read ({e})")),
+        Ok(GuiThread {
+            mode: Some(mode), ..
+        }) => Some(format!("it is in {mode} mode")),
+        Ok(GuiThread { focus_root, .. }) if *focus_root != window.hwnd => Some(format!(
+            "the keyboard focus is outside it (in top-level {focus_root:#x})"
+        )),
+        Ok(_) => None,
     }
 }
 
@@ -618,6 +705,9 @@ impl GameGuard {
             (_, Look::Desktop) | (None, _) => false,
             (Some(Look::Desktop), _) => true,
             (Some(Look::Focused { .. }), Look::Away { .. } | Look::NotShown { .. }) => true,
+            // Another window has the front for the place now (a launcher's, then the game's): what
+            // was held was the other window's.
+            (Some(Look::Focused { game: a }), Look::Focused { game: b }) => a != b,
             _ => false,
         };
         // What is down through us at this moment, before the release forgets it: `released` alone
@@ -636,6 +726,9 @@ impl GameGuard {
         let stops = match (before, next) {
             (Some(Look::Focused { .. }), Look::Away { .. }) => {
                 Some("the game's window lost the front")
+            }
+            (Some(Look::Focused { .. }), Look::Focused { .. }) => {
+                Some("another window has the front for the place (a launcher's, the game's)")
             }
             (Some(Look::Focused { .. } | Look::Away { .. }), Look::NotShown { .. }) => {
                 Some("the game's window is no longer shown (gone, minimized or not captured)")
@@ -951,9 +1044,31 @@ impl GameGuard {
         host: &mut dyn GuardHost,
         now: Instant,
     ) -> Option<InputMessage> {
+        let keys_held = |host: &mut dyn GuardHost| {
+            window
+                .launcher
+                .then(|| launcher_keys_held(&window, &host.gui_thread(window.hwnd)))
+                .flatten()
+        };
+        match event {
+            // A launcher's window takes keys and text only out of any menu, with its focus inside.
+            InputMessage::Key { .. } | InputMessage::Text { .. } => {
+                if let Some(why) = keys_held(host) {
+                    self.launcher_drop(LauncherDrop::Key, &why, now);
+                    return None;
+                }
+            }
+            InputMessage::Wheel { .. } if window.launcher => {
+                if let Some(why) = self.launcher_point_off(&window, host) {
+                    self.launcher_drop(LauncherDrop::Wheel, &why, now);
+                    return None;
+                }
+            }
+            _ => {}
+        }
         match event {
             // A key going down (`d: 0` was taken as a release above).
-            InputMessage::Key { code, .. } => self.game_key_down(code, event, now),
+            InputMessage::Key { code, .. } => self.game_key_down(code, event, window, now),
             InputMessage::Combo { name } => {
                 self.stats.since.get_or_insert(now);
                 self.stats.keys_blocked += 1;
@@ -1013,11 +1128,19 @@ impl GameGuard {
             let at = host
                 .window_at(px, py)
                 .map_err(|e| format!("the window at {px},{py} cannot be read ({e})"))?;
-            if !on_game(&at, window.pid) {
+            if !lands_in(&at, &window) {
                 return Err(format!(
                     "under {px},{py} is window {:#x} (top-level {:#x}, pid {}), not the game's \
-                     (pid {})",
-                    at.hwnd, at.root, at.root_pid, window.pid
+                     (pid {}){}",
+                    at.hwnd,
+                    at.root,
+                    at.root_pid,
+                    window.pid,
+                    if window.launcher {
+                        ": not the launcher's own window"
+                    } else {
+                        ""
+                    }
                 ));
             }
             Ok((
@@ -1064,10 +1187,59 @@ impl GameGuard {
         }
     }
 
+    /// An event the launcher's window may not take now (`why`, never the key): dropped, counted,
+    /// said line-gated.
+    fn launcher_drop(&mut self, kind: LauncherDrop, why: &str, now: Instant) {
+        self.stats.since.get_or_insert(now);
+        let (count, what) = match kind {
+            LauncherDrop::Key => (
+                &mut self.stats.keys_dropped,
+                "key or text: the launcher's window takes them only out of any menu, with its \
+                 keyboard focus inside it",
+            ),
+            LauncherDrop::Wheel => (
+                &mut self.stats.other_dropped,
+                "wheel: not over the launcher's own window",
+            ),
+            LauncherDrop::Press => (
+                &mut self.stats.presses_off_game,
+                "press: another window of the launcher's process (a dropdown, a dialog) is \
+                 there, not the launcher's own window",
+            ),
+        };
+        *count += 1;
+        if self.lines.admit(now, "launcher input dropped") {
+            tracing::debug!(%why, "game input: launcher {what}; dropped");
+        } else {
+            tracing::trace!(what, "game input: launcher input dropped");
+        }
+    }
+
+    /// Why the point a press or the wheel lands on now is not the launcher's own window
+    /// ([`lands_in`]); `None` when it is.
+    fn launcher_point_off(
+        &mut self,
+        window: &GameInputWindow,
+        host: &mut dyn GuardHost,
+    ) -> Option<String> {
+        let Some((px, py)) = host.press_target() else {
+            return Some("the cursor is unreadable".to_owned());
+        };
+        match host.window_at(px, py) {
+            Ok(at) if lands_in(&at, window) => None,
+            Ok(at) => Some(format!(
+                "under {px},{py} is top-level {:#x} of pid {}, not the launcher's {:#x} of pid {}",
+                at.root, at.root_pid, window.hwnd, window.pid
+            )),
+            Err(e) => Some(format!("the window under {px},{py} cannot be read ({e})")),
+        }
+    }
+
     fn game_key_down(
         &mut self,
         code: &String,
         event: &InputMessage,
+        window: GameInputWindow,
         now: Instant,
     ) -> Option<InputMessage> {
         if self.held.contains(code) {
@@ -1088,7 +1260,13 @@ impl GameGuard {
             );
             return None;
         }
-        if let Some(combo) = escape(code, &self.held, &self.blocked) {
+        type Escape = fn(&str, &BTreeSet<String>, &BTreeSet<String>) -> Option<&'static str>;
+        let escapes: Escape = if window.launcher {
+            launcher_escape
+        } else {
+            escape
+        };
+        if let Some(combo) = escapes(code, &self.held, &self.blocked) {
             self.stats.since.get_or_insert(now);
             self.stats.keys_blocked += 1;
             // Past the cap the press is still blocked, only not booked: its release then passes,
@@ -1154,7 +1332,7 @@ impl GameGuard {
             return None;
         };
         match host.window_at(px, py) {
-            Ok(at) if on_game(&at, window.pid) => {
+            Ok(at) if lands_in(&at, &window) => {
                 tracing::trace!(button, px, py, "game input: press onto the game's window");
                 if let Some((root, pid)) = self.covered.take() {
                     tracing::debug!(
@@ -1168,6 +1346,16 @@ impl GameGuard {
                     );
                 }
                 Some(event.clone())
+            }
+            // A launcher's other top-level window of its own process — a dropdown, a dialog, which
+            // the picture does not show: the press goes nowhere; nothing is covered.
+            Ok(at) if window.launcher && on_game(&at, window.pid) => {
+                let why = format!(
+                    "button {button} at {px},{py}: top-level {:#x}, the launcher's {:#x} (pid {})",
+                    at.root, window.hwnd, window.pid
+                );
+                self.launcher_drop(LauncherDrop::Press, &why, now);
+                None
             }
             Ok(at) => {
                 self.stats.since.get_or_insert(now);

@@ -26,9 +26,13 @@
 //!   switch began — between two slots too. The start place (rule 4): a screen session's primary; a
 //!   game session's first slot whose window is open, else its first slot, else black. A change of
 //!   kind, and an active place left out of the offer, move the session there.
+//! - stills (rule 11) — what one may be taken of ([`PlacesCell::still_target`], the ONE rule, beside
+//!   `capture_target`): a place of `offered` only, resolved as the session's own capture resolves
+//!   it; `pl.st` only where the session answers them ([`PlacesCell::with_stills`],
+//!   `crate::stills`).
 //! - `armed` — whether the session counts for the closed-window rule: armed by an accepted select,
-//!   or [`START_RULE_GRACE`] after `input` opened, nothing else; its armed place is the one it is on
-//!   or switching to ([`PlacesCell::armed_slot`], read by
+//!   or [`START_RULE_GRACE`] after `input` opened unless the viewer agreed to offer the choice;
+//!   its armed place is the one it is on or switching to ([`PlacesCell::armed_slot`], read by
 //!   `crate::game_access::GameAccess::helper_sessions`).
 //! - `switch` — none, **selected** (`s = Some`: a `pls` accepted) or **implicit** (`s = None`: the
 //!   active monitor gone, another primary, places off while another monitor was active). One
@@ -89,7 +93,7 @@ use tokio::sync::{mpsc, Notify};
 use crate::config::GAMES_MAX;
 use crate::game::{
     CaptureModeCell, GameLaunch, GameStatus, HelperLaunch, OtherWindow, OtherWindows, ScreenRect,
-    SlotState, SlotTarget, WindowTable,
+    SlotState, SlotTarget, WindowSource, WindowTable,
 };
 use crate::game_access::{ListedGame, RoleCell};
 use crate::sync::lock;
@@ -244,11 +248,14 @@ pub struct GamesSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArmedSlot {
     pub slot: String,
-    /// The window filling it: handle and process.
+    /// The window it shows: the one filling it, else its game's launcher window under the launcher
+    /// rule — handle and process (`WindowTable::shown_window`).
     pub window: Option<(usize, u32)>,
     /// No window and no process of its own: what the closed-window rule acts on (`starting` is not).
     pub closed: bool,
 }
+
+pub(crate) type LaunchRequest = (String, Instant, Instant);
 
 /// One place offered to the session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -375,6 +382,8 @@ enum Arming {
     No,
     /// `input` opened: armed once this instant passes ([`START_RULE_GRACE`]).
     Grace(Instant),
+    /// The viewer offered the choice: only an accepted select can arm the session now.
+    Choosing,
     /// By an accepted select, or the grace passed.
     Armed,
 }
@@ -422,6 +431,8 @@ struct State {
     launchable: [bool; GAMES_MAX],
     /// Whether the session counts for the closed-window rule (rule 7).
     armed: Arming,
+    /// Slot, vacancy, and when the select was accepted.
+    launch_requests: Vec<LaunchRequest>,
     /// The token the primary goes by when its id is not stable; made once per session.
     primary_token: String,
     /// The active place.
@@ -471,7 +482,8 @@ impl State {
 
     /// `pl.games`: every game of the list, while the list holds its game places. The effective
     /// `rule` is decided here: `launch` while the setting says so and the PC can launch the game
-    /// now (`launchable`, the desktop app's word), else `none`.
+    /// now (`launchable`, the desktop app's word); `launcher` while the setting says so, its
+    /// launcher binding is usable and the PC can open it now (the same word); else `none`.
     fn place_games(&self) -> Option<Vec<PlaceGame>> {
         self.offered.iter().any(|o| o.slot.is_some()).then(|| {
             (1..)
@@ -483,10 +495,10 @@ impl State {
                         .name
                         .clone()
                         .filter(|t| is_place_text(t, NAME_MAX)),
-                    rule: if game.shown.launch && self.launchable.get(position) == Some(&true) {
-                        GameRule::Launch
-                    } else {
-                        GameRule::None
+                    rule: match self.launchable.get(position) == Some(&true) {
+                        true if game.shown.launch => GameRule::Launch,
+                        true if game.launcher.is_some() => GameRule::Launcher,
+                        _ => GameRule::None,
                     },
                 })
                 .collect()
@@ -506,6 +518,8 @@ pub struct PlacesCell {
     role: Option<Arc<RoleCell>>,
     /// Where the game places come from; without it no game place is offered.
     games: Option<GamesSource>,
+    /// This session answers `sq` (rule 11): `pl.st`. Set only by [`Self::with_stills`].
+    stills: bool,
     state: Mutex<State>,
     /// Raised on every change of the capture target.
     generation: AtomicU64,
@@ -792,6 +806,14 @@ impl PlacesCell {
         self
     }
 
+    /// This session answers `sq`: its `pl` says `st` (rule 11). Called only where the session has a
+    /// still source (`crate::agent`, the one place that decides it).
+    #[must_use]
+    pub fn with_stills(mut self) -> Self {
+        self.stills = true;
+        self
+    }
+
     fn build(session: &str, enabled: bool, modes: Option<Arc<CaptureModeCell>>) -> Self {
         tracing::debug!(
             session,
@@ -816,6 +838,7 @@ impl PlacesCell {
             modes,
             role: None,
             games: None,
+            stills: false,
             state: Mutex::new(State {
                 primary_token: if enabled {
                     session_token()
@@ -860,6 +883,73 @@ impl PlacesCell {
         self.refresh(&mut st, Instant::now());
         // Under the lock: whoever changes the target raises the generation under it too.
         (st.target.clone(), self.generation())
+    }
+
+    /// The ONE rule of what a still may be taken of (rule 11c), asked before the still is taken and
+    /// again before it is sent: the place `id` among the places this session is offered now (looked
+    /// at again first, as [`Self::capture_target`] does, so it follows the session's kind) — a
+    /// monitor whole, only by its stable id (so another monitor made the primary meanwhile is never
+    /// taken for it); a game place's window as the window table has it (handle and process), the
+    /// table looked at again first through `windows` with the policy's list as it is now, as the
+    /// session's own slot capture does at each poll; a picked window with the process it was
+    /// picked with. `None` — the viewer gets `no` — for anything else, said at trace: the still
+    /// task counts them.
+    ///
+    /// Blocking for a game place (it walks the windows, outside every lock of this cell's and the
+    /// table's): only on a blocking thread.
+    pub fn still_target(
+        &self,
+        id: &str,
+        windows: &mut dyn WindowSource,
+    ) -> Option<crate::stills::StillTarget> {
+        use crate::stills::StillTarget;
+        let none = |why: &str| {
+            tracing::trace!(session = %self.session, why, "places: no still target");
+            None
+        };
+        if !self.enabled {
+            return none("this cell serves no places");
+        }
+        let slot = {
+            let mut st = self.st();
+            self.refresh(&mut st, Instant::now());
+            if !st.capable {
+                return none("the session has no places now");
+            }
+            let Some(offered) = st.offered.iter().find(|o| o.place == id) else {
+                return none("not a place this session is offered now");
+            };
+            match &offered.target {
+                Target::Monitor(_) if offered.place == st.primary_token => {
+                    return none("the monitor has no stable id");
+                }
+                Target::Monitor(_) => return Some(StillTarget::Monitor(offered.place.clone())),
+                Target::Picked(token) => {
+                    return match st.picks.iter().find(|p| p.entry.id == *token) {
+                        Some(p) => Some(StillTarget::Window {
+                            hwnd: p.hwnd,
+                            pid: p.pid,
+                        }),
+                        None => none("the picked window left the list"),
+                    };
+                }
+                Target::Black => return none("black"),
+                Target::Slot(slot) => slot.clone(),
+            }
+        };
+        // Outside this cell's lock, as the session's slot capture does it (`SlotFinder::poll`): the
+        // look drops a slot the policy does not list now and a launcher it does not name now.
+        let Some(games) = self.games.as_ref() else {
+            return none("the game place has no window");
+        };
+        games.table.refresh(&*games.policy, windows);
+        match games.table.verdict(&slot).window {
+            Some(w) => Some(StillTarget::Window {
+                hwnd: w.hwnd,
+                pid: w.pid,
+            }),
+            None => none("the game place left the list or has no window, or the window list fails"),
+        }
     }
 
     /// A capture of `slot`: through the window table, with the game list as the policy has it now.
@@ -1046,6 +1136,7 @@ impl PlacesCell {
             session = %self.session,
             capable = st.capable,
             rev = st.rev,
+            arming = ?st.armed,
             "places: input open{}",
             if st.capable { "; the list goes" } else { "" }
         );
@@ -1072,16 +1163,32 @@ impl PlacesCell {
         );
     }
 
-    /// The viewer's `plq`: the current `pl` when the session has places; ignored otherwise.
-    pub fn query(&self) {
+    /// The viewer's `plq`: the current `pl`, optionally taking over the initial choice (rule 7).
+    pub fn query(&self, choose: bool) {
         if !self.enabled {
             tracing::trace!(session = %self.session, "places: plq ignored: this build serves no places");
             return;
         }
         let mut st = self.st();
         self.refresh(&mut st, Instant::now());
+        // The acknowledgement may arrive after a newer list shrinks the offer.
+        if choose
+            && st.game == Some(true)
+            && st.armed != Arming::Choosing
+            && !self.armed(&mut st, Instant::now())
+        {
+            st.armed = Arming::Choosing;
+            tracing::debug!(
+                session = %self.session,
+                places = st.offered.len(),
+                "places: viewer accepted the choice; only a select can arm the session"
+            );
+        }
         if st.capable {
-            tracing::trace!(session = %self.session, rev = st.rev, "places: plq answered with the list");
+            tracing::trace!(
+                session = %self.session, rev = st.rev, choose, game = ?st.game,
+                arming = ?st.armed, "places: plq answered with the list"
+            );
             self.send_state(&mut st, None, None);
         } else {
             tracing::trace!(session = %self.session, "places: plq ignored: this session has no places");
@@ -1119,6 +1226,9 @@ impl PlacesCell {
             self.send_state(&mut st, Some(s), Some(PlaceRefusal::Unknown));
             return Selected::Refused(PlaceRefusal::Unknown);
         };
+        if let Target::Slot(slot) = &to {
+            self.record_launch(&mut st, slot, s);
+        }
         if to == st.choice {
             tracing::trace!(session = %self.session, s, "places: pls of the active place: answered at once");
             self.arm(&mut st, s);
@@ -1398,8 +1508,8 @@ impl PlacesCell {
         }
     }
 
-    /// Armed now (rule 7): by an accepted select, or the grace since `input` opened has passed —
-    /// said once, when it is first seen.
+    /// Armed now (rule 7): by an accepted select, or by grace when the viewer is not choosing.
+    /// Said once, when it is first seen.
     fn armed(&self, st: &mut State, now: Instant) -> bool {
         match st.armed {
             Arming::Armed => true,
@@ -1411,6 +1521,16 @@ impl PlacesCell {
                 );
                 st.armed = Arming::Armed;
                 true
+            }
+            // The list was cut to one place: there is nothing to choose from, and the viewer shows no
+            // switcher to choose in. As any session with one place.
+            Arming::Choosing if st.offered.len() < 2 => {
+                tracing::debug!(
+                    session = %self.session,
+                    "places: one place left to choose from; the session is armed after the grace"
+                );
+                st.armed = Arming::Grace(now + START_RULE_GRACE);
+                false
             }
             _ => false,
         }
@@ -1518,6 +1638,7 @@ impl PlacesCell {
                     Some(SlotState::Starting) => PlaceState::Starting,
                     Some(SlotState::Launching) => PlaceState::Launching,
                     Some(SlotState::Failed) => PlaceState::Failed,
+                    Some(SlotState::Launcher) => PlaceState::Launcher,
                     Some(SlotState::Closed) | None => PlaceState::Closed,
                 };
                 Some((id, state))
@@ -1564,22 +1685,55 @@ impl PlacesCell {
             .map(|g| g.table.clone())
     }
 
+    pub(crate) fn helper_launch(&self) -> Option<&HelperLaunch> {
+        self.games.as_ref().map(|g| &*g.launch)
+    }
+
+    fn record_launch(&self, st: &mut State, slot: &str, s: u32) {
+        let Some(at) = self.games.as_ref().and_then(|g| g.table.vacancy(slot)) else {
+            return;
+        };
+        if !st
+            .launch_requests
+            .iter()
+            .any(|(id, vacancy, _)| id == slot && *vacancy == at)
+        {
+            // Keep the first ask for this vacancy, even when more selects follow before a look.
+            st.launch_requests.retain(|(id, _, _)| id != slot);
+            st.launch_requests
+                .push((slot.to_string(), at, Instant::now()));
+            tracing::debug!(session = %self.session, s, slot, "places: launch request buffered");
+        }
+    }
+
+    pub(crate) fn helper_places(
+        &self,
+        now: Instant,
+    ) -> (bool, Option<ArmedSlot>, Vec<LaunchRequest>) {
+        let mut st = self.st();
+        let armed = self.armed_slot_in(&mut st, now);
+        (st.capable, armed, std::mem::take(&mut st.launch_requests))
+    }
+
     /// The session's place for the game helper, when the session is armed (an accepted select, or
-    /// [`START_RULE_GRACE`] passed since `input` opened) and that place is a game slot: the place
+    /// [`START_RULE_GRACE`] passed since `input` opened without the viewer opting to choose) and
+    /// that place is a game slot: the place
     /// it is on, or the one a switch under way goes to — never the one it is leaving (the capture's
     /// target, not the active place, which a select moves only when its switch ends).
     pub fn armed_slot(&self, now: Instant) -> Option<ArmedSlot> {
-        let table = self.games.as_ref().filter(|_| self.enabled)?.table.clone();
-        let mut st = self.st();
-        if !st.capable || !self.armed(&mut st, now) {
+        self.armed_slot_in(&mut self.st(), now)
+    }
+
+    fn armed_slot_in(&self, st: &mut State, now: Instant) -> Option<ArmedSlot> {
+        let table = self.table()?;
+        if !st.capable || !self.armed(st, now) {
             return None;
         }
         let Target::Slot(slot) = st.target.clone() else {
             return None;
         };
-        drop(st);
         Some(ArmedSlot {
-            window: table.window(&slot),
+            window: table.shown_window(&slot),
             closed: table.state(&slot, &[]) == Some(SlotState::Closed),
             slot,
         })
@@ -1797,6 +1951,12 @@ impl PlacesCell {
             );
             st.game = Some(game);
             st.reoffer = false;
+            let before = st.launch_requests.len();
+            st.launch_requests
+                .retain(|(id, _, _)| st.offered.iter().any(|o| o.place == *id));
+            if st.launch_requests.len() != before {
+                tracing::debug!(session = %self.session, removed = before - st.launch_requests.len(), "places: buffered launch requests removed: slots left the offer");
+            }
         }
         let capable = if game {
             !st.offered.is_empty()
@@ -2136,6 +2296,12 @@ impl PlacesCell {
             games: st.place_games(),
             // A screen session may ask for the other windows (rule 8).
             wl: st.game == Some(false),
+            // The size of the current offer controls the hint, even after the viewer accepted it.
+            choose: st.game == Some(true)
+                && st.offered.len() >= 2
+                && !self.armed(st, Instant::now()),
+            // Stills, where this session answers them (rule 11).
+            st: self.stills,
             re,
             err,
         };
@@ -2319,6 +2485,7 @@ pub async fn places_task(
                     tracing::trace!(
                         session = %sid,
                         rev = list.rev,
+                        choose = list.choose,
                         re = ?list.re,
                         err = list.err.map_or("-", PlaceRefusal::as_str),
                         "places: pl sent"

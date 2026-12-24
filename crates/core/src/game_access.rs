@@ -28,7 +28,7 @@ use afklink_protocol::BindingRole;
 use afklink_transport::BindingInfo;
 
 use crate::config::Config;
-use crate::game::{CaptureMode, CaptureModeCell, GameBinding};
+use crate::game::{CaptureMode, CaptureModeCell, GameBinding, GameLaunch};
 use crate::places::PlacesCell;
 use crate::sync::lock;
 
@@ -48,9 +48,15 @@ pub struct GamePolicy {
 /// places by id, in order; and what places show of it, which never moves a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedGame {
+    /// The game's id in the list (`crate::config::GameEntry::id`): never on the wire.
+    pub id: String,
     pub binding: GameBinding,
     pub slots: Vec<String>,
     pub shown: GameShown,
+    /// Under the launcher rule, the launcher the owner picked (`crate::config::GameEntry::launcher`:
+    /// the rule is `launcher` and the binding usable); else `None`. Its title and paths are never
+    /// logged (no `Debug` of them).
+    pub launcher: Option<crate::config::LauncherBinding>,
 }
 
 /// What places show of a game (`crate::places`): the names the owner typed — never logged — and
@@ -70,6 +76,7 @@ impl GamePolicy {
             crate::config::GamesRead::List(games) => games
                 .iter()
                 .map(|g| ListedGame {
+                    id: g.id().to_string(),
                     binding: g.binding().clone(),
                     slots: g.windows().iter().map(|w| w.id().to_string()).collect(),
                     shown: GameShown {
@@ -81,6 +88,7 @@ impl GamePolicy {
                             .map(|w| w.name().map(str::to_string))
                             .collect(),
                     },
+                    launcher: g.launcher().cloned(),
                 })
                 .collect(),
             crate::config::GamesRead::Unreadable => Vec::new(),
@@ -338,16 +346,17 @@ pub struct HelperSessions {
     /// Of them, connected: the viewer receives.
     pub connected: usize,
     /// Connected, with game-only applied: what the helper may act for, by id (sorted). With places
-    /// served: connected and armed, on a game slot, whatever the role and the mode.
+    /// served: connected and armed on a game slot, or has a queued launch, whatever the role.
     pub game_only: Vec<String>,
     /// Game-only applied, not connected yet: the helper waits for them, by id (sorted). An attempt
     /// that never connects never lets it act.
     pub game_only_connecting: Vec<String>,
     /// The window the helper is asked to bring forward: the active slot's window of a session of
-    /// `game_only`, when the slot is filled (several: the first by id). `None` without places.
+    /// `game_only`, when the slot is filled — or, under the launcher rule, the game's launcher
+    /// window the slot shows (`WindowTable::shown_window`) — (several: the first by id). `None`
+    /// without places.
     pub front: Option<HelperFront>,
-    /// Positions, in the settings' list, of the games a launch is wanted for: an armed session's
-    /// active place is a closed slot of that game (sorted, each once). Empty without places.
+    /// Positions in the settings' list of games with queued launches (sorted, each once).
     pub launch: Vec<usize>,
 }
 
@@ -438,6 +447,21 @@ impl GameAccess {
             why,
             "game access: the PC's game-only settings changed"
         );
+        if let Some(launch) = inner
+            .sessions
+            .values()
+            .find_map(|e| e.places.as_ref()?.helper_launch())
+        {
+            for (position, old) in inner.policy.games.iter().enumerate() {
+                if policy.games.get(position).map(|g| &g.binding) != Some(&old.binding) {
+                    launch.set_at(
+                        position,
+                        GameLaunch::None,
+                        "the game at this position changed",
+                    );
+                }
+            }
+        }
         inner.policy = policy;
         Self::reevaluate(&mut inner, why);
         true
@@ -540,7 +564,10 @@ impl GameAccess {
                 places: None,
             },
         );
-        if replaced.is_some() {
+        if let Some(replaced) = replaced {
+            if let Some(table) = replaced.places.and_then(|cell| cell.table()) {
+                table.end_launches(session_id);
+            }
             tracing::warn!(
                 session = session_id,
                 "game access: a session started twice under one id; the new decision replaces the old"
@@ -554,11 +581,18 @@ impl GameAccess {
         let mut inner = lock(&self.inner);
         let removed = inner.sessions.remove(session_id);
         let live = inner.sessions.len();
-        // The last session served places takes the games' claims with it: no look is left to.
-        let orphaned = removed
-            .as_ref()
-            .and_then(|e| e.places.as_ref()?.table())
-            .filter(|_| inner.sessions.values().all(|s| s.places.is_none()));
+        if let Some(table) = removed.as_ref().and_then(|e| e.places.as_ref()?.table()) {
+            table.end_launches(session_id);
+            // No connected session served places is left — none the closed-window rule applies
+            // to: the launchers' failures are forgotten.
+            if !inner
+                .sessions
+                .values()
+                .any(|e| e.connected && e.places.is_some())
+            {
+                table.rest_launchers("the last session served places ended");
+            }
+        }
         drop(inner);
         match removed {
             Some(e) => tracing::debug!(
@@ -571,9 +605,6 @@ impl GameAccess {
                 session = session_id,
                 "game access: an end for a session never decided (it failed before its capture)"
             ),
-        }
-        if let Some(table) = orphaned {
-            (0..crate::config::GAMES_MAX).for_each(|g| table.release_claim(g));
         }
     }
 
@@ -662,16 +693,11 @@ impl GameAccess {
     /// The live sessions as the game helper's signal reads them, in one look ([`HelperSessions`]).
     ///
     /// Where places are served, the helper acts for every connected session that is armed and on a
-    /// game slot (`crate::places::PlacesCell::armed_slot`), whatever its role; `front` is the window
+    /// game slot, whatever its role; `front` is the window
     /// of the owner's own session (the role decided here, pinned or the server's), else of the first by
-    /// id; `launch` the games of those on a closed slot, each found by the slot's id in the list in
-    /// force now — a slot left out of it asks for nothing. The window table's claims follow
-    /// `launch` here and nowhere else: a game's wanted slot claimed, every other game's claim
-    /// released. Two armed sessions on two closed slots of one game: the first by id gets the
-    /// claim. The table is the cells' own; the last of them to end releases every claim
-    /// ([`Self::close`]).
+    /// id. The queue keeps accepted selections after the session moves away from their slot.
     pub fn helper_sessions(&self) -> HelperSessions {
-        let inner = lock(&self.inner);
+        let mut inner = lock(&self.inner);
         let mut seen = HelperSessions {
             live: inner.sessions.len(),
             ..HelperSessions::default()
@@ -688,30 +714,33 @@ impl GameAccess {
         }
         seen.game_only.sort_unstable();
         seen.game_only_connecting.sort_unstable();
-        let Some(table) = inner
-            .sessions
-            .values()
-            .find_map(|e| e.places.as_ref()?.table())
-        else {
+        let Some((table, launches, launchable)) = inner.sessions.values().find_map(|e| {
+            let cell = e.places.as_ref()?;
+            let launch = cell.helper_launch()?;
+            Some((cell.table()?, launch.launches(), launch.launchable()))
+        }) else {
             return seen;
         };
-        let mut cells: Vec<(String, bool, Arc<PlacesCell>)> = inner
+        let now = std::time::Instant::now();
+        // Serialize the snapshots and queue update with close and replacement. Only in-memory
+        // reads nest here: access, then places, then table. No capture or policy callback runs.
+        let mut places: Vec<_> = inner
             .sessions
             .iter()
             .filter(|(_, e)| e.connected)
-            .filter_map(|(id, e)| Some((id.clone(), e.role.is_owner(), e.places.clone()?)))
+            .filter_map(|(id, e)| {
+                let (capable, slot, selected) = e.places.as_ref()?.helper_places(now);
+                Some((id, e.role.is_owner(), slot, capable, selected))
+            })
             .collect();
-        let games: Vec<Vec<String>> = inner.policy.games.iter().map(|g| g.slots.clone()).collect();
-        // The cells and the table are read outside this lock.
-        drop(inner);
-        cells.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let now = std::time::Instant::now();
-        let armed: Vec<(String, bool, crate::places::ArmedSlot)> = cells
-            .into_iter()
-            .filter_map(|(id, owner, cell)| Some((id, owner, cell.armed_slot(now)?)))
-            .collect();
-        seen.game_only = armed.iter().map(|(id, ..)| id.clone()).collect();
-        let mut owners_first = armed.iter().filter(|(_, owner, _)| *owner).chain(&armed);
+        places.sort_unstable_by_key(|(id, ..)| *id);
+        let armed = || {
+            places
+                .iter()
+                .filter_map(|(id, owner, slot, ..)| Some((*id, *owner, slot.as_ref()?)))
+        };
+        seen.game_only = armed().map(|(id, ..)| id.clone()).collect();
+        let mut owners_first = armed().filter(|(_, owner, _)| *owner).chain(armed());
         seen.front = owners_first.find_map(|(.., a)| {
             let (hwnd, pid) = a.window?;
             Some(HelperFront {
@@ -719,27 +748,82 @@ impl GameAccess {
                 pid,
             })
         });
-        for (.., a) in armed.iter().filter(|(.., a)| a.closed) {
-            let Some(game) = games.iter().position(|slots| slots.contains(&a.slot)) else {
-                continue;
-            };
-            if !seen.launch.contains(&game) {
-                table.claim(&a.slot);
-                seen.launch.push(game);
-            }
-        }
+        let mut selected: Vec<_> = places
+            .iter()
+            .flat_map(|(id, .., selected)| {
+                selected
+                    .iter()
+                    .map(move |(slot, vacancy, at)| (id.as_str(), slot.as_str(), *vacancy, *at))
+            })
+            .collect();
+        selected.sort_by_key(|(_, _, _, at)| *at);
+        let requests = selected
+            .into_iter()
+            .map(|(id, slot, vacancy, _)| (id, slot, Some(vacancy)))
+            .chain(
+                armed()
+                    .filter(|(_, _, a)| a.closed)
+                    .map(|(id, _, a)| (id.as_str(), a.slot.as_str(), None)),
+            );
+        // The PC's only game with one window: the helper then brings that window forward whoever
+        // asked, so its order ends as the session leaves it — else the game would come up over the
+        // desktop its owner went back to.
+        let only_window = inner
+            .policy
+            .games
+            .iter()
+            .map(|g| g.slots.len())
+            .sum::<usize>()
+            == 1;
+        let (launch, queued) = table.orders(
+            requests,
+            |session, slot| {
+                let (_, _, active, _, _) = places
+                    .iter()
+                    .find(|(id, _, _, capable, _)| *capable && id.as_str() == session)
+                    .ok_or("no live session with places")?;
+                let game = inner
+                    .policy
+                    .games
+                    .iter()
+                    .position(|g| g.slots.iter().any(|id| id == slot))
+                    .ok_or("slot left the game list")?;
+                // The slot the session is on asks at every look, as ever; one it left only waits.
+                if active.as_ref().is_some_and(|a| a.slot == slot) {
+                    return Ok(game);
+                }
+                // The launcher is opened only for the armed session's active place.
+                if inner.policy.games[game].launcher.is_some() {
+                    return Err("the launcher rule: only the active place asks");
+                }
+                if launches.get(game) == Some(&GameLaunch::Failed) {
+                    return Err("game launch failed");
+                }
+                // «Закрыто» without «запустить»: nothing to wait for, also if the rule changes later.
+                if launchable.get(game) != Some(&true) {
+                    return Err("the PC does not launch this game");
+                }
+                if only_window {
+                    return Err("the only window, left by the session");
+                }
+                Ok(game)
+            },
+            &launchable,
+            now,
+        );
+        seen.launch = launch;
         seen.launch.sort_unstable();
-        for game in (0..crate::config::GAMES_MAX).filter(|g| !seen.launch.contains(g)) {
-            table.release_claim(game);
-        }
+        seen.launch.dedup();
+        seen.game_only.extend(queued);
+        seen.game_only.sort_unstable();
+        seen.game_only.dedup();
         let said = (seen.game_only.clone(), seen.front, seen.launch.clone());
-        let mut inner = lock(&self.inner);
         if inner.helper_said.as_ref() != Some(&said) {
             tracing::debug!(
                 sessions = ?seen.game_only,
                 front = seen.front.is_some(),
                 launch = ?seen.launch,
-                "game access: the helper acts for the sessions armed on a game slot"
+                "game access: the helper acts for armed places or queued launches"
             );
             inner.helper_said = Some(said);
         }
@@ -832,9 +916,11 @@ mod tests {
 
     fn listed(binding: GameBinding) -> Vec<ListedGame> {
         vec![ListedGame {
+            id: String::new(),
             binding,
             slots: vec!["slot-1".to_string()],
             shown: Default::default(),
+            launcher: None,
         }]
     }
 
@@ -988,6 +1074,37 @@ mod tests {
         access.close("s-owner");
         assert_eq!(access.applies("s-owner"), None);
         assert_eq!(access.game_only_sessions(), ["s-guest"]);
+    }
+
+    /// The only game removed with game-only on: a live guest's session stays in the mode with no
+    /// game — black frames, never the desktop — and a guest who connects later starts so; with
+    /// «Только для гостей» the owner keeps the desktop.
+    #[test]
+    fn with_the_list_emptied_a_guest_gets_no_game_and_never_the_desktop() {
+        let no_game = CaptureMode::GameWindow { binding: None };
+        let emptied = |for_guests| GamePolicy {
+            games: Vec::new(),
+            ..policy(true, for_guests)
+        };
+        let list = [b(1, OWNER), b(2, GUEST)];
+        for for_guests in [false, true] {
+            let access = GameAccess::new(policy(true, for_guests));
+            access.set_roles(&list, "agent_ready");
+            let owner = access.open("s-owner", 1, &list);
+            let guest = access.open("s-guest", 2, &list);
+            assert_eq!(guest.current().0, game());
+            assert!(access.set_policy(emptied(for_guests), "test: the only game removed"));
+            assert_eq!(guest.current().0, no_game, "for_guests {for_guests}");
+            assert_eq!(access.applies("s-guest"), Some(true));
+            let later = access.open("s-later", 2, &list);
+            assert_eq!(later.current().0, no_game, "for_guests {for_guests}");
+            let owners = if for_guests {
+                CaptureMode::Monitor
+            } else {
+                no_game.clone()
+            };
+            assert_eq!(owner.current().0, owners, "for_guests {for_guests}");
+        }
     }
 
     /// The session's role cell (the own-windows guard reads it) starts with the role the server

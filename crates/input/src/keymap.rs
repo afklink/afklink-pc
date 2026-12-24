@@ -18,6 +18,8 @@
 //! through the PC's current layout (on AZERTY, `VK_A` is the key where QWERTY has Q). It is also
 //! plain data, so it is tested without a keyboard.
 
+use afklink_core::owner_hotkeys::function_key;
+
 /// Map a `KeyboardEvent.code` to `(VK, extended)`.
 pub fn code_to_vk(code: &str) -> Option<(u16, bool)> {
     // Letters: KeyA..KeyZ -> 0x41..0x5A ('A'..'Z').
@@ -39,12 +41,8 @@ pub fn code_to_vk(code: &str) -> Option<(u16, bool)> {
         }
     }
     // Function keys: F1..F24 -> 0x70.. .
-    if let Some(rest) = code.strip_prefix('F') {
-        if let Ok(n) = rest.parse::<u16>() {
-            if (1..=24).contains(&n) {
-                return Some((0x70 + (n - 1), false));
-            }
-        }
+    if let Some(n) = function_key(code) {
+        return Some((0x70 + u16::from(n - 1), false));
     }
     // Numpad digits: Numpad0..Numpad9 -> 0x60..0x69.
     if let Some(rest) = code.strip_prefix("Numpad") {
@@ -279,10 +277,12 @@ mod tests {
 
     #[test]
     fn function_keys() {
-        assert_eq!(code_to_vk("F1"), Some((0x70, false)));
-        assert_eq!(code_to_vk("F12"), Some((0x7B, false)));
-        assert_eq!(code_to_vk("F24"), Some((0x87, false)));
-        assert_eq!(code_to_vk("F25"), None);
+        for n in 1..=24 {
+            assert_eq!(code_to_vk(&format!("F{n}")), Some((0x6F + n, false)));
+        }
+        for bad in ["F0", "F012", "F+12", "F25"] {
+            assert_eq!(code_to_vk(bad), None, "{bad}");
+        }
     }
 
     #[test]

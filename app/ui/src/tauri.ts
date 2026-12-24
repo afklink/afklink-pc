@@ -1270,14 +1270,28 @@ export interface GameWindowSlotDto {
   name: string | null;
 }
 
+/** A game's rule for a closed window («Если окно закрыто»). */
+export type GameRule = "none" | "launch" | "launcher";
+
+/**
+ * `game_only::LauncherDto`: «Лаунчер: <name>», the program that opens it (`steam.exe` for Steam),
+ * its full path the tooltip. Never the window's title.
+ */
+export interface GameLauncherDto {
+  path: string;
+  name: string;
+}
+
 /** `game_only::GameEntryDto`, its helper's part (`GameLaunchDto`) flattened in. */
 export interface GameEntryDto {
   id: string;
   name: string | null;
   exe_path: string;
   exe_name: string;
-  rule: "none" | "launch";
+  rule: GameRule;
   windows: GameWindowSlotDto[];
+  /** The launcher window picked for it, when it can use it — whatever its rule now. */
+  launcher: GameLauncherDto | null;
   launch_exe: string | null;
   launch_name: string | null;
   found_launch: string | null;
@@ -1303,6 +1317,9 @@ export const editGame = (game: string, edit: GameEdit) =>
 
 /** A window the picker offers (`game_only::GameWindowDto`); the title is shown, not bound on. */
 export interface GameWindowDto {
+  /** The window and its process: what a launcher's pick names (Rust reads the window again). */
+  hwnd: number;
+  pid: number;
   exe_path: string;
   exe_name: string;
   window_class: string;
@@ -1317,21 +1334,22 @@ export interface GameWindowDto {
 export const getGameOnly = () => invoke<GameOnlyDto>("get_game_only");
 
 /**
- * The game helper's switch: on runs its setup through Windows' confirmation when the installation
- * does not match (none when it does); off stops it at once, then asks Windows to remove it. Rejects
- * with `not_found` or `failed`; the owner declining Windows' prompt resolves, with nothing changed.
- * `game`: the list's game whose rule it is (its page); without it, game 1 — the single-game section
- * sends none, so its call is what it always was.
+ * A game's rule for a closed window — «Если окно закрыто» on its page, or (no `game`: game 1) the
+ * single-game switch, `launch` or `none`: on runs the helper's setup through Windows' confirmation
+ * when the installation does not match (none when it does); `none` stops it at once, then asks
+ * Windows to remove it or to set it up without this game. `launcher` without a launcher picked is
+ * refused: pick one first (`pickGameLauncher`). Rejects with `not_found` or `failed`; the owner
+ * declining Windows' prompt resolves, with nothing changed.
  */
-export const setGameHelper = (enabled: boolean, game?: string) =>
-  invoke<GameOnlyDto>("set_game_helper", game === undefined ? { enabled } : { enabled, game });
+export const setGameRule = (rule: GameRule, game?: string) =>
+  invoke<GameOnlyDto>("set_game_rule", game === undefined ? { rule } : { rule, game });
 
 /**
  * «Обновить» by «Нужно обновление» (`outdated`), in Settings and on the main view: this build's game
  * helper in place of an outdated one, through Windows' confirmation, with the launch exe it is installed with — a learned
  * launcher (`found_launch`) is not applied with it, the window offers it after. With nothing
  * installed that matches it is «Разрешить»: the helper as the settings want it. Rejects as
- * `setGameHelper`; the owner declining resolves, and the installed helper works on as it was.
+ * `setGameRule`; the owner declining resolves, and the installed helper works on as it was.
  */
 export const updateGameHelper = () => invoke<GameOnlyDto>("update_game_helper");
 
@@ -1345,10 +1363,20 @@ export const applyFoundLaunch = () => invoke<GameOnlyDto>("apply_found_launch");
 
 /**
  * Windows' Open dialog (an `.exe`, in the game's folder) for the helper's launch exe, then its setup
- * — which also turns the helper on when it is off. Rejects as `setGameHelper`; `game` as there.
+ * — which also turns the helper on when it is off. Rejects as `setGameRule`; `game` as there.
  */
 export const chooseGameLaunch = (game?: string) =>
   invoke<GameOnlyDto>("choose_game_launch", game === undefined ? undefined : { game });
+
+/**
+ * The window picked in the picker as the game's launcher (read again from Windows by its handle
+ * and process), then «Открывать лаунчер» through the setup. `confirmed`: showing guests a store
+ * is confirmed. Rejects with `launcher_game` (the game's own program),
+ * `launcher_system` (Windows' own host or shell), `launcher_store` (ask, then again confirmed), a
+ * list's refusal (`in_list:<id>`, `refused`), or as `setGameRule`.
+ */
+export const pickGameLauncher = (game: string, w: GameWindowDto, confirmed: boolean) =>
+  invoke<GameOnlyDto>("pick_game_launcher", { game, hwnd: w.hwnd, pid: w.pid, confirmed });
 
 /** Applies at once — live sessions too — and is saved; answers with the state in force. */
 export const setGameOnly = (enabled: boolean, from: ChangeOrigin = "settings") =>

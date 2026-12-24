@@ -343,12 +343,24 @@ pub enum InputMessage {
     PlaceSelect { id: String, s: u32 },
     /// Send the current `pl` again (`placesQuerySchema`). Same gate as `pls`. Not input either.
     #[serde(rename = "plq")]
-    PlacesQuery,
+    PlacesQuery {
+        /// The viewer will let the person choose before the session launches a game (rule 7).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(deserialize_with = "crate::places::deserialize_choose")]
+        choose: bool,
+    },
     /// Send the PC's other windows (`windowListQuerySchema`): answered by a `wl` with `s` as its
     /// `re`. Sent only while the viewer's `pl` says `wl`. Not input either; [`Self::parse`] refuses
     /// an `s` of 0.
     #[serde(rename = "wlq")]
     WindowListQuery { s: u32 },
+    /// One still of the place `id`, for its tile (`stillQuerySchema`, rule 11 of
+    /// [`crate::places`]): answered by `st` with this `n`. Sent only while the viewer's `pl` says
+    /// `st`. Not input: it injects nothing, does not end the background hold, is not discarded
+    /// during a switch (`afklink_core::stills`). [`Self::parse`] refuses an id outside the place id
+    /// pattern and an `n` of 0.
+    #[serde(rename = "sq")]
+    StillQuery { n: u32, id: String },
 }
 
 /// The viewer's decoder and video element, as it reports them once a second.
@@ -547,7 +559,11 @@ impl InputMessage {
             Self::ClipboardSync { .. } | Self::ClipboardSet(_) => true,
             // Places: a request the viewer waits on with its input off; a lost one leaves it
             // waiting for a switch that never comes, or for a list that never comes.
-            Self::PlaceSelect { .. } | Self::PlacesQuery | Self::WindowListQuery { .. } => true,
+            Self::PlaceSelect { .. } | Self::PlacesQuery { .. } | Self::WindowListQuery { .. } => {
+                true
+            }
+            // A request the viewer waits on, up to its own limit, before it asks for another.
+            Self::StillQuery { .. } => true,
             // Samples. The next one is along in a moment and supersedes this one.
             Self::Move { .. }
             | Self::Rel { .. }
@@ -591,6 +607,15 @@ impl InputMessage {
         }
         if let Self::WindowListQuery { s: 0 } = self {
             return Err("wlq: s is at least 1");
+        }
+        // A still names a place as a select does (`stillQuerySchema`).
+        if let Self::StillQuery { n, id } = self {
+            if !crate::places::is_place_id(id) {
+                return Err("sq: id is 1..64 of [A-Za-z0-9_-]");
+            }
+            if *n == 0 {
+                return Err("sq: n is at least 1");
+            }
         }
         if let Self::Key { d, code, key, .. } = self {
             if *d > 1 {
@@ -1156,8 +1181,43 @@ mod tests {
         assert!(InputMessage::parse(r#"{"t":"k","d":2,"code":"KeyA"}"#).is_err());
     }
 
+    /// A still's request names a place by an id of the contract's pattern and numbers itself from
+    /// 1; anything else is refused whole (a foreign id of the right shape parses: the agent answers
+    /// it `no`). It rides the reliable channel and must arrive.
+    #[test]
+    fn still_query_parses_strictly() {
+        let sq = InputMessage::parse(r#"{"t":"sq","n":12,"id":"gw-4b9e21c0"}"#).unwrap();
+        assert_eq!(
+            sq,
+            InputMessage::StillQuery {
+                n: 12,
+                id: "gw-4b9e21c0".into()
+            }
+        );
+        assert_eq!(sq.channel(), InputChannel::Input);
+        assert!(sq.must_arrive());
+        // A size or a window is not the viewer's to ask for: ignored, not kept.
+        assert_eq!(
+            InputMessage::parse(r#"{"t":"sq","n":1,"id":"mon-1","w":4096,"hwnd":1}"#).unwrap(),
+            InputMessage::StillQuery {
+                n: 1,
+                id: "mon-1".into()
+            }
+        );
+        let long = format!(r#"{{"t":"sq","n":1,"id":"{}"}}"#, "a".repeat(65));
+        for bad in [
+            r#"{"t":"sq","n":0,"id":"mon-1"}"#,
+            r#"{"t":"sq","n":1}"#,
+            r#"{"t":"sq","n":1,"id":"gw/../4b9e"}"#,
+            r#"{"t":"sq","n":1,"id":"__proto__"}"#,
+            long.as_str(),
+        ] {
+            assert!(InputMessage::parse(bad).is_err(), "accepted {bad}");
+        }
+    }
+
     /// A select names a place by an id of the contract's pattern and numbers itself from 1; a query
-    /// carries nothing. Both ride the reliable channel and must arrive. Anything else is refused whole.
+    /// can acknowledge the choice offer. Both ride the reliable channel and must arrive.
     #[test]
     fn place_select_and_query_parse_strictly() {
         assert_eq!(
@@ -1169,7 +1229,11 @@ mod tests {
         );
         assert_eq!(
             InputMessage::parse(r#"{"t":"plq"}"#).unwrap(),
-            InputMessage::PlacesQuery
+            InputMessage::PlacesQuery { choose: false }
+        );
+        assert_eq!(
+            InputMessage::parse(r#"{"t":"plq","choose":true}"#).unwrap(),
+            InputMessage::PlacesQuery { choose: true }
         );
         assert_eq!(
             InputMessage::parse(r#"{"t":"wlq","s":2}"#).unwrap(),
@@ -1179,6 +1243,9 @@ mod tests {
         assert!(InputMessage::parse(r#"{"t":"wlq"}"#).is_err());
         let long = format!(r#"{{"t":"pls","id":"{}","s":1}}"#, "a".repeat(65));
         for bad in [
+            r#"{"t":"plq","choose":false}"#,
+            r#"{"t":"plq","choose":null}"#,
+            r#"{"t":"plq","choose":"true"}"#,
             r#"{"t":"pls","id":"mon-1","s":0}"#,
             r#"{"t":"pls","id":"mon-1","s":-1}"#,
             r#"{"t":"pls","id":"mon-1","s":4294967296}"#,
@@ -1199,7 +1266,8 @@ mod tests {
                 id: "a".into(),
                 s: 1,
             },
-            InputMessage::PlacesQuery,
+            InputMessage::PlacesQuery { choose: false },
+            InputMessage::PlacesQuery { choose: true },
         ] {
             assert_eq!(m.channel().label(), CHANNEL_INPUT, "{m:?}");
             assert!(m.must_arrive(), "{m:?}");

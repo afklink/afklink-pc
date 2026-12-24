@@ -72,7 +72,9 @@
 //! read from the config (its own mutex) before it is taken. The current kind is published on a
 //! `tokio::sync::watch` channel, which the heartbeat tasks and the encode thread read without
 //! touching the mutex. A Windows call that never returns stops only the watcher: the last published
-//! kind stands, and nothing else waits for it.
+//! kind stands, and nothing else waits for it — but [`ordinary`], which a still asks, refuses once
+//! the watcher's last look is older than [`ANSWERS_WITHIN`]. That look has a leaf mutex of its own,
+//! held to copy it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -98,6 +100,9 @@ pub const RECLASSIFY_EVERY: Duration = Duration::from_secs(2);
 
 /// [`SECURE_DESKTOP_ONGOING_AFTER_MS`] as a duration.
 pub const ONGOING_AFTER: Duration = Duration::from_millis(SECURE_DESKTOP_ONGOING_AFTER_MS);
+
+/// A watcher whose last look is older than this (four looks) does not answer ([`ordinary`]).
+pub const ANSWERS_WITHIN: Duration = Duration::from_secs(1);
 
 /* --- the pure part ---------------------------------------------------------------------------- */
 
@@ -371,6 +376,8 @@ type GameOnly = Box<dyn Fn() -> bool + Send + Sync>;
 pub struct SecureDesktop {
     tracker: Mutex<Tracker>,
     kind: watch::Sender<Option<SecureDesktopKind>>,
+    /// The watcher's last look: when, and whether it found the ordinary desktop ([`ordinary`]).
+    looked: Mutex<Option<(Instant, bool)>>,
     game_only: GameOnly,
     stop: AtomicBool,
 }
@@ -400,6 +407,7 @@ impl SecureDesktop {
         Arc::new(Self {
             tracker: Mutex::new(Tracker::new()),
             kind: watch::channel(None).0,
+            looked: Mutex::new(None),
             game_only: Box::new(game_only),
             stop: AtomicBool::new(false),
         })
@@ -418,6 +426,7 @@ impl SecureDesktop {
         now_ms: u64,
         obs: Option<SecureDesktopKind>,
     ) -> Option<Finished> {
+        *lock(&self.looked) = Some((now, obs.is_none()));
         // Read before the mutex is taken (the config has its own); only a start keeps it.
         let starting = obs.is_some() && self.current().is_none();
         let game_only = starting && (self.game_only)();
@@ -512,6 +521,23 @@ pub fn installed() -> Option<&'static Arc<SecureDesktop>> {
 /// The current kind's view: the installed watcher's, or one that always says the ordinary desktop.
 pub fn view() -> View {
     INSTALLED.get().map_or_else(View::detached, |s| s.view())
+}
+
+/// Whether the PC's input is on the ordinary desktop at `now`, by a watcher that answers; else why
+/// not. Unlike [`view`], it does not take silence for the ordinary desktop: no watcher, one that
+/// has not looked yet, and one whose last look is older than [`ANSWERS_WITHIN`] are refusals.
+pub fn ordinary(state: Option<&Arc<SecureDesktop>>, now: Instant) -> Result<(), &'static str> {
+    let Some(state) = state else {
+        return Err("no secure-desktop watcher runs");
+    };
+    match *lock(&state.looked) {
+        None => Err("the secure-desktop watcher has not looked yet"),
+        Some((at, _)) if now.saturating_duration_since(at) > ANSWERS_WITHIN => {
+            Err("the secure-desktop watcher does not answer")
+        }
+        Some((_, false)) => Err("the input is on a secure desktop"),
+        Some((_, true)) => Ok(()),
+    }
 }
 
 /// The process is exiting (`why`): an episode that runs is recorded and said once.
@@ -722,6 +748,25 @@ mod tests {
             classify(&facts(Some(true), None)).1,
             "consent.exe in session 1"
         );
+    }
+
+    /// The ordinary desktop only by a watcher that answers: none, silent since the start, silent
+    /// past the limit and one that sees a secure desktop all refuse.
+    #[test]
+    fn the_ordinary_desktop_is_only_a_live_watchers_word() {
+        let c = Clock::new();
+        assert!(ordinary(None, c.at(0)).is_err(), "no watcher");
+        let state = SecureDesktop::new(|| false);
+        assert!(ordinary(Some(&state), c.at(0)).is_err(), "no look yet");
+        state.observe(c.at(0), T0_MS, None);
+        assert_eq!(ordinary(Some(&state), c.at(1_000)), Ok(()));
+        assert!(ordinary(Some(&state), c.at(1_001)).is_err(), "silent");
+        for kind in [Uac, Lock, Other] {
+            state.observe(c.at(2_000), T0_MS + 2_000, Some(kind));
+            assert!(ordinary(Some(&state), c.at(2_000)).is_err(), "{kind:?}");
+        }
+        state.observe(c.at(2_250), T0_MS + 2_250, None);
+        assert_eq!(ordinary(Some(&state), c.at(2_250)), Ok(()));
     }
 
     /// The processes are looked at on leaving the ordinary desktop and every two seconds while it

@@ -2173,6 +2173,8 @@ fn install_panic_hook() {
 /// `salt`: the key of the monitor ids (`Identity::monitor_id_salt`), never the device key itself.
 fn build_backends(injector: Arc<dyn InputInjector>, salt: Vec<u8>) -> Backends {
     let factory_salt = salt.clone();
+    // The tiles' stills (`afklink_core::stills`).
+    let still_source = afklink_capture::still_source(salt.clone());
     Backends {
         // The monitor the session chose (`afklink_core::places`): the primary as always, unless a
         // viewer chose another in this session.
@@ -2191,6 +2193,7 @@ fn build_backends(injector: Arc<dyn InputInjector>, salt: Vec<u8>) -> Backends {
                 as Box<dyn afklink_core::traits::Encoder>)
         }),
         injector,
+        still_source,
     }
 }
 
@@ -2904,10 +2907,11 @@ pub fn run() {
             fakerinput_setup::uninstall_fakerinput,
             fakerinput_setup::reinstall_fakerinput,
             game_only::get_game_only,
-            game_helper::set_game_helper,
             game_helper::update_game_helper,
             game_helper::apply_found_launch,
             game_helper::choose_game_launch,
+            game_helper::set_game_rule,
+            game_helper::pick_game_launcher,
             game_only::add_game,
             game_only::edit_game,
             game_only::set_game_only,

@@ -75,9 +75,21 @@ export function GameName({ game }: { game: GameEntryDto }) {
 /**
  * The helper as one game of the list reads it: the PC-wide part as it is (installed, `mismatch`,
  * `outdated`), the switch this game's rule, the launch exe, the learned launcher and the
- * failed-launch mark this game's own — so `helperStatus` and `HelperRow` read it unchanged.
+ * failed-launch mark this game's own — so `helperStatus` and `HelperRow` read it unchanged. Under
+ * «Открывать лаунчер» its file is the launcher's program, with nothing learned and no failed
+ * launch: the helper opens the launcher, the person starts the game.
  */
 export function helperOf(helper: GameHelperDto, game: GameEntryDto): GameHelperDto {
+  if (game.rule === "launcher") {
+    return {
+      ...helper,
+      enabled: true,
+      launch_exe: game.launcher?.path ?? null,
+      launch_name: game.launcher?.name ?? null,
+      found_launch: null,
+      failed_launch: false,
+    };
+  }
   return {
     ...helper,
     enabled: game.rule === "launch",
@@ -91,21 +103,25 @@ export function helperOf(helper: GameHelperDto, game: GameEntryDto): GameHelperD
 const NO_ACTIONS = { confirm: () => {}, choose: () => {}, update: () => {}, apply: () => {} };
 
 /**
- * The line under a game's name in the list, with its tone's class: none with its rule off; with it
- * on, the helper's first line that waits for the owner (amber, as on the page), else «Игра не
- * запускается» (red), else «Запускается сама». A change in flight and its failure are the page's.
+ * The line under a game's name in the list, with its tone's class: none with its rule `none`;
+ * with «Запускать игру» or «Открывать лаунчер», the helper's first line that waits for the owner
+ * (amber, as on the page), else «Игра не запускается» (red), else «Запускается сама» /
+ * «Открывается лаунчер». A change in flight and its failure are the page's.
  */
 export function gameCaption(
   t: ReturnType<typeof useT>,
   helper: GameHelperDto,
   game: GameEntryDto,
 ): { text: string; tone: string } | null {
-  if (game.rule !== "launch") return null;
-  const status = helperStatus(t, helperOf(helper, game), true, NO_ACTIONS);
+  if (game.rule === "none") return null;
+  const status = helperStatus(t, helperOf(helper, game), true, NO_ACTIONS, game.rule);
   const first = status.lines[0];
   if (first?.tone === "attention") return { text: first.text, tone: "text-attention" };
   if (status.gaveUp) return { text: t("app.gameHelperGaveUp"), tone: "text-danger" };
-  return { text: t("app.gamesRuleLaunch"), tone: "text-muted" };
+  return {
+    text: t(game.rule === "launch" ? "app.gamesRuleLaunch" : "app.gamesRuleLauncher"),
+    tone: "text-muted",
+  };
 }
 
 /**

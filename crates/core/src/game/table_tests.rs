@@ -13,14 +13,18 @@ const OTHER_CLASS: &str = "OtherWindow";
 fn games() -> Vec<ListedGame> {
     vec![
         ListedGame {
+            id: "g1".into(),
             binding: binding(),
             slots: vec!["a1".into(), "a2".into()],
             shown: Default::default(),
+            launcher: None,
         },
         ListedGame {
+            id: "g2".into(),
             binding: GameBinding::new(OTHER_EXE, OTHER_CLASS),
             slots: vec!["b1".into()],
             shown: Default::default(),
+            launcher: None,
         },
     ]
 }
@@ -78,7 +82,11 @@ impl WindowSource for Listed {
     fn windows(&mut self, _binding: &GameBinding) -> Result<Vec<WindowInfo>, String> {
         panic!("the table reads all games in one walk, never one binding's list")
     }
-    fn windows_of(&mut self, _bindings: &[GameBinding]) -> Result<TableRead, String> {
+    fn windows_of(
+        &mut self,
+        _bindings: &[GameBinding],
+        _launchers: &[GameBinding],
+    ) -> Result<TableRead, String> {
         self.asked += 1;
         self.read.clone()
     }
@@ -94,7 +102,11 @@ impl WindowSource for Untouchable {
     fn windows(&mut self, _binding: &GameBinding) -> Result<Vec<WindowInfo>, String> {
         panic!("no window list may be read here")
     }
-    fn windows_of(&mut self, _bindings: &[GameBinding]) -> Result<TableRead, String> {
+    fn windows_of(
+        &mut self,
+        _bindings: &[GameBinding],
+        _launchers: &[GameBinding],
+    ) -> Result<TableRead, String> {
         panic!("no window list may be read here")
     }
     fn geometry(&mut self, _hwnd: usize) -> Result<WindowGeometry, String> {
@@ -113,11 +125,15 @@ impl WindowSource for Overtaken {
     fn windows(&mut self, _binding: &GameBinding) -> Result<Vec<WindowInfo>, String> {
         panic!("never one binding's list")
     }
-    fn windows_of(&mut self, bindings: &[GameBinding]) -> Result<TableRead, String> {
+    fn windows_of(
+        &mut self,
+        bindings: &[GameBinding],
+        launchers: &[GameBinding],
+    ) -> Result<TableRead, String> {
         if let Some(mut newer) = self.newer.take() {
             self.table.refresh(games, &mut newer);
         }
-        self.mine.windows_of(bindings)
+        self.mine.windows_of(bindings, launchers)
     }
     fn geometry(&mut self, _hwnd: usize) -> Result<WindowGeometry, String> {
         panic!("never a geometry")
@@ -223,26 +239,54 @@ fn a_window_beyond_the_slots_fills_a_slot_freed_later() {
     assert_eq!(filled(&table), [Some(0x30), Some(0x20), None]);
 }
 
-/// A new window goes to the claimed slot; the claim is used by that fill (a later window takes
-/// the first free slot again); a filled slot cannot be claimed; a released claim sends nothing.
+fn order(table: &WindowTable, slot: &str) -> bool {
+    let (_, sessions) = table.orders([("test", slot, None)], |_, _| Ok(0), &[], Instant::now());
+    sessions.contains(&"test".to_string())
+}
+
+/// New windows fill their orders in order, including two windows in one look.
 #[test]
-fn a_new_window_goes_to_the_claimed_slot_once() {
+fn ordered_places_fill_once_in_request_order() {
     let table = WindowTable::new();
     look(&table, &games(), vec![]);
-    assert!(table.claim("a2"));
-    assert!(!table.claim("nope"), "no such slot");
-    look(&table, &games(), vec![win(0x10, 10, 1)]);
-    assert_eq!(filled(&table), [None, Some(0x10), None]);
-    assert!(!table.claim("a2"), "a filled slot is not claimed");
-    // Its window closes; the next new one goes to the first free slot, not the old claim.
+    assert!(!order(&table, "nope"), "no such slot");
+    assert!(order(&table, "a2"));
+    assert!(order(&table, "a1"));
+    assert!(order(&table, "a2"), "a repeat keeps its position");
+    look(&table, &games(), vec![win(0x10, 10, 1), win(0x20, 20, 2)]);
+    assert_eq!(filled(&table), [Some(0x20), Some(0x10), None]);
+    assert!(
+        !order(&table, "a2"),
+        "a filled slot cannot be ordered again"
+    );
     look(&table, &games(), vec![]);
-    look(&table, &games(), vec![win(0x20, 20, 2)]);
-    assert_eq!(filled(&table), [Some(0x20), None, None]);
+    look(&table, &games(), vec![win(0x30, 30, 3)]);
+    assert_eq!(filled(&table), [Some(0x30), None, None]);
 
     let table = WindowTable::new();
     look(&table, &games(), vec![]);
-    assert!(table.claim("a2"));
-    table.release_claim(0);
+    assert!(order(&table, "a2"));
+    table.end_launches("test");
+    look(&table, &games(), vec![win(0x10, 10, 1)]);
+    assert_eq!(filled(&table), [Some(0x10), None, None]);
+}
+
+/// A slot left out of the list loses its order at that look: its game is asked for no more, the
+/// other game's order stays, and the slot back in the list draws no window by the order it lost.
+#[test]
+fn an_ordered_slot_left_out_of_the_list_loses_its_order() {
+    let table = WindowTable::new();
+    look(&table, &games(), vec![]);
+    assert!(order(&table, "a2"));
+    assert!(order(&table, "b1"));
+    let mut without_a2 = games();
+    without_a2[0].slots.pop();
+    look(&table, &without_a2, vec![]);
+    let game_of = |_: &str, slot: &str| Ok(usize::from(slot == "b1"));
+    assert_eq!(
+        table.orders(std::iter::empty(), game_of, &[], Instant::now()),
+        (vec![1], vec!["test".to_string()])
+    );
     look(&table, &games(), vec![win(0x10, 10, 1)]);
     assert_eq!(filled(&table), [Some(0x10), None, None]);
 }
@@ -304,14 +348,18 @@ fn only_exe_path_and_class_together_fill_a_slot_and_once() {
 
     let twice = vec![
         ListedGame {
+            id: String::new(),
             binding: binding(),
             slots: vec!["a1".into()],
             shown: Default::default(),
+            launcher: None,
         },
         ListedGame {
+            id: String::new(),
             binding: binding(),
             slots: vec!["c1".into()],
             shown: Default::default(),
+            launcher: None,
         },
     ];
     look(&table, &twice, vec![win(0x10, 10, 1)]);
@@ -334,14 +382,14 @@ fn the_six_states_each_from_its_condition() {
     look(&table, &games(), vec![]);
     assert_eq!(table.state("a1", none), Some(SlotState::Closed));
     assert_eq!(table.state("nope", none), None);
-    assert!(table.claim("a1"));
+    assert!(order(&table, "a1"));
     assert_eq!(table.state("a1", launching), Some(SlotState::Launching));
     assert_eq!(
         table.state("a2", launching),
         Some(SlotState::Closed),
-        "not claimed"
+        "not ordered"
     );
-    assert!(table.claim("b1"));
+    assert!(order(&table, "b1"));
     assert_eq!(
         table.state("b1", launching),
         Some(SlotState::Closed),
@@ -404,10 +452,26 @@ fn a_window_made_again_by_its_process_returns_to_its_slot() {
     let table = WindowTable::new();
     look(&table, &games(), vec![win(0x10, 10, 2), win(0x20, 20, 1)]);
     assert_eq!(filled(&table), [Some(0x20), Some(0x10), None]);
+    look_with(
+        &table,
+        &games(),
+        &mut Listed::with(vec![], vec![(10, "ScrydeGame.bin".into())]),
+    );
+    assert!(
+        !order(&table, "a2"),
+        "a slot with its own process is starting"
+    );
+    assert!(order(&table, "a1"));
     look(&table, &games(), vec![win(0x30, 10, 2)]);
     assert_eq!(filled(&table), [None, Some(0x30), None]);
-    assert_eq!(table.state("a1", &[]), Some(SlotState::Closed));
+    assert_eq!(
+        table.state("a1", &[GameLaunch::Pending]),
+        Some(SlotState::Launching)
+    );
     assert_eq!(table.state("a2", &[]), Some(SlotState::Open));
+    // A manual client is indistinguishable from a launched client and fulfills the next order.
+    look(&table, &games(), vec![win(0x30, 10, 2), win(0x40, 40, 3)]);
+    assert_eq!(filled(&table), [Some(0x40), Some(0x30), None]);
 }
 
 /// A process that fills one slot is no other slot's last process: its other empty slot reads
@@ -497,9 +561,11 @@ fn an_edited_list_empties_the_slots_it_no_longer_matches() {
     look(&table, &first_only, vec![win(0x10, 10, 1), other(0x50, 50)]);
     assert_eq!(filled(&table), [Some(0x10), None, None]);
     let rebound = vec![ListedGame {
+        id: String::new(),
         binding: GameBinding::new(OTHER_EXE, OTHER_CLASS),
         slots: vec!["a1".into(), "a2".into()],
         shown: Default::default(),
+        launcher: None,
     }];
     look(&table, &rebound, vec![win(0x10, 10, 1), other(0x50, 50)]);
     assert_eq!(table.window("a1"), Some((0x50, 50)));
@@ -515,7 +581,7 @@ fn the_table_logs_no_window_title() {
     assert_eq!(game_window(1, 1).title, title, "the fake carries a title");
     let log = logged(|| {
         look(&table, &games(), vec![]);
-        assert!(table.claim("a2"));
+        assert!(order(&table, "a2"));
         look(
             &table,
             &games(),
@@ -545,6 +611,15 @@ struct SlotRig {
 
 /// A game capturer's thread made for slot `slot` of [`games`], with no binding of its own.
 fn slot_rig(table: &Arc<WindowTable>, slot: &str) -> SlotRig {
+    slot_rig_of(table, slot, Arc::new(games))
+}
+
+/// [`slot_rig`] over the list `games` says.
+fn slot_rig_of(
+    table: &Arc<WindowTable>,
+    slot: &str,
+    games: Arc<dyn Fn() -> Vec<ListedGame> + Send + Sync>,
+) -> SlotRig {
     let windows: Windows = Arc::new(Mutex::new(Ok(Vec::new())));
     let backend = Arc::new(Mutex::new(BackendWorld::default()));
     let status = Arc::new(GameStatus::new());
@@ -562,7 +637,7 @@ fn slot_rig(table: &Arc<WindowTable>, slot: &str) -> SlotRig {
         target: SlotTarget {
             table: table.clone(),
             slot: slot.into(),
-            games: Arc::new(games),
+            games,
         },
         state: None,
     });
@@ -719,6 +794,7 @@ fn a_sessions_game_capture_carries_no_slot() {
         }),
         make_encoder: Box::new(move || (encoder.make_encoder)()),
         injector: inner.injector.clone(),
+        still_source: None,
     });
     let modes = Arc::new(CaptureModeCell::new(CaptureMode::GameWindow {
         binding: Some(binding()),
@@ -815,8 +891,12 @@ impl WindowSource for TurnsGame {
     fn windows(&mut self, binding: &GameBinding) -> Result<Vec<WindowInfo>, String> {
         self.inner.windows(binding)
     }
-    fn windows_of(&mut self, bindings: &[GameBinding]) -> Result<TableRead, String> {
-        self.inner.windows_of(bindings)
+    fn windows_of(
+        &mut self,
+        bindings: &[GameBinding],
+        launchers: &[GameBinding],
+    ) -> Result<TableRead, String> {
+        self.inner.windows_of(bindings, launchers)
     }
     fn geometry(&mut self, hwnd: usize) -> Result<WindowGeometry, String> {
         self.inner.geometry(hwnd)
@@ -872,4 +952,614 @@ fn a_running_picks_capture_stops_when_the_session_turns_game() {
     within("its stop", || lock(&backend).stopped >= 1);
     capturer.stop();
     assert_eq!(status.snapshot().window, None);
+}
+
+/* ── The launcher rule (game-only-list §6) ── */
+
+const L_EXE: &str = r"C:\Games\Scryde\Launcher\Scryde.exe";
+const L_CLASS: &str = "Tauri Window";
+/// A title with an account's name in it: never logged.
+const L_TITLE: &str = "Scryde — Akkaunt-Aleksei";
+
+fn launcher_binding() -> LauncherBinding {
+    LauncherBinding {
+        exe: L_EXE.into(),
+        class: L_CLASS.into(),
+        title: L_TITLE.into(),
+        program: L_EXE.into(),
+    }
+}
+
+/// [`games`] with game 1 under the launcher rule.
+fn launcher_games() -> Vec<ListedGame> {
+    let mut games = games();
+    games[0].launcher = Some(launcher_binding());
+    games
+}
+
+/// A window of the launcher's program and class, titled `title`, on screen.
+fn lwin(hwnd: usize, pid: u32, title: &str) -> WindowInfo {
+    WindowInfo {
+        hwnd,
+        pid,
+        class: L_CLASS.into(),
+        title: title.into(),
+        exe_name: "Scryde.exe".into(),
+        exe_path: Some(Ok(L_EXE.into())),
+        visible: true,
+        minimized: false,
+        cloaked: false,
+        area: 1280 * 720,
+        started: Some(1),
+    }
+}
+
+const L: usize = 0x700;
+const L_PID: u32 = 70;
+
+fn slot_states(table: &WindowTable) -> [Option<SlotState>; 3] {
+    ["a1", "a2", "b1"].map(|s| table.state(s, &[]))
+}
+
+/// An empty slot of a game under the launcher rule shows its launcher only while exactly one
+/// visible window of the launcher's program and class is there, with the title picked: then every
+/// empty slot of the game shows it (minimized: minimized); none — closed, which may be opened; two
+/// or more, none with the title, a window of its class whose program cannot be read, the same
+/// handle in another process — closed and black. A slot's own window or running process comes
+/// first; another game is untouched. A list that cannot be read is black.
+#[test]
+fn the_launcher_shown_is_exactly_one_visible_window_with_its_title() {
+    use SlotState::{Closed, Launcher, Minimized, Open, Starting};
+    let table = WindowTable::new();
+    let games = launcher_games();
+    let black = |table: &WindowTable, slot: &str| {
+        let v = table.verdict(slot);
+        (v.state, v.window.map(|w| (w.hwnd, w.pid)), v.launcher)
+    };
+    look(&table, &games, vec![]);
+    assert_eq!(
+        slot_states(&table),
+        [Some(Closed), Some(Closed), Some(Closed)]
+    );
+    assert_eq!(black(&table, "a1"), (GameWindowState::Absent, None, false));
+
+    look(&table, &games, vec![lwin(L, L_PID, L_TITLE)]);
+    assert_eq!(
+        slot_states(&table),
+        [Some(Launcher), Some(Launcher), Some(Closed)]
+    );
+    assert_eq!(
+        black(&table, "a2"),
+        (GameWindowState::Shown, Some((L, L_PID)), true)
+    );
+    assert_eq!(table.shown_window("a1"), Some((L, L_PID)));
+    assert_eq!(table.window("a1"), None, "the slot itself stays empty");
+    assert_eq!(table.shown_window("b1"), None);
+
+    let hidden = WindowInfo {
+        visible: false,
+        ..lwin(0x701, L_PID, "Steam friends")
+    };
+    look(&table, &games, vec![lwin(L, L_PID, L_TITLE), hidden]);
+    assert_eq!(
+        slot_states(&table)[0],
+        Some(Launcher),
+        "a hidden window is none"
+    );
+
+    let minimized = WindowInfo {
+        minimized: true,
+        ..lwin(L, L_PID, L_TITLE)
+    };
+    look(&table, &games, vec![minimized]);
+    assert_eq!(slot_states(&table)[0], Some(Minimized));
+    assert_eq!(
+        black(&table, "a1"),
+        (GameWindowState::Minimized, Some((L, L_PID)), true)
+    );
+
+    let unclear: [(&str, Vec<WindowInfo>); 5] = [
+        (
+            "a second window of its program and class",
+            vec![lwin(L, L_PID, L_TITLE), lwin(0x701, L_PID, "Friends")],
+        ),
+        (
+            "two with the title",
+            vec![lwin(L, L_PID, L_TITLE), lwin(0x701, 71, L_TITLE)],
+        ),
+        (
+            "none with the title",
+            vec![lwin(L, L_PID, "Scryde — update")],
+        ),
+        (
+            "a window of its class whose program cannot be read",
+            vec![
+                lwin(L, L_PID, L_TITLE),
+                WindowInfo {
+                    exe_path: Some(Err("access denied".into())),
+                    ..lwin(0x702, 72, "")
+                },
+            ],
+        ),
+        (
+            "the same handle in another process, not the launcher's program",
+            vec![WindowInfo {
+                exe_path: Some(Ok(r"C:\Other\tool.exe".into())),
+                exe_name: "tool.exe".into(),
+                ..lwin(L, 99, L_TITLE)
+            }],
+        ),
+    ];
+    for (why, windows) in unclear {
+        look(&table, &games, vec![lwin(L, L_PID, L_TITLE)]);
+        look(&table, &games, windows);
+        // Past the rest a launcher gone leaves (the last case: no window of it any more).
+        table.age_launchers(LAUNCHER_REST);
+        assert_eq!(
+            slot_states(&table)[..2],
+            [Some(Closed), Some(Closed)],
+            "{why}"
+        );
+        assert_eq!(
+            black(&table, "a1"),
+            (GameWindowState::Absent, None, false),
+            "{why}"
+        );
+        assert_eq!(table.shown_window("a1"), None, "{why}");
+    }
+
+    // The game's own window fills a slot: that slot is the game's, the other still the launcher.
+    look(
+        &table,
+        &games,
+        vec![lwin(L, L_PID, L_TITLE), win(0x10, 10, 1)],
+    );
+    assert_eq!(
+        slot_states(&table),
+        [Some(Open), Some(Launcher), Some(Closed)]
+    );
+    assert_eq!(
+        black(&table, "a1"),
+        (GameWindowState::Shown, Some((0x10, 10)), false)
+    );
+    // Its window gone, its process still running: starting, not the launcher.
+    look(&table, &games, vec![lwin(L, L_PID, L_TITLE)]);
+    let mut running = Listed::of(vec![lwin(L, L_PID, L_TITLE)]);
+    if let Ok(read) = running.read.as_mut() {
+        read.processes.push((10, "ScrydeGame.bin".into()));
+    }
+    look(
+        &table,
+        &games,
+        vec![lwin(L, L_PID, L_TITLE), win(0x10, 10, 1)],
+    );
+    look_with(&table, &games, &mut running);
+    assert_eq!(slot_states(&table)[0], Some(Starting));
+    assert!(!black(&table, "a1").2);
+
+    // Unreadable: black, whatever was seen.
+    look(&table, &games, vec![lwin(L, L_PID, L_TITLE)]);
+    look_with(&table, &games, &mut Listed::failing());
+    assert_eq!(black(&table, "a2"), (GameWindowState::Absent, None, false));
+
+    // Without the rule (no launcher in the list): the same window is nothing.
+    let table = WindowTable::new();
+    look(&table, &self::games(), vec![lwin(L, L_PID, L_TITLE)]);
+    assert_eq!(
+        slot_states(&table),
+        [Some(Closed), Some(Closed), Some(Closed)]
+    );
+}
+
+/// Opening the launcher: a queued place of a game under the rule asks the helper only while no
+/// window of the launcher's program and class is there and the PC can open it; launching until a
+/// window comes; none [`LAUNCHER_OPEN_WITHIN`] after the ask is one failure, and three in a row stop
+/// it (failed) until the failures are forgotten; a window that comes ends the wait and the count.
+/// The game started from it fills the queued place.
+#[test]
+fn the_launcher_opens_only_while_none_is_there_and_three_failures_stop_it() {
+    let table = WindowTable::new();
+    let games = launcher_games();
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    // The games asked, each once (two queued places of one game are one ask).
+    let ask = |table: &WindowTable, slot: &str, launchable: bool, now| {
+        let (mut games, sessions) =
+            table.orders([("s", slot, None)], |_, _| Ok(0), &[launchable], now);
+        games.dedup();
+        (games, sessions)
+    };
+    look(&table, &games, vec![]);
+    assert_eq!(ask(&table, "a1", true, at(0)).0, vec![0]);
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Launching));
+    assert_eq!(
+        table.state("a2", &[]),
+        Some(SlotState::Closed),
+        "not queued"
+    );
+    // The PC cannot open it now: not asked, not launching, nothing counted.
+    assert_eq!(ask(&table, "a1", false, at(30)).0, Vec::<usize>::new());
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Closed));
+    assert_eq!(ask(&table, "a1", true, at(100)).0, vec![0]);
+    assert_eq!(ask(&table, "a1", true, at(159)).0, vec![0]);
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Launching));
+    for (failure, s) in [(1, 160), (2, 220)] {
+        assert_eq!(
+            ask(&table, "a1", true, at(s)).0,
+            vec![0],
+            "after failure {failure}"
+        );
+        assert_eq!(table.state("a1", &[]), Some(SlotState::Launching));
+    }
+    assert_eq!(
+        ask(&table, "a1", true, at(280)).0,
+        Vec::<usize>::new(),
+        "third failure"
+    );
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Failed));
+    assert_eq!(table.state("a2", &[]), Some(SlotState::Failed));
+    assert_eq!(
+        ask(&table, "a2", true, at(400)).0,
+        Vec::<usize>::new(),
+        "stopped"
+    );
+    table.rest_launchers("test: no session under the rule");
+    assert_eq!(
+        table.state("a1", &[]),
+        Some(SlotState::Launching),
+        "still queued: launching again at once"
+    );
+    assert_eq!(ask(&table, "a1", true, at(500)).0, vec![0]);
+
+    // Two failures, then the launcher's window comes: the count starts again.
+    assert_eq!(ask(&table, "a1", true, at(560)).0, vec![0]);
+    assert_eq!(ask(&table, "a1", true, at(620)).0, vec![0]);
+    look(&table, &games, vec![lwin(L, L_PID, "Scryde — loading")]);
+    assert_eq!(
+        ask(&table, "a1", true, at(630)).0,
+        Vec::<usize>::new(),
+        "a window is there"
+    );
+    assert_eq!(
+        table.state("a1", &[]),
+        Some(SlotState::Closed),
+        "unclear: black"
+    );
+    look(&table, &games, vec![lwin(L, L_PID, L_TITLE)]);
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Launcher));
+    let (launch, sessions) = ask(&table, "a2", true, at(640));
+    assert!(launch.is_empty());
+    assert!(
+        sessions.contains(&"s".to_string()),
+        "the orders stay for the game to fill"
+    );
+    assert_eq!(
+        table.state("a2", &[]),
+        Some(SlotState::Launcher),
+        "a2 not queued"
+    );
+    // Closed again, past its rest: three more failures are needed to stop it.
+    look(&table, &games, vec![]);
+    table.age_launchers(LAUNCHER_REST);
+    for s in [700, 760, 820] {
+        assert_eq!(ask(&table, "a1", true, at(s)).0, vec![0], "at {s}");
+    }
+    assert_eq!(ask(&table, "a1", true, at(880)).0, Vec::<usize>::new());
+    table.rest_launchers("test");
+
+    // The game started from the launcher fills the queued place, not the first free one.
+    let table = WindowTable::new();
+    look(&table, &games, vec![]);
+    assert_eq!(ask(&table, "a2", true, at(0)).0, vec![0]);
+    look(&table, &games, vec![lwin(L, L_PID, L_TITLE)]);
+    look(
+        &table,
+        &games,
+        vec![lwin(L, L_PID, L_TITLE), win(0x20, 20, 2)],
+    );
+    assert_eq!(filled(&table), [None, Some(0x20), None]);
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Launcher));
+}
+
+/// A queued place whose own process runs without a window (starting: the game it last held still
+/// running, closing or coming back) does not open the launcher, though no launcher window is there:
+/// the launcher is opened only for a vacant place, by the same reading as its state.
+#[test]
+fn a_queued_place_with_its_process_running_does_not_open_the_launcher() {
+    let table = WindowTable::new();
+    let games = launcher_games();
+    let t0 = Instant::now();
+    let ask = |table: &WindowTable, now| {
+        table
+            .orders([("s", "a1", None)], |_, _| Ok(0), &[true], now)
+            .0
+    };
+    // The game's window filled a1, then went with its process: a1 is vacant, its last process 10.
+    look(&table, &games, vec![win(0x10, 10, 1)]);
+    look(&table, &games, vec![]);
+    assert_eq!(ask(&table, t0), vec![0]);
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Launching));
+    // Process 10 runs again under the game's name with no window: starting, nothing opened, the
+    // opening's clock runs on (one failure when it reaches its limit, not three).
+    let mut running = Listed::of(vec![]);
+    if let Ok(read) = running.read.as_mut() {
+        read.processes.push((10, "ScrydeGame.bin".into()));
+    }
+    look_with(&table, &games, &mut running);
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Starting));
+    assert!(ask(&table, t0 + Duration::from_secs(1)).is_empty());
+    assert!(ask(&table, t0 + LAUNCHER_OPEN_WITHIN * 4).is_empty());
+    // Gone again: vacant, the launcher is opened afresh.
+    look(&table, &games, vec![]);
+    assert_eq!(ask(&table, t0 + LAUNCHER_OPEN_WITHIN * 5), vec![0]);
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Launching));
+}
+
+/// The launcher closes itself after «Играть» while the game's process is not yet tied to a place:
+/// for [`LAUNCHER_REST`] from when it was last seen it is not opened again and the game's vacant
+/// places say starting (black, no window); after the rest they are closed and open it again. A
+/// launcher never seen has no rest.
+#[test]
+fn a_launcher_gone_rests_before_it_is_opened_again() {
+    let table = WindowTable::new();
+    let games = launcher_games();
+    let t0 = Instant::now();
+    let ask = |table: &WindowTable, now| {
+        let (mut games, _) = table.orders([("s", "a1", None)], |_, _| Ok(0), &[true], now);
+        games.dedup();
+        games
+    };
+    look(&table, &games, vec![lwin(L, L_PID, L_TITLE)]);
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Launcher));
+    look(&table, &games, vec![]);
+    assert_eq!(slot_states(&table)[..2], [Some(SlotState::Starting); 2]);
+    let v = table.verdict("a1");
+    assert_eq!(
+        (v.state, v.window.is_none(), v.launcher),
+        (GameWindowState::Starting, true, false)
+    );
+    assert!(
+        ask(&table, t0).is_empty(),
+        "not reopened over the game starting"
+    );
+    table.age_launchers(LAUNCHER_REST - Duration::from_secs(1));
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Starting));
+    assert!(ask(&table, Instant::now()).is_empty());
+    table.age_launchers(Duration::from_secs(1));
+    assert_eq!(
+        table.state("a1", &[]),
+        Some(SlotState::Launching),
+        "queued, the PC can open it: launching at once"
+    );
+    assert_eq!(table.verdict("a1").state, GameWindowState::Absent);
+    assert_eq!(ask(&table, Instant::now()), vec![0], "after the rest");
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Launching));
+
+    // Never seen: no rest.
+    let table = WindowTable::new();
+    look(&table, &games, vec![]);
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Closed));
+    assert_eq!(ask(&table, t0), vec![0]);
+}
+
+/// Nothing of the launcher's binding — its title, its program's path — is ever logged by the
+/// table, whatever it sees.
+#[test]
+fn the_launchers_title_and_path_are_never_logged() {
+    let log = logged(|| {
+        let table = WindowTable::new();
+        let games = launcher_games();
+        look(&table, &games, vec![]);
+        table.orders([("s", "a1", None)], |_, _| Ok(0), &[true], Instant::now());
+        look(&table, &games, vec![lwin(L, L_PID, L_TITLE)]);
+        look(
+            &table,
+            &games,
+            vec![lwin(L, L_PID, L_TITLE), lwin(0x701, 71, "x")],
+        );
+        look(
+            &table,
+            &games,
+            vec![lwin(L, L_PID, L_TITLE), win(0x10, 10, 1)],
+        );
+        let _ = table.verdict("a2");
+        let _ = format!("{:?}", launcher_games());
+        tracing::debug!(games = ?launcher_games(), "test: the list's Debug");
+    });
+    assert!(log.contains("the game's launcher"), "{log}");
+    assert!(!log.contains(L_TITLE) && !log.contains("Akkaunt"), "{log}");
+    assert!(
+        !log.contains(L_EXE) && !log.contains("Launcher\\Scryde"),
+        "{log}"
+    );
+}
+
+/// A slot's capture shows the launcher window in its place — the status says it is the launcher's,
+/// for input — and switches to the game's window started from it like any change of the slot's
+/// window, the launcher's mark gone.
+#[test]
+fn a_slot_capture_shows_the_launcher_then_the_game() {
+    let table = Arc::new(WindowTable::new());
+    let mut r = slot_rig_of(&table, "a1", Arc::new(launcher_games));
+    r.show(Ok(vec![lwin(L, L_PID, L_TITLE)]));
+    r.step(0);
+    assert_eq!(lock(&r.backend).started, vec![(L, 1)]);
+    let snap = r.status.snapshot();
+    assert_eq!((snap.window, snap.launcher), (Some((L, L_PID)), true));
+    r.status.set_geometry(CaptureGeometry {
+        hwnd: L,
+        client: ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        },
+        source: (1280, 720),
+    });
+    assert!(r.status.game_scope().window.expect("in scope").launcher);
+
+    r.show(Ok(vec![lwin(L, L_PID, L_TITLE), win(0x10, 10, 1)]));
+    r.step(FINDER_POLL.as_millis() as u64);
+    assert_eq!(lock(&r.backend).started, vec![(L, 1), (0x10, 2)]);
+    let snap = r.status.snapshot();
+    assert_eq!((snap.window, snap.launcher), (Some((0x10, 10)), false));
+
+    // A second launcher window with the game gone: black, nothing shown.
+    r.show(Ok(vec![
+        lwin(L, L_PID, L_TITLE),
+        lwin(0x701, 71, "Friends"),
+    ]));
+    r.run(2 * FINDER_POLL.as_millis() as u64, 2_000);
+    assert_eq!(lock(&r.backend).started.len(), 2, "never shown");
+    assert_eq!(r.status.snapshot().state, GameWindowState::Absent);
+}
+
+/// The queue's look over game 1's `a1` for a session on it (`on`) or one that has left it.
+fn ask_a1(table: &WindowTable, on: bool, now: Instant) -> Vec<usize> {
+    let (mut games, _) = table.orders(
+        on.then_some(("s", "a1", None)),
+        |_, _| {
+            if on {
+                Ok(0)
+            } else {
+                Err("test: the session left the place")
+            }
+        },
+        &[true],
+        now,
+    );
+    games.dedup();
+    games
+}
+
+/// Leaving the place and coming back within the wait does not reset the opening's clock: an
+/// opening that reaches [`LAUNCHER_OPEN_WITHIN`] without a launcher window is one failure, left or
+/// not, and three end in `failed`.
+#[test]
+fn leaving_and_returning_does_not_dodge_the_three_failures() {
+    let table = WindowTable::new();
+    let games = launcher_games();
+    look(&table, &games, vec![]);
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    for round in 0..3u64 {
+        let base = round * 70;
+        assert_eq!(ask_a1(&table, true, at(base)), vec![0], "round {round}");
+        assert!(ask_a1(&table, false, at(base + 30)).is_empty());
+        assert_eq!(table.state("a1", &[]), Some(SlotState::Closed), "left");
+        assert_eq!(ask_a1(&table, true, at(base + 50)), vec![0], "back");
+        assert!(
+            ask_a1(&table, false, at(base + 65)).is_empty(),
+            "left again"
+        );
+    }
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Failed));
+    assert!(ask_a1(&table, true, at(300)).is_empty(), "no more openings");
+}
+
+/// A window of the launcher's program and class seen ends the failures even with no opening
+/// under way; the game's own window coming ends an opening under way without a failure.
+#[test]
+fn a_launcher_seen_or_the_game_coming_resets_the_failures() {
+    let table = WindowTable::new();
+    let games = launcher_games();
+    look(&table, &games, vec![]);
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let two_failures = |table: &WindowTable, from: u64| {
+        for round in 0..2u64 {
+            let base = from + round * 70;
+            assert_eq!(ask_a1(table, true, at(base)), vec![0]);
+            assert!(ask_a1(table, false, at(base + 61)).is_empty());
+        }
+    };
+    two_failures(&table, 0);
+    // The launcher shows up with nothing waited for, and goes again; past its rest.
+    look(&table, &games, vec![lwin(L, L_PID, L_TITLE)]);
+    assert!(ask_a1(&table, false, at(200)).is_empty());
+    look(&table, &games, vec![]);
+    table.age_launchers(LAUNCHER_REST);
+    two_failures(&table, 300);
+    assert_eq!(
+        table.state("a1", &[]),
+        Some(SlotState::Closed),
+        "two, not three"
+    );
+
+    // The game's window comes while an opening is under way: no failure from it.
+    assert_eq!(ask_a1(&table, true, at(500)), vec![0]);
+    look(&table, &games, vec![win(0x10, 10, 1)]);
+    look(&table, &games, vec![]);
+    two_failures(&table, 600);
+    assert_eq!(
+        table.state("a1", &[]),
+        Some(SlotState::Closed),
+        "started again"
+    );
+    assert_eq!(ask_a1(&table, true, at(800)), vec![0]);
+    assert!(ask_a1(&table, false, at(861)).is_empty());
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Failed));
+}
+
+/// While the windows cannot be read no launcher is asked for and no launcher window is named for
+/// the front; after the next good read, as before.
+#[test]
+fn an_unreadable_window_list_asks_no_launcher_and_names_none() {
+    let table = WindowTable::new();
+    let games = launcher_games();
+    look(&table, &games, vec![lwin(L, L_PID, L_TITLE)]);
+    assert_eq!(table.shown_window("a1"), Some((L, L_PID)));
+    look_with(&table, &games, &mut Listed::failing());
+    assert_eq!(table.shown_window("a1"), None);
+    assert_eq!(table.verdict("a1").window, None);
+
+    let table = WindowTable::new();
+    look(&table, &games, vec![]);
+    let t0 = Instant::now();
+    assert_eq!(ask_a1(&table, true, t0), vec![0]);
+    look_with(&table, &games, &mut Listed::failing());
+    assert!(ask_a1(&table, true, t0 + Duration::from_secs(1)).is_empty());
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Closed));
+    look(&table, &games, vec![]);
+    assert_eq!(ask_a1(&table, true, t0 + Duration::from_secs(2)), vec![0]);
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Launching));
+}
+
+/// The launcher's failures and rest belong to its game and to that launcher: another game at the
+/// same position, or another launcher picked, starts clean.
+#[test]
+fn another_game_or_launcher_at_the_same_position_starts_clean() {
+    let table = WindowTable::new();
+    let games = launcher_games();
+    look(&table, &games, vec![]);
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    for round in 0..3u64 {
+        assert_eq!(ask_a1(&table, true, at(round * 61)), vec![0]);
+    }
+    assert!(ask_a1(&table, true, at(183)).is_empty());
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Failed));
+
+    let mut other_launcher = launcher_games();
+    if let Some(l) = other_launcher[0].launcher.as_mut() {
+        l.exe = r"C:\Games\Scryde\Launcher\Other.exe".into();
+    }
+    look(&table, &other_launcher, vec![]);
+    assert_eq!(
+        table.state("a1", &[]),
+        Some(SlotState::Closed),
+        "another launcher"
+    );
+
+    look(&table, &games, vec![lwin(L, L_PID, L_TITLE)]);
+    look(&table, &games, vec![]);
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Starting), "resting");
+    let mut other_game = launcher_games();
+    other_game[0].id = "g9".into();
+    look(&table, &other_game, vec![]);
+    assert_eq!(
+        table.state("a1", &[]),
+        Some(SlotState::Closed),
+        "another game: no rest"
+    );
 }

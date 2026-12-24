@@ -1153,8 +1153,9 @@ mod imp {
             | InputMessage::ClipboardSync { .. }
             | InputMessage::ClipboardSet(_)
             | InputMessage::PlaceSelect { .. }
-            | InputMessage::PlacesQuery
-            | InputMessage::WindowListQuery { .. } => {}
+            | InputMessage::PlacesQuery { .. }
+            | InputMessage::WindowListQuery { .. }
+            | InputMessage::StillQuery { .. } => {}
         }
     }
 

@@ -14,8 +14,8 @@ mod games;
 
 use games::GameField;
 pub use games::{
-    GameEdit, GameEntry, GameRule, GameWindowSlot, GamesLoaded, GamesRead, Refused, GAMES_MAX,
-    GAME_WINDOWS_MAX,
+    GameEdit, GameEntry, GameRule, GameWindowSlot, GamesLoaded, GamesRead, LauncherBinding,
+    Refused, GAMES_MAX, GAME_WINDOWS_MAX,
 };
 
 /// Default signaling endpoint.

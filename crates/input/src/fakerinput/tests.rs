@@ -1549,6 +1549,24 @@ fn key_msg(d: u8, code: &str) -> InputMessage {
     }
 }
 
+/// F1–F12 are the driver's by their usages; F13–F24 are left to `SendInput`; another spelling of a
+/// function key, or a number past them, is no key on either path.
+#[test]
+fn function_keys_have_one_spelling() {
+    for n in 1..=12 {
+        assert_eq!(key(&format!("F{n}")), Some(Key::Usage(0x39 + n)), "F{n}");
+    }
+    for n in 13..=24 {
+        let code = format!("F{n}");
+        assert_eq!(key(&code), None, "{code}");
+        assert!(maps_key(&code), "{code}");
+    }
+    for bad in ["F0", "F012", "F+12", "F25"] {
+        assert_eq!(key(bad), None, "{bad}");
+        assert!(!maps_key(bad), "{bad}");
+    }
+}
+
 /// The backend confines input rather than dropping it, so the scope does not decide: a key either
 /// path maps can hold, in game scope too, and so can a button; a code neither maps cannot. Pure:
 /// no device is opened, nothing is injected.
@@ -1561,7 +1579,7 @@ fn the_backend_says_a_press_can_hold_when_a_path_maps_its_key() {
             assert!(backend.press_may_hold(&key_msg(1, code), &scope), "{code}");
         }
         assert!(backend.press_may_hold(&InputMessage::Down { b: 0 }, &scope));
-        for code in ["", "Bogus", "F24x"] {
+        for code in ["", "Bogus", "F24x", "F012", "F+12"] {
             assert!(
                 !backend.press_may_hold(&key_msg(1, code), &scope),
                 "{code:?}"

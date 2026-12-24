@@ -19,8 +19,10 @@
 //! that the helper opens and closes again on every tick. Absent (the app is not running),
 //! unreadable or not set: nothing is done. It is a permission, not a command — a process that
 //! forges it can only make the helper launch, focus or raise the game the owner approved, or close
-//! that game when it runs with no window. A name the app adds ([`front_name`]) only chooses which
-//! of the record's own windows comes forward, and never permits anything by itself.
+//! that game when it runs with no window, or start the launcher the owner approved for a game
+//! (at most once per 60 s) and bring its window forward. A name the app adds
+//! ([`front_name`]) only chooses which of the record's own windows — the game's or its
+//! launcher's — comes forward, and never permits anything by itself.
 //!
 //! Its log ([`log`]) and `state.json` go to the install directory when it runs elevated, and to
 //! `user\` there (writable by the owner) when it does not: an elevated helper never writes where
@@ -36,6 +38,10 @@
 //! with every build even when nothing here did. Bump the revision with every change to what the
 //! helper does (its supervisor, how it reads the record, launches, closes, focuses or raises the
 //! game, its log or `state.json` as the app reads them), and only then.
+//!
+//! Revision 4 adds a game's launcher (the record's `launcher`, «Открывать лаунчер»). For a record
+//! without one it behaves exactly as revision 3, so the app asks for revision 4 only where the
+//! record has a launcher; anywhere else a revision-3 helper is not asked to update.
 
 mod launch;
 mod log;
@@ -55,7 +61,7 @@ pub use record::{
     check_class, check_games, check_launch_exe, check_path, default_launch_exe, file_name,
     layers_require_admin, manifest_execution_level, manifest_text, run_level_for, same_path,
     share_program, sort_games, task_level, valid_sid, ExecutionLevel, GameEntry, GamesRecord,
-    Record, RunLevel, GAMES_MAX, RECORD_FORMAT, RECORD_FORMAT_GAMES,
+    LauncherEntry, Record, RunLevel, GAMES_MAX, RECORD_FORMAT, RECORD_FORMAT_GAMES,
 };
 pub use supervisor::{
     backoff, focus_delay, slow_tick, CloseRequest, ClosedWindow, Desktop, FocusMethod,
@@ -90,7 +96,8 @@ pub fn front_name(pid: u32, window: usize) -> String {
 /// The event the app holds — its existence is the word — while a session waits on a closed window
 /// of game `index` of the record (its place in the record's list): with [`SIGNAL_NAME`], what lets
 /// the helper launch that game. A yes or no, never a path. Not read for a record of one game with
-/// one window: there `Allow` alone is the word, as before places.
+/// one window: there `Allow` alone is the word, as before places — but always for a game's
+/// launcher, which `Allow` alone never starts.
 pub fn launch_name(index: usize) -> String {
     format!(r"Local\AFKLink.GameHelper.Launch.{index}")
 }
@@ -121,7 +128,10 @@ pub const TASK_PRIORITY: u8 = 5;
 /// helper installed by an earlier release works on without a prompt.
 ///
 /// 2: the game raised above another program's window that lies over it while it has the front.
-pub const HELPER_REVISION: u32 = 3;
+/// 4: a game's launcher — started on `Launch.<index>`, its named window brought forward; a record
+/// without a launcher is served exactly as by revision 3, and the app asks for 4 only where the
+/// record has one.
+pub const HELPER_REVISION: u32 = 4;
 
 /// Whether the app names `window` of `pid` now ([`front_name`]), as the helper reads it on each look:
 /// `Ok(true)` the event exists, `Ok(false)` it does not, `Err` not read (another kind of object).

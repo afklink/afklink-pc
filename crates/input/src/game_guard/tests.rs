@@ -13,8 +13,8 @@ use afklink_core::traits::{GameFocus, GameInputWindow, GameScope, InputScope};
 use afklink_protocol::{GameWindowState, InputMessage, KeySource, Mods};
 
 use super::{
-    activation_pixel, sendinput_reaches, Activation, Admission, GameGuard, GuardHost, Reach,
-    WindowAt, ACTIVATION_EVERY, FOCUS_ATTEMPT_EVERY,
+    activation_pixel, sendinput_reaches, Activation, Admission, GameGuard, GuardHost, GuiThread,
+    Reach, WindowAt, ACTIVATION_EVERY, FOCUS_ATTEMPT_EVERY,
 };
 use crate::cursor_sync::{Elevation, ForegroundInfo};
 
@@ -26,6 +26,10 @@ const OVERLAY: usize = 0x30;
 const OVERLAY_PID: u32 = 5151;
 /// Another window of the game's own process: a dialog of the game.
 const GAME_DIALOG: usize = 0x41000;
+/// A game's launcher shown in its place, and a dropdown of the launcher's own process.
+const LAUNCHER: usize = 0x60000;
+const LAUNCHER_PID: u32 = 7777;
+const LAUNCHER_POPUP: usize = 0x61000;
 
 /// The game's client area: a windowed game at +12+47, 3576×2268.
 fn client() -> ScreenRect {
@@ -44,6 +48,7 @@ fn game() -> InputScope {
             hwnd: GAME,
             pid: GAME_PID,
             client: client(),
+            launcher: false,
         }),
     })
 }
@@ -75,6 +80,13 @@ struct FakePc {
     buttons: u32,
     /// Windows whose process was opened for a line (`describe`).
     described: u32,
+    /// The top-level window, and its process, under every pixel no other window covers.
+    main: (usize, u32),
+    /// A dropdown of the launcher's own process over this rectangle (its own top-level window).
+    popup: Option<(i32, i32, i32, i32)>,
+    /// What `GetGUIThreadInfo` answers, and how often it was read.
+    gui: Result<GuiThread, String>,
+    gui_reads: u32,
 }
 
 impl FakePc {
@@ -96,6 +108,13 @@ impl FakePc {
             driver_open: true,
             buttons: 0,
             described: 0,
+            main: (GAME, GAME_PID),
+            popup: None,
+            gui: Ok(GuiThread {
+                mode: None,
+                focus_root: LAUNCHER,
+            }),
+            gui_reads: 0,
         }
     }
 }
@@ -112,6 +131,7 @@ impl GuardHost for FakePc {
     fn window_pid(&mut self, window: usize) -> u32 {
         match window {
             GAME | GAME_DIALOG => GAME_PID,
+            LAUNCHER | LAUNCHER_POPUP => LAUNCHER_PID,
             OVERLAY => OVERLAY_PID,
             NOTEPAD => NOTEPAD_PID,
             _ => 0,
@@ -153,7 +173,15 @@ impl GuardHost for FakePc {
         if self.window_error {
             return Err("WindowFromPoint: no window there".into());
         }
-        Ok(if inside(self.overlay, px, py) {
+        let (main, main_pid) = self.main;
+        Ok(if inside(self.popup, px, py) {
+            WindowAt {
+                hwnd: LAUNCHER_POPUP,
+                pid: LAUNCHER_PID,
+                root: LAUNCHER_POPUP,
+                root_pid: LAUNCHER_PID,
+            }
+        } else if inside(self.overlay, px, py) {
             WindowAt {
                 hwnd: OVERLAY,
                 pid: OVERLAY_PID,
@@ -164,15 +192,15 @@ impl GuardHost for FakePc {
             WindowAt {
                 hwnd: 0x50,
                 pid: OVERLAY_PID,
-                root: GAME,
-                root_pid: GAME_PID,
+                root: main,
+                root_pid: main_pid,
             }
         } else {
             WindowAt {
-                hwnd: GAME,
-                pid: GAME_PID,
-                root: GAME,
-                root_pid: GAME_PID,
+                hwnd: main,
+                pid: main_pid,
+                root: main,
+                root_pid: main_pid,
             }
         })
     }
@@ -191,6 +219,12 @@ impl GuardHost for FakePc {
 
     fn held_buttons(&mut self) -> u32 {
         self.buttons
+    }
+
+    fn gui_thread(&mut self, window: usize) -> Result<GuiThread, String> {
+        assert_eq!(window, LAUNCHER, "only the launcher's thread is read");
+        self.gui_reads += 1;
+        self.gui.clone()
     }
 }
 
@@ -967,11 +1001,16 @@ fn the_covered_mark_goes_when_the_look_changes() {
             hwnd: GAME_DIALOG,
             pid: GAME_PID,
             client: client(),
+            launcher: false,
         }),
     });
     r.pc.foreground = GAME_DIALOG;
     r.at(500);
-    assert_eq!(r.watch(&relaunched), (GameFocus::Focused, false));
+    assert_eq!(
+        r.watch(&relaunched),
+        (GameFocus::Focused, true),
+        "another window in front for the place: everything held is released"
+    );
 }
 
 /// The mark's setting names the window over the game (its exe), and its clearing says why; a flood
@@ -1506,6 +1545,7 @@ fn no_activation_click_off_the_monitor_off_the_game_or_without_a_target() {
                     right: 4000,
                     bottom: 1000,
                 },
+                launcher: false,
             }),
         });
         r.admit(m(0.9, 0.5), &wide);
@@ -1707,4 +1747,210 @@ fn the_activation_click_is_said_with_what_brought_the_game_back() {
     ] {
         assert!(log.contains(said), "{said:?} missing:\n{log}");
     }
+}
+
+/* ── A game's launcher shown in its place (game-only-list §6.2) ── */
+
+fn launcher() -> InputScope {
+    InputScope::Game(GameScope {
+        state: GameWindowState::Shown,
+        window: Some(GameInputWindow {
+            hwnd: LAUNCHER,
+            pid: LAUNCHER_PID,
+            client: client(),
+            launcher: true,
+        }),
+    })
+}
+
+/// A rig on the launcher: in front, the window under every free pixel.
+fn launcher_rig() -> Rig {
+    let mut r = Rig::new();
+    r.pc.foreground = LAUNCHER;
+    r.pc.main = (LAUNCHER, LAUNCHER_PID);
+    r
+}
+
+impl Rig {
+    fn send_launcher(&mut self, event: InputMessage) -> Option<InputMessage> {
+        self.admit(event, &launcher()).event
+    }
+}
+
+/// A press or the wheel onto a dropdown or a dialog of the launcher's own process — its own
+/// top-level window, which the picture does not show — goes nowhere and marks nothing covered; onto
+/// the launcher's window itself, or a child of another process inside it (a browser's), it goes.
+/// A game's own dialog under a press still takes it (the press rule by process).
+#[test]
+fn a_press_onto_the_launchers_dropdown_or_dialog_does_not_pass() {
+    let mut r = launcher_rig();
+    assert!(r.send_launcher(InputMessage::Down { b: 0 }).is_some());
+    assert!(r.send_launcher(wheel()).is_some());
+    r.pc.embedded = Some((900, 900, 1100, 1100));
+    assert!(
+        r.send_launcher(InputMessage::Down { b: 0 }).is_some(),
+        "a child of another process inside the launcher's window is the launcher's"
+    );
+    r.pc.embedded = None;
+    r.pc.popup = Some((900, 900, 1100, 1100));
+    assert_eq!(r.send_launcher(InputMessage::Down { b: 0 }), None);
+    assert_eq!(r.send_launcher(wheel()), None, "nor the wheel");
+    assert_eq!(r.pc.described, 0, "its own process: nothing opened");
+    assert_eq!(
+        r.watch(&launcher()),
+        (GameFocus::Focused, false),
+        "a dropdown of its own is no cover"
+    );
+    r.pc.target = None;
+    assert_eq!(
+        r.send_launcher(wheel()),
+        None,
+        "an unreadable cursor: nothing"
+    );
+    r.pc.target = Some((1000, 1000));
+    r.pc.window_error = true;
+    assert_eq!(r.send_launcher(InputMessage::Down { b: 0 }), None);
+    assert!(
+        r.admit(InputMessage::Up { b: 0 }, &launcher())
+            .event
+            .is_some(),
+        "releases always pass"
+    );
+
+    // The same window of the same process, but another process under that handle: not it.
+    let mut r = launcher_rig();
+    r.pc.main = (LAUNCHER, GAME_PID);
+    assert_eq!(r.send_launcher(InputMessage::Down { b: 0 }), None);
+}
+
+/// Keys and text go into the launcher only while its thread is in no menu, system-menu,
+/// popup-menu, move or size mode and its keyboard focus is inside it — one read per key; a read
+/// that fails drops them. Releases pass. A game's window is never read so.
+#[test]
+fn keys_do_not_pass_in_menu_mode_or_with_focus_outside_the_launcher() {
+    let mut r = launcher_rig();
+    assert!(r.send_launcher(key("KeyA", true)).is_some());
+    assert!(r.send_launcher(text("login")).is_some());
+    assert_eq!(r.pc.gui_reads, 2, "one read per key or text");
+    for gui in [
+        Ok(GuiThread {
+            mode: Some("menu"),
+            focus_root: LAUNCHER,
+        }),
+        Ok(GuiThread {
+            mode: Some("system menu"),
+            focus_root: LAUNCHER,
+        }),
+        Ok(GuiThread {
+            mode: Some("move or size"),
+            focus_root: LAUNCHER,
+        }),
+        Ok(GuiThread {
+            mode: None,
+            focus_root: LAUNCHER_POPUP,
+        }),
+        Ok(GuiThread {
+            mode: None,
+            focus_root: 0,
+        }),
+        Err("GetGUIThreadInfo: access denied".into()),
+    ] {
+        r.pc.gui = gui.clone();
+        assert_eq!(r.send_launcher(key("KeyB", true)), None, "{gui:?}");
+        assert_eq!(
+            r.send_launcher(key("KeyA", true)),
+            None,
+            "a repeat too: {gui:?}"
+        );
+        assert_eq!(r.send_launcher(text("x")), None, "{gui:?}");
+        assert!(
+            r.send_launcher(key("KeyA", false)).is_some(),
+            "a release passes: {gui:?}"
+        );
+    }
+
+    let mut r = Rig::new();
+    assert!(r.passes(key("KeyA", true)));
+    assert!(r.passes(InputMessage::Down { b: 0 }));
+    assert_eq!(r.pc.gui_reads, 0, "a game's thread is never read");
+}
+
+/// F12, Ctrl+Shift+I/J/C and Alt+Space never reach the launcher, whichever key comes second, and
+/// their releases go with them; Alt+F4 still passes. In a game they all pass, as before.
+#[test]
+fn developer_tools_and_the_system_menu_keys_do_not_pass_in_the_launcher() {
+    let combos: [&[&str]; 7] = [
+        &["F12"],
+        &["ControlLeft", "F12"],
+        &["ControlLeft", "ShiftLeft", "KeyI"],
+        &["KeyI", "ShiftRight", "ControlRight"],
+        &["ControlLeft", "ShiftLeft", "KeyJ"],
+        &["ShiftLeft", "ControlLeft", "KeyC"],
+        &["AltLeft", "Space"],
+    ];
+    for keys in combos {
+        let mut r = launcher_rig();
+        let (last, first) = keys.split_last().unwrap();
+        for k in first {
+            assert!(r.send_launcher(key(k, true)).is_some(), "{k} of {keys:?}");
+        }
+        assert_eq!(r.send_launcher(key(last, true)), None, "{keys:?}");
+        assert_eq!(
+            r.send_launcher(key(last, false)),
+            None,
+            "its release goes with it: {keys:?}"
+        );
+        // In a game: the same keys pass.
+        let mut g = Rig::new();
+        for k in keys.iter() {
+            assert!(g.passes(key(k, true)), "{k} of {keys:?} in a game");
+        }
+    }
+    let mut r = launcher_rig();
+    assert!(r.send_launcher(key("AltLeft", true)).is_some());
+    assert!(r.send_launcher(key("F4", true)).is_some(), "Alt+F4 passes");
+    assert!(
+        r.send_launcher(key("KeyI", true)).is_some(),
+        "I alone passes"
+    );
+}
+
+/// Every spelling of F12 the keymaps take is one the launcher's table names: another one (`F012`,
+/// `F+12`) is no key, and the backend stops it before the guard.
+#[test]
+fn no_other_spelling_of_f12_passes_the_guard_and_the_keymaps() {
+    for code in ["F12", "F012", "F0012", "F+12", "F12 ", "f12"] {
+        let mapped = crate::fakerinput::maps_key(code);
+        assert_eq!(mapped, code == "F12", "{code:?}");
+        let reaches = mapped && launcher_rig().send_launcher(key(code, true)).is_some();
+        assert!(!reaches, "{code:?} reaches the launcher");
+    }
+}
+
+/// The window filling the place changes while it has the front — the launcher's, then the game's
+/// started from it, or back: everything held is released, for the launcher and a game alike.
+#[test]
+fn a_launcher_to_game_window_change_releases_held_input() {
+    let mut r = launcher_rig();
+    assert!(r.send_launcher(key("ShiftLeft", true)).is_some());
+    assert!(!r.admit(m(0.5, 0.5), &launcher()).release);
+    r.pc.foreground = GAME;
+    r.pc.main = (GAME, GAME_PID);
+    let changed = r.admit(m(0.5, 0.5), &game());
+    assert!(changed.release, "launcher → game releases");
+    assert_eq!(r.guard.books().0, 0, "nothing held any more");
+    assert!(!r.admit(m(0.5, 0.5), &game()).release, "once");
+    assert!(r.passes(key("KeyW", true)));
+    r.pc.foreground = LAUNCHER;
+    r.pc.main = (LAUNCHER, LAUNCHER_PID);
+    assert!(r.admit(m(0.5, 0.5), &launcher()).release, "game → launcher");
+    // The focus watch sees the change too.
+    r.pc.foreground = GAME;
+    let InputScope::Game(g) = game() else {
+        unreachable!()
+    };
+    assert_eq!(
+        r.guard.watch(&g, &mut r.pc, r.now),
+        (GameFocus::Focused, true)
+    );
 }

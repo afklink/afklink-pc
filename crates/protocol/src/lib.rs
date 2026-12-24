@@ -110,10 +110,12 @@ pub use metrics::{
 pub use party::{PartyAckOp, PartyAckResult, PartyDelegation};
 pub use places::{
     is_place_id, is_place_text, GamePlace, GameRule, MonitorPlace, Place, PlaceGame,
-    PlaceInputHold, PlaceList, PlaceRefusal, PlaceState, PlaceStates, WindowList, WindowListEntry,
-    WindowListRefusal, WindowPlace, APP_MAX, MAX_PLACES, MONITORS_MAX, MONITOR_NUMBER_MAX,
-    MONITOR_PIXELS_MAX, NAME_MAX, ORIGIN_MAX, PLACES_MESSAGE_BYTES, PLACE_ID_MAX_LEN, TITLE_MAX,
-    WINDOW_LIST_MAX, WINDOW_PIXELS_MAX, WINDOW_PLACES_MAX,
+    PlaceInputHold, PlaceList, PlaceRefusal, PlaceState, PlaceStates, Still, WindowList,
+    WindowListEntry, WindowListRefusal, WindowPlace, APP_MAX, MAX_PLACES, MONITORS_MAX,
+    MONITOR_NUMBER_MAX, MONITOR_PIXELS_MAX, NAME_MAX, ORIGIN_MAX, PLACES_MESSAGE_BYTES,
+    PLACE_ID_MAX_LEN, STILL_BYTES_MAX, STILL_CHUNKS_MAX, STILL_CHUNK_BYTES, STILL_CHUNK_CHARS,
+    STILL_PC_GAP_MS, STILL_SIDE_MAX, TITLE_MAX, WINDOW_LIST_MAX, WINDOW_PIXELS_MAX,
+    WINDOW_PLACES_MAX,
 };
 pub use roles::{
     BindingRole, OwnerRequestKind, OwnerRequestReason, OwnerRequestState, OwnerStateKind,

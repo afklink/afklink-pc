@@ -1,0 +1,43 @@
+{
+  "t": "pl",
+  "rev": 1,
+  "active": "gw-90d3f61a",
+  "list": [
+    {
+      "kind": "game",
+      "id": "gw-4b9e21c0",
+      "g": 1,
+      "n": 1,
+      "name": "Основа",
+      "w": 1600,
+      "h": 900
+    },
+    {
+      "kind": "game",
+      "id": "gw-90d3f61a",
+      "g": 1,
+      "n": 2,
+      "name": "Бафер",
+      "w": 1024,
+      "h": 640
+    },
+    {
+      "kind": "game",
+      "id": "gw-2e7c5d48",
+      "g": 2,
+      "n": 1
+    }
+  ],
+  "games": [
+    {
+      "g": 1,
+      "name": "Lineage II",
+      "rule": "launcher"
+    },
+    {
+      "g": 2,
+      "rule": "none"
+    }
+  ],
+  "re": 1
+}

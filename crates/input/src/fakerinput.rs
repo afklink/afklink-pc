@@ -46,6 +46,7 @@ use std::sync::Mutex;
 use std::sync::{Arc, Condvar};
 use std::time::{Duration, Instant};
 
+use afklink_core::owner_hotkeys::function_key;
 use afklink_core::sync::lock;
 use afklink_core::traits::InputInjector;
 #[cfg(windows)]
@@ -633,7 +634,7 @@ const CAPS_LOCK: Key = Key::Usage(0x39);
 /// ([`super::code_to_vk`]). A code neither maps goes nowhere: [`SessionInputBackend`] stops its
 /// message before the guard.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn maps_key(code: &str) -> bool {
+pub(crate) fn maps_key(code: &str) -> bool {
     key(code).is_some() || super::code_to_vk(code).is_some()
 }
 
@@ -650,8 +651,8 @@ fn key(code: &str) -> Option<Key> {
             return Some(Key::Usage(if c == b'0' { 0x27 } else { c - b'1' + 0x1e }));
         }
     }
-    if let Some(n) = code.strip_prefix('F').and_then(|s| s.parse::<u8>().ok()) {
-        if (1..=12).contains(&n) {
+    if let Some(n) = function_key(code) {
+        if n <= 12 {
             return Some(Key::Usage(0x3a + n - 1));
         }
         // F13..24 are outside upstream's keyboard descriptor Usage Maximum (0x65).

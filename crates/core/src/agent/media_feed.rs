@@ -192,6 +192,7 @@ impl MediaFeed {
             make_game_capturer: Box::new(move |_| Ok(Box::new(Feed(bridge.clone())))),
             make_encoder: Box::new(move || factory()),
             injector: Arc::new(NoInput),
+            still_source: None,
         });
         // No places here: the host owns its capture, and a viewer's `pls` or `plq` is not one of
         // the media controls this session takes (`Self::viewer_message`).
@@ -548,5 +549,82 @@ mod tests {
         gate.revoke();
         publisher.publish(frame, now);
         assert!(fed.receive_latest(&frames, Duration::ZERO).is_err());
+    }
+
+    /// A media-only host decides what is sent again: the loop repeats no frame of its feed.
+    #[test]
+    fn the_loop_repeats_no_frame_of_a_hosts_feed() {
+        use crate::pipeline::fakes::{fake_backends, session_capture, test_frame};
+        let gate = Arc::new(TestAdmission::default());
+        gate.open.store(true, Ordering::SeqCst);
+        let publisher = Arc::new(FramePublisher {
+            frames: LatestFrame::new(true),
+            gate,
+            started: Instant::now(),
+            healthy: Arc::new(|| true),
+        });
+        let backends = fake_backends(&Arc::default(), &Arc::default());
+        let (source, ..) = session_capture(backends.clone(), CaptureMode::Monitor);
+        let target = Arc::new(QualityTarget::default());
+        target.set_target_kbps(4_000);
+        let (frame_tx, frame_rx) = std::sync::mpsc::channel();
+        let mut capturer = source.make().unwrap();
+        capturer.start(frame_tx.clone(), target.clone()).unwrap();
+        let pending_kf = Arc::new(AtomicBool::new(false));
+        let supervisor = crate::pipeline::Supervisor::new(
+            Arc::new(crate::pipeline::PipelineHealth::new(Instant::now())),
+            source,
+            Arc::new(Mutex::new(capturer)),
+            frame_tx,
+            target.clone(),
+            pending_kf.clone(),
+            Instant::now(),
+        );
+        let (tx, mut media) = mpsc::channel(16);
+        let sink = MediaSink {
+            tx,
+            queued_bytes: Arc::default(),
+            nacks: Arc::default(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let control = EncodeControl {
+            stop: stop.clone(),
+            feed: Some(publisher.clone()),
+        };
+        let encoder = (backends.make_encoder)().unwrap();
+        let thread = std::thread::spawn(move || {
+            encode_loop(
+                encoder,
+                frame_rx,
+                sink,
+                control,
+                target,
+                Arc::default(),
+                supervisor,
+                &crate::keyframe_window::ViewerAsks::default(),
+            )
+        });
+        let mut next_is_keyframe = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(sample) = media.try_recv() {
+                    return Some(sample.is_keyframe);
+                }
+                if Instant::now() > deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        publisher.publish(test_frame(), Instant::now());
+        assert_eq!(next_is_keyframe(), Some(true));
+        pending_kf.store(true, Ordering::SeqCst);
+        // Several waits for a frame: a repeat would be sent now, and the live frame be a delta.
+        std::thread::sleep(Duration::from_millis(450));
+        publisher.publish(test_frame(), Instant::now());
+        assert_eq!(next_is_keyframe(), Some(true), "the request waited");
+        assert!(media.try_recv().is_err(), "a frame was repeated");
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(thread.join().unwrap(), None);
     }
 }

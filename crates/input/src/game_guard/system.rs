@@ -8,11 +8,12 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
-    SetForegroundWindow, WindowFromPoint, GA_ROOT, SM_CXSCREEN, SM_CYSCREEN,
+    GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
+    SetForegroundWindow, WindowFromPoint, GA_ROOT, GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE,
+    GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, SM_CXSCREEN, SM_CYSCREEN,
 };
 
-use super::{GuardHost, WindowAt};
+use super::{GuardHost, GuiThread, WindowAt};
 use crate::cursor_sync::system::SystemCursor;
 use crate::cursor_sync::{CursorWorld, Elevation, ForegroundInfo};
 use crate::SendInputInjector;
@@ -96,6 +97,44 @@ impl GuardHost for SystemGuard<'_> {
 
     fn driver_open(&self) -> bool {
         self.driver_open
+    }
+
+    /// One `GetGUIThreadInfo` of the window's own thread: reads only, nothing sent to the window.
+    fn gui_thread(&mut self, window: usize) -> Result<GuiThread, String> {
+        let hwnd = HWND(window as *mut c_void);
+        // SAFETY: any window handle may be asked about; a stale one answers 0.
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+        if thread == 0 {
+            return Err("the window's thread cannot be read (gone?)".to_owned());
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info` is a valid, sized GUITHREADINFO for the call to fill.
+        unsafe { GetGUIThreadInfo(thread, &mut info) }
+            .map_err(|e| format!("GetGUIThreadInfo: {e}"))?;
+        let mode = [
+            (GUI_SYSTEMMENUMODE, "system menu"),
+            (GUI_POPUPMENUMODE, "popup menu"),
+            (GUI_INMENUMODE, "menu"),
+            (GUI_INMOVESIZE, "move or size"),
+        ]
+        .into_iter()
+        .find(|(flag, _)| info.flags.0 & flag.0 != 0)
+        .map(|(_, name)| name);
+        let focus_root = if info.hwndFocus.0.is_null() {
+            0
+        } else {
+            // SAFETY: plain call on a live (or stale: then null) handle.
+            let root = unsafe { GetAncestor(info.hwndFocus, GA_ROOT) };
+            if root.0.is_null() {
+                info.hwndFocus.0 as usize
+            } else {
+                root.0 as usize
+            }
+        };
+        Ok(GuiThread { mode, focus_root })
     }
 
     fn held_buttons(&mut self) -> u32 {

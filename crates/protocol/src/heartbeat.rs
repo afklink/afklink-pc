@@ -252,7 +252,7 @@ pub struct Heartbeat {
 /// Everything the agent sends the viewer over a DataChannel. The discriminant is `t`.
 ///
 /// The heartbeat and the cursor go on `cursor`; the clipboard's three, the device key's `ks`, the
-/// places list `pl` and the window list `wl` on `input`, which must deliver them (see
+/// places list `pl`, the window list `wl` and the stills `st` on `input`, which must deliver them (see
 /// [`crate::clipboard`], [`crate::viewer_keys`], [`crate::places`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t")]
@@ -284,6 +284,9 @@ pub enum AgentDataMessage {
     /// The PC's other windows, answering a `wlq`: shape only, this agent sends none.
     #[serde(rename = "wl")]
     WindowList(crate::places::WindowList),
+    /// One chunk of a still, or `no`, answering an `sq` (rule 11). On `input`.
+    #[serde(rename = "st")]
+    Still(crate::places::Still),
 }
 
 impl AgentDataMessage {

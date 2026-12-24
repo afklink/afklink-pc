@@ -624,8 +624,8 @@ fn cursor_pos() -> std::result::Result<(i32, i32), String> {
     Ok((p.x, p.y))
 }
 
-/// This process's CPU time (kernel + user), 100 ns units.
-fn cpu_time() -> std::result::Result<u64, String> {
+/// This process's CPU time (kernel + user), 100 ns units. Also the stills probe's.
+pub(super) fn cpu_time() -> std::result::Result<u64, String> {
     let (mut c, mut e, mut k, mut u) = (
         FILETIME::default(),
         FILETIME::default(),
@@ -642,8 +642,8 @@ fn cpu_time() -> std::result::Result<u64, String> {
 // ---------------------------------------------------------------------------------------------
 // GPU engine utilisation through PDH
 
-/// A PDH query on `\GPU Engine(*)\Utilization Percentage`, closed on drop.
-struct Gpu {
+/// A PDH query on `\GPU Engine(*)\Utilization Percentage`, closed on drop. Also the stills probe's.
+pub(super) struct Gpu {
     query: PDH_HQUERY,
     counter: PDH_HCOUNTER,
 }
@@ -662,15 +662,15 @@ impl Drop for Gpu {
 /// sum per engine type. A pid with no valid instance in this sample is absent from `total` (read as
 /// `None`, not 0). `invalid_items`: instances PDH marked invalid in this sample (any pid).
 #[derive(Clone, Debug, Default, Serialize)]
-struct GpuSample {
-    total: BTreeMap<u32, f64>,
+pub(super) struct GpuSample {
+    pub(super) total: BTreeMap<u32, f64>,
     by_engtype: BTreeMap<u32, BTreeMap<String, f64>>,
     instances: usize,
     invalid_items: usize,
 }
 
 impl Gpu {
-    fn open() -> std::result::Result<Self, String> {
+    pub(super) fn open() -> std::result::Result<Self, String> {
         let mut query = PDH_HQUERY::default();
         // SAFETY: a live output handle; no data source (live counters).
         let status = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
@@ -703,7 +703,7 @@ impl Gpu {
     }
 
     /// Collect and read every instance; sum those of `pids`.
-    fn sample(&self, pids: &[u32]) -> std::result::Result<GpuSample, String> {
+    pub(super) fn sample(&self, pids: &[u32]) -> std::result::Result<GpuSample, String> {
         self.collect()?;
         for _ in 0..3 {
             let (mut bytes, mut count) = (0u32, 0u32);

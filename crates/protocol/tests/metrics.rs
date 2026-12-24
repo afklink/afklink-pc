@@ -64,8 +64,20 @@ fn ts_list(source: &str, name: &str) -> Vec<String> {
     let rest = &source[start..];
     let open = rest.find('[').expect("an opening bracket");
     let close = rest.find(']').expect("a closing bracket");
-    rest[open + 1..close]
-        .split(',')
+    // The list's own comments (`/** … */`, `// …`) are not its words.
+    let mut body = rest[open + 1..close].to_string();
+    while let Some(from) = body.find("/*") {
+        let to = body[from..]
+            .find("*/")
+            .map_or(body.len(), |end| from + end + 2);
+        body.replace_range(from..to, "");
+    }
+    let body: String = body
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    body.split(',')
         .map(str::trim)
         .filter(|w| !w.is_empty())
         .map(|w| w.trim_matches('"').trim_matches('\'').to_string())

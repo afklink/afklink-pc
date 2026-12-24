@@ -119,6 +119,21 @@
 //! they read the game's window as before. Every action checks the window again and reads the
 //! signal again; without the signal nothing is looked at.
 //!
+//! # A game's launcher
+//!
+//! A game whose rule is «Открывать лаунчер» has a launcher in the record and no launch exe: the
+//! helper never launches the game itself, and so never closes it as hung. While the app holds the
+//! game's `Launch.<index>` — never on Allow alone, whatever the record — it starts the launcher's
+//! program at the launcher's own level ([`crate::Start::of`]) — only while its program still asks
+//! for the level the record has (a launcher that updates itself may ask for another) — at most
+//! once per [`LAUNCHER_START_INTERVAL`] (across sessions), the signal and `Launch.<index>` read
+//! again right before. It does not wait for the launcher's window, counts no start or failure and
+//! writes nothing of it into `state.json`: the agent judges by windows, and counts the failures. A window of the
+//! launcher's window exe with its class is a candidate like the game's ([`choose_window`]): named,
+//! it is brought forward with the same ladder, never raised above another window or made always
+//! on top. The launcher's processes are never the game's: not counted as it running, not waited
+//! for, closed or ended.
+//!
 //! # A game with several windows
 //!
 //! The core decides that a launch is wanted: it holds `Launch.<index>` while a session stands on a
@@ -140,7 +155,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::log::{unix_ms, Level, Log};
-use crate::record::{file_name, Record};
+use crate::record::{file_name, LauncherEntry, Record, RunLevel};
 
 /// How often the helper looks: the signal, the game's processes, its window, the front window.
 pub const POLL: Duration = Duration::from_millis(500);
@@ -205,6 +220,11 @@ pub const LAUNCHER_WAIT_MAX: Duration = Duration::from_secs(10 * 60);
 /// counted from when the game went.
 pub const BACKOFF_BASE: Duration = Duration::from_secs(30);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// A launcher started (or refused for its level) waits this long before the next start: as long
+/// as the agent waits for its window before it counts a failure, so a slow launcher (Steam
+/// updating, Scryde patching itself) is never started twice mid-startup.
+pub const LAUNCHER_START_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Failed starts in a row after which the helper launches nothing more until the next session —
 /// otherwise a broken game would loop start-crash for hours.
@@ -346,13 +366,16 @@ impl StateFile {
     }
 }
 
-/// The game's window: a visible top-level window of one of its processes, with the bound class.
+/// The game's window: a visible top-level window of one of its processes, with the bound class —
+/// or, `launcher`, of its launcher's window exe with the launcher's class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GameWindow {
     pub id: usize,
     /// The process it belongs to.
     pub pid: u32,
     pub minimized: bool,
+    /// A window of the game's launcher: brought forward when named, never raised or pinned.
+    pub launcher: bool,
 }
 
 /// A window the look matched to the record (a visible top-level window of one of the game's
@@ -363,6 +386,8 @@ pub struct Candidate {
     pub pid: u32,
     /// [`crate::front_name`] of it: `Ok(true)` it exists, `Ok(false)` not, `Err` not read.
     pub named: Result<bool, String>,
+    /// A window of the game's launcher (its window exe, its class), not of the game.
+    pub launcher: bool,
 }
 
 /// The app's names among the candidates, for the choice and the log.
@@ -389,6 +414,24 @@ impl Naming {
     }
 }
 
+/// Whether a visible top-level window is a candidate: `game` — its process is one of the game's
+/// exes; `of_launcher` — of the launcher's window exe. `Some(false)`: the game's, with the bound
+/// class; `Some(true)`: the launcher's, with its class; `None`: neither, whatever the app names.
+pub fn candidate_of(
+    record: &Record,
+    launcher: Option<&LauncherEntry>,
+    game: bool,
+    of_launcher: bool,
+    class: &str,
+) -> Option<bool> {
+    if of_launcher {
+        return launcher
+            .is_some_and(|l| l.class_matches(class))
+            .then_some(true);
+    }
+    (game && record.class_matches(class)).then_some(false)
+}
+
 /// The game's window among `candidates`, and what the front is judged against.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Chosen {
@@ -397,6 +440,8 @@ pub struct Chosen {
     pub window: Option<(usize, u32)>,
     /// The one window the app names, if exactly one: what is brought forward.
     pub named: Option<(usize, u32)>,
+    /// That window is the launcher's.
+    pub launcher: bool,
     /// The processes whose window in front counts as the game's ([`Foreground::Game`]): the named
     /// window's alone, else all the game's.
     pub front_pids: Vec<u32>,
@@ -404,31 +449,37 @@ pub struct Chosen {
 }
 
 /// The one decision on the matched windows (the module's «A named window»). `candidates`: the
-/// windows matched to the record, in Windows' order; `front`: the window in front; `game_pids`:
-/// the game's processes. The game's window is chosen as before names; exactly one named is the
-/// window to bring forward, the front judged against its process alone.
+/// windows matched to the record — the game's, and its launcher's — in Windows' order; `front`:
+/// the window in front; `game_pids`: the game's processes. The game's window is chosen as before
+/// names, among the game's own; exactly one named, the game's or the launcher's, is the window to
+/// bring forward, the front judged against its process alone.
 pub fn choose_window(candidates: &[Candidate], front: usize, game_pids: &[u32]) -> Chosen {
     let mut naming = Naming::default();
+    let mut named = Vec::new();
     for c in candidates {
         match &c.named {
-            Ok(true) => naming.named.push((c.window, c.pid)),
+            Ok(true) => {
+                naming.named.push((c.window, c.pid));
+                named.push(c);
+            }
             Ok(false) => {}
             Err(why) => naming.unread.push((c.window, why.clone())),
         }
     }
-    let window = candidates
-        .iter()
+    let game = || candidates.iter().filter(|c| !c.launcher);
+    let window = game()
         .find(|c| c.window == front)
-        .or_else(|| candidates.first())
+        .or_else(|| game().next())
         .map(|c| (c.window, c.pid));
-    let named = match naming.named.as_slice() {
+    let one = match named.as_slice() {
         [one] => Some(*one),
         _ => None,
     };
     Chosen {
         window,
-        named,
-        front_pids: named.map_or_else(|| game_pids.to_vec(), |(_, pid)| vec![pid]),
+        named: one.map(|c| (c.window, c.pid)),
+        launcher: one.is_some_and(|c| c.launcher),
+        front_pids: one.map_or_else(|| game_pids.to_vec(), |c| vec![c.pid]),
         naming,
     }
 }
@@ -981,9 +1032,19 @@ pub trait Desktop {
     fn signal(&mut self) -> Signal;
     /// The app's [`crate::launch_name`] of game `index` as it is now: read right before a launch.
     fn launch_signal(&mut self, index: usize) -> Signal;
+    /// The level `exe` asks for now, with why — its manifest and the owner's (`sid`) and the
+    /// machine's compatibility layers, by [`crate::run_level_for`], as the setup reads it. Read as
+    /// data, never run. `Err`: the program or a layer could not be read.
+    fn program_level(&mut self, sid: &str, exe: &str) -> Result<(RunLevel, String), String>;
     /// The clock those reads are timed with: how long after the tick's own read an action came.
     fn now(&mut self) -> Instant;
-    fn observe(&mut self, record: &Record) -> Result<Observation, String>;
+    /// The game's processes and windows — and, with `launcher`, its launcher's windows (never its
+    /// processes as the game's).
+    fn observe(
+        &mut self,
+        record: &Record,
+        launcher: Option<&LauncherEntry>,
+    ) -> Result<Observation, String>;
     /// Start the launch exe, with no arguments, in its folder, the way `how` says
     /// ([`crate::Start`]; never another way after a failure): the new process's id.
     fn launch(
@@ -992,8 +1053,14 @@ pub trait Desktop {
         how: crate::Start,
         log: &mut impl Log,
     ) -> Result<u32, LaunchError>;
-    /// Restore the window if it is minimized and bring it to the front ([`focus_ladder`]).
-    fn focus(&mut self, record: &Record, window: GameWindow) -> FocusOutcome;
+    /// Restore the window if it is minimized and bring it to the front ([`focus_ladder`]) — checked
+    /// first to be the game's still, or with [`GameWindow::launcher`], `launcher`'s.
+    fn focus(
+        &mut self,
+        record: &Record,
+        launcher: Option<&LauncherEntry>,
+        window: GameWindow,
+    ) -> FocusOutcome;
     /// The window in front, for the log: its class, whether it is visible, its `DWMWA_CLOAKED`,
     /// whether its process is suspended. Read only when a line about it is written.
     fn describe_front(&mut self, window: usize) -> String;
@@ -1347,6 +1414,14 @@ pub struct Supervisor {
     launches: bool,
     /// Why a launch is not made, as last said ([`Self::may_launch`]): a change is said once.
     refused: Option<String>,
+    /// The game's launcher and how it is started (the module's «A game's launcher»).
+    launcher: Option<(LauncherEntry, crate::Start)>,
+    /// When the helper last started the launcher — kept across sessions, so viewers coming and
+    /// going start it at most once per [`LAUNCHER_START_INTERVAL`]. A start refused for its level
+    /// sets it too: the program is read again no sooner.
+    launcher_at: Option<Instant>,
+    /// Why the launcher is not started, as last said: a change is said once.
+    launcher_refused: Option<String>,
 }
 
 impl Supervisor {
@@ -1362,6 +1437,13 @@ impl Supervisor {
     ) -> Self {
         (self.index, self.slots, self.launches) = (index, slots, launches);
         (self.alone, self.start) = (alone, start);
+        self
+    }
+
+    /// The game's launcher (`Served::launcher`): started on `Launch.<index>` only, its named
+    /// window brought forward.
+    pub fn with_launcher(mut self, launcher: Option<(LauncherEntry, crate::Start)>) -> Self {
+        self.launcher = launcher;
         self
     }
 
@@ -1398,6 +1480,9 @@ impl Supervisor {
             slots: 1,
             launches: true,
             refused: None,
+            launcher: None,
+            launcher_at: None,
+            launcher_refused: None,
         }
     }
 
@@ -1865,7 +1950,8 @@ impl Supervisor {
             self.idle(now, desktop, log);
             return;
         }
-        let obs = match desktop.observe(&self.record) {
+        let launcher = self.launcher.as_ref().map(|(l, _)| l);
+        let obs = match desktop.observe(&self.record, launcher) {
             Ok(obs) => {
                 if self.observe_failures > 0 {
                     log.line(
@@ -1918,6 +2004,9 @@ impl Supervisor {
         }
         if self.allowed {
             self.maybe_launch(now, running, &obs, desktop, log);
+        }
+        if self.allowed {
+            self.maybe_start_launcher(now, desktop, log);
         }
         // The signal went off during this tick, seen right before an action: nothing more on it.
         if !self.allowed {
@@ -2868,6 +2957,126 @@ impl Supervisor {
         }
     }
 
+    /// The launcher's start (the module's «A game's launcher»): only with its own `Launch.<index>`
+    /// — never on Allow alone — at most once per [`LAUNCHER_START_INTERVAL`], across sessions;
+    /// only while its program asks for the recorded level ([`Desktop::program_level`]); the signal
+    /// and `Launch.<index>` read again right before. Its outcome is said, not counted: the agent judges by the
+    /// launcher's window and counts its failures.
+    fn maybe_start_launcher(
+        &mut self,
+        now: Instant,
+        desktop: &mut impl Desktop,
+        log: &mut impl Log,
+    ) {
+        let Some((launcher, start)) = self.launcher.clone() else {
+            return;
+        };
+        let index = self.index;
+        let refused = if self
+            .launcher_at
+            .is_some_and(|at| now < at + LAUNCHER_START_INTERVAL)
+        {
+            Some(format!(
+                "started or refused less than {} ago",
+                secs(LAUNCHER_START_INTERVAL)
+            ))
+        } else {
+            match desktop.launch_signal(index) {
+                Signal::Allowed => None,
+                Signal::Unreadable(e) => Some(format!("Launch.{index} unreadable ({e})")),
+                _ => Some(format!("not asked (Launch.{index})")),
+            }
+        };
+        if self.launcher_refused != refused {
+            if let Some(why) = &refused {
+                log.line(Level::Debug, &format!("no launcher start: {why}"));
+            }
+            self.launcher_refused.clone_from(&refused);
+        }
+        if refused.is_some() {
+            return;
+        }
+        let program = launcher.program;
+        // The setup read its level; a launcher that replaced its own exe may ask for another now.
+        let level = desktop.program_level(&self.record.sid, &program);
+        if !level
+            .as_ref()
+            .is_ok_and(|(level, _)| *level == launcher.run_level)
+        {
+            self.launcher_at = Some(now);
+            log.line(
+                Level::Warn,
+                &format!(
+                    "the launcher {program} not started: its level {}, the record's {} ({}); the \
+                     setup has to read it again",
+                    match &level {
+                        Ok((level, why)) => format!("is {} now ({why})", level.as_str()),
+                        Err(e) => format!("not read ({e})"),
+                    },
+                    launcher.run_level.as_str(),
+                    launcher.run_level_why
+                ),
+            );
+            return;
+        }
+        let why = format!("Launch.{index} held");
+        if !self.act_allowed(
+            now,
+            &format!("starting the launcher {program} ({why})"),
+            desktop,
+            log,
+        ) {
+            return;
+        }
+        // `Launch.<index>` too: the session may have left the closed place since the tick's read.
+        let asked = desktop.launch_signal(index);
+        if asked != Signal::Allowed {
+            log.line(
+                Level::Info,
+                &format!(
+                    "Launch.{index} went off during this tick ({}): the launcher not started",
+                    match asked {
+                        Signal::Unreadable(e) => format!("unreadable: {e}"),
+                        _ => "not held".to_string(),
+                    }
+                ),
+            );
+            return;
+        }
+        log.line(
+            Level::Info,
+            &format!("starting the launcher {program}: {why}"),
+        );
+        self.launcher_at = Some(now);
+        match desktop.launch(&program, start, log) {
+            Ok(pid) => log.line(
+                Level::Info,
+                &format!(
+                    "started the launcher {} as pid {pid}{}; its window is the agent's to wait for",
+                    file_name(&program),
+                    match start {
+                        crate::Start::Unelevated => ", with the shell's token",
+                        crate::Start::AsTask => "",
+                    }
+                ),
+            ),
+            Err(e) => log.line(
+                Level::Warn,
+                &format!(
+                    "the launcher {program} not started ({}); no failed start of the game: the \
+                     agent judges by the launcher's window",
+                    match e {
+                        LaunchError::ElevationRequired => {
+                            "Windows needs administrator for it, ERROR_ELEVATION_REQUIRED (740)"
+                                .to_string()
+                        }
+                        LaunchError::NotFound(e) | LaunchError::Other(e) => e,
+                    }
+                ),
+            ),
+        }
+    }
+
     /// The game runs: its window up, or how long it has not been, and a hung game closed (the
     /// module's «A game that hangs»).
     fn watch_window(
@@ -3527,6 +3736,11 @@ impl Supervisor {
             self.left_alone(Some(why.to_string()), log);
             return;
         };
+        let who = if window.launcher {
+            "the launcher"
+        } else {
+            "the game"
+        };
         let (front, front_exe) = match &obs.foreground {
             Foreground::Game if !window.minimized => {
                 let retry = &mut self.period.focus;
@@ -3534,15 +3748,18 @@ impl Supervisor {
                     log.line(
                         Level::Info,
                         &format!(
-                            "the game is in front again after {} refused tries",
+                            "{who} is in front again after {} refused tries",
                             retry.refused
                         ),
                     );
                 }
                 *retry = FocusRetry::default();
                 self.left_alone(None, log);
-                // In front, and maybe still under another window: raised above it.
-                self.uncover(now, obs, window, desktop, log);
+                // In front, and maybe still under another window: raised above it — the game's
+                // window only, never the launcher's.
+                if !window.launcher {
+                    self.uncover(now, obs, window, desktop, log);
+                }
                 return;
             }
             // Its own window minimized while one of its others is in front: restore it.
@@ -3607,18 +3824,21 @@ impl Supervisor {
         };
         if !self.act_allowed(
             now,
-            &format!("bringing the game's window to the front ({front_exe} in front{restored})"),
+            &format!("bringing {who}'s window to the front ({front_exe} in front{restored})"),
             desktop,
             log,
         ) {
             return;
         }
-        let outcome = desktop.focus(&self.record, window);
+        let launcher = self.launcher.as_ref().map(|(l, _)| l);
+        let outcome = desktop.focus(&self.record, launcher, window);
         let retry = &mut self.period.focus;
         self.dirty = true;
         match outcome.method {
             Some(method) => {
+                // The state file's counts are the game's: nothing of the launcher goes there.
                 match method {
+                    _ if window.launcher => {}
                     FocusMethod::SetForeground => self.totals.focus_set_foreground += 1,
                     FocusMethod::KeyThenSetForeground => self.totals.focus_key += 1,
                     FocusMethod::Uia => self.totals.focus_uia += 1,
@@ -3626,7 +3846,7 @@ impl Supervisor {
                 log.line(
                     Level::Info,
                     &format!(
-                        "focus back on the game via {} ({front_exe} was in front{restored}; {} \
+                        "focus back on {who} via {} ({front_exe} was in front{restored}; {} \
                          refused tries before): {}",
                         method.as_str(),
                         retry.refused,
@@ -3640,7 +3860,9 @@ impl Supervisor {
                 let delay = focus_delay(retry.refused);
                 retry.retry_at = Some(now + delay);
                 retry.refused_on = Some((front, named));
-                self.totals.focus_refused += 1;
+                if !window.launcher {
+                    self.totals.focus_refused += 1;
+                }
                 let refused = retry.refused;
                 // What held the front, for the next field report: a cloaked shell window of a
                 // suspended process tells itself apart here.
@@ -3950,6 +4172,12 @@ mod tests {
         launch_signals: Vec<usize>,
         /// How each launch was started.
         started_as: Vec<crate::Start>,
+        /// What `Launch.<index>` reads answer, in turn, before `launch_signals` does.
+        launch_answers: std::collections::VecDeque<Signal>,
+        /// What reading a program's level answers; `None`: ordinary (Steam's in the tests).
+        program_level: Option<Result<RunLevel, String>>,
+        /// The programs whose level was read.
+        levels_read: Vec<String>,
     }
 
     impl Desktop for Fake {
@@ -3961,6 +4189,9 @@ mod tests {
                 .unwrap_or(Signal::Absent)
         }
         fn launch_signal(&mut self, index: usize) -> Signal {
+            if let Some(answer) = self.launch_answers.pop_front() {
+                return answer;
+            }
             if self.launch_signals.contains(&index) {
                 Signal::Allowed
             } else {
@@ -3970,7 +4201,16 @@ mod tests {
         fn now(&mut self) -> Instant {
             self.tick_at.unwrap() + self.tick_takes
         }
-        fn observe(&mut self, _: &Record) -> Result<Observation, String> {
+        fn program_level(&mut self, _: &str, exe: &str) -> Result<(RunLevel, String), String> {
+            self.levels_read.push(exe.to_string());
+            let level = self.program_level.clone().unwrap_or(Ok(RunLevel::Lua));
+            level.map(|l| (l, "manifest asInvoker; no RUNASADMIN layer".to_string()))
+        }
+        fn observe(
+            &mut self,
+            _: &Record,
+            _: Option<&LauncherEntry>,
+        ) -> Result<Observation, String> {
             self.observed += 1;
             match &self.observe_error {
                 Some(e) => Err(e.clone()),
@@ -3999,7 +4239,12 @@ mod tests {
                 None => Ok(1000 + self.launches.len() as u32),
             }
         }
-        fn focus(&mut self, _: &Record, window: GameWindow) -> FocusOutcome {
+        fn focus(
+            &mut self,
+            _: &Record,
+            _: Option<&LauncherEntry>,
+            window: GameWindow,
+        ) -> FocusOutcome {
             self.focuses.push(window);
             FocusOutcome {
                 method: self.focus_works,
@@ -4141,6 +4386,7 @@ mod tests {
                 id: 77,
                 pid: pids.last().copied().unwrap_or_default(),
                 minimized: false,
+                launcher: false,
             });
         }
         /// `loaders` (the launch exe) and `bins` (the window exe) run; the window is `bins`' last's.
@@ -4151,6 +4397,7 @@ mod tests {
                 id: 77,
                 pid: bins.last().copied().unwrap_or_default(),
                 minimized: false,
+                launcher: false,
             });
         }
         /// Scryde's game, launched at 0 s: the loader (10) until 5 s, then the `.bin` (11) with
@@ -4887,6 +5134,7 @@ mod tests {
             id: 77,
             pid: 10,
             minimized: true,
+            launcher: false,
         });
         run.fake.focus_works = Some(FocusMethod::Uia);
         run.on(37.5);
@@ -4900,6 +5148,7 @@ mod tests {
             id: 77,
             pid: 10,
             minimized: false,
+            launcher: false,
         });
         run.on(38.0);
         run.on(38.5);
@@ -7577,7 +7826,12 @@ mod tests {
     }
 
     fn candidate(window: usize, pid: u32, named: Result<bool, String>) -> Candidate {
-        Candidate { window, pid, named }
+        Candidate {
+            window,
+            pid,
+            named,
+            launcher: false,
+        }
     }
 
     /// The rule before names, as `find_window` had it: the first match, replaced by the one in
@@ -7675,11 +7929,13 @@ mod tests {
             id: 0x20,
             pid: 8,
             minimized: false,
+            launcher: false,
         };
         let other = GameWindow {
             id: 0x10,
             pid: 7,
             minimized: false,
+            launcher: false,
         };
         // Client 7's window in front, as before names; judged against pid 8 alone.
         run.fake.obs.window = Some(other);
@@ -7760,6 +8016,7 @@ mod tests {
             id: 78,
             pid: 10,
             minimized: false,
+            launcher: false,
         });
         run.on(0.5);
         assert_eq!(run.fake.focuses.len(), 1);
@@ -8141,5 +8398,329 @@ mod tests {
             HelperState::Running,
             "client 10's window is up"
         );
+    }
+
+    /* ── A game's launcher ─────────────────────────────────────────────────────────────────── */
+
+    const STEAM: &str = r"C:\Program Files (x86)\Steam\steam.exe";
+
+    fn steam() -> LauncherEntry {
+        LauncherEntry {
+            program: STEAM.into(),
+            window_exe: r"C:\Program Files (x86)\Steam\bin\cef\steamwebhelper.exe".into(),
+            window_class: "SDL_app".into(),
+            run_level: crate::RunLevel::Lua,
+            run_level_why: "test".into(),
+        }
+    }
+
+    /// The record's only game, with one window — `alone` — never launched itself, with Steam as
+    /// its launcher, started `start`.
+    fn with_launcher(start: crate::Start) -> Run {
+        let mut run = Run::new();
+        run.sup = Supervisor::new(record(), run.t0)
+            .serve(0, 1, false, true, crate::Start::AsTask)
+            .with_launcher(Some((steam(), start)));
+        run
+    }
+
+    fn launcher_window(id: usize, pid: u32) -> GameWindow {
+        GameWindow {
+            id,
+            pid,
+            minimized: false,
+            launcher: true,
+        }
+    }
+
+    /// The launcher is started only while its own `Launch.<index>` is held and the signal set —
+    /// never on Allow alone, though the game is the record's only one with one window; another
+    /// game's `Launch.<index>` does not start it; the signal off right before, it is not started.
+    #[test]
+    fn a_launcher_starts_only_on_its_own_launch_signal() {
+        let mut run = with_launcher(crate::Start::AsTask);
+        run.on_through(0.0, 40.0);
+        assert!(run.fake.launches.is_empty(), "Allow alone starts nothing");
+        assert_eq!(
+            run.log
+                .count_at(Level::Debug, "no launcher start: not asked (Launch.0)"),
+            1
+        );
+        run.fake.launch_signals = vec![1];
+        run.on_through(40.5, 45.0);
+        assert!(run.fake.launches.is_empty(), "Launch.1 is another game's");
+        run.fake.launch_signals = vec![0];
+        run.at(45.5, Signal::NotSet);
+        assert!(run.fake.launches.is_empty(), "Launch.0 without Allow");
+        run.fake.rereads.push_back(Signal::NotSet);
+        run.on(46.0);
+        assert!(run.fake.launches.is_empty(), "the signal off right before");
+        assert_eq!(run.log.count("starting the launcher"), 1, "the read before");
+        run.on(46.5);
+        assert_eq!(run.fake.launches, [STEAM]);
+        assert_eq!(run.fake.started_as, [crate::Start::AsTask]);
+        assert_eq!(
+            run.log
+                .count_at(Level::Info, "started the launcher steam.exe as pid"),
+            1
+        );
+        // Nothing of it in the game's state: no launch pending, no failed start, no mark.
+        assert!(!run.sup.launch_pending() && !run.sup.failed_launch());
+        assert_eq!(run.sup.period.failed_starts, 0);
+        assert_ne!(run.sup.state(), HelperState::Launching);
+    }
+
+    /// One start per 60 s — across sessions too, so viewers coming and going cannot start it
+    /// faster — and no cap of the helper's own: the agent counts the failures. A start Windows
+    /// refuses is said, and is no failed start of the game.
+    #[test]
+    fn a_launcher_starts_at_most_once_per_60_s() {
+        let mut run = with_launcher(crate::Start::AsTask);
+        run.fake.launch_signals = vec![0];
+        run.on(0.0);
+        run.at(1.0, Signal::NotSet);
+        run.on_through(2.0, 59.5);
+        assert_eq!(run.fake.launches.len(), 1, "a new session within 60 s");
+        assert_eq!(
+            run.log
+                .count("no launcher start: started or refused less than 60.0 s ago"),
+            1
+        );
+        run.fake.launch_error = Some(LaunchError::NotFound("the file is gone".into()));
+        run.on_through(60.0, 400.0);
+        assert_eq!(run.fake.launches.len(), 7, "0 s; then every 60 s to 360 s");
+        assert_eq!(
+            run.log
+                .count_at(Level::Warn, "not started (the file is gone)"),
+            6
+        );
+        assert!(run.sup.needs_setup.is_none() && !run.sup.failed_launch());
+        assert_eq!(run.sup.period.failed_starts, 0);
+    }
+
+    /// `Launch.<index>` read held by the tick and gone right before the start (the session left
+    /// the closed place): nothing is started, and the next tick asks again.
+    #[test]
+    fn a_launcher_is_not_started_when_its_launch_signal_went_off_during_the_tick() {
+        let mut run = with_launcher(crate::Start::AsTask);
+        run.fake.launch_signals = vec![0];
+        run.fake.launch_answers = [Signal::Allowed, Signal::Absent].into();
+        run.on(0.0);
+        assert!(run.fake.launches.is_empty());
+        assert_eq!(
+            run.log.count_at(
+                Level::Info,
+                "Launch.0 went off during this tick (not held): the launcher not started"
+            ),
+            1
+        );
+        run.on(0.5);
+        assert_eq!(run.fake.launches, [STEAM], "still asked: started");
+    }
+
+    /// The program's level read right before each start: the recorded one, started; another
+    /// either way (a launcher that updated itself), or not read, never started — said, and read
+    /// again no sooner than the interval.
+    #[test]
+    fn a_launcher_whose_level_changed_or_is_unread_is_not_started() {
+        use crate::RunLevel;
+        let mut same = with_launcher(crate::Start::AsTask);
+        same.fake.launch_signals = vec![0];
+        same.on(0.0);
+        assert_eq!(same.fake.levels_read, [STEAM]);
+        assert_eq!(same.fake.launches, [STEAM]);
+        let admin = |level: RunLevel| {
+            let mut run = Run::new();
+            let mut launcher = steam();
+            launcher.run_level = level;
+            run.sup = Supervisor::new(record(), run.t0)
+                .serve(0, 1, false, true, crate::Start::AsTask)
+                .with_launcher(Some((launcher, crate::Start::AsTask)));
+            run.fake.launch_signals = vec![0];
+            run
+        };
+        for (recorded, now, said) in [
+            (
+                RunLevel::Lua,
+                Ok(RunLevel::Highest),
+                "its level is highest now",
+            ),
+            (RunLevel::Highest, Ok(RunLevel::Lua), "its level is lua now"),
+            (
+                RunLevel::Lua,
+                Err("access denied".to_string()),
+                "its level not read (access denied)",
+            ),
+        ] {
+            let mut run = admin(recorded);
+            run.fake.program_level = Some(now);
+            run.on_through(0.0, 59.5);
+            assert!(run.fake.launches.is_empty(), "{said}");
+            assert_eq!(
+                run.fake.levels_read.len(),
+                1,
+                "read again no sooner than 60 s"
+            );
+            assert_eq!(run.log.count_at(Level::Warn, said), 1);
+            run.on(60.0);
+            assert_eq!(run.fake.levels_read.len(), 2);
+            assert!(run.fake.launches.is_empty());
+        }
+        let mut admin_same = admin(RunLevel::Highest);
+        admin_same.fake.program_level = Some(Ok(RunLevel::Highest));
+        admin_same.on(0.0);
+        assert_eq!(admin_same.fake.launches, [STEAM]);
+    }
+
+    /// Each launcher at its own level: an ordinary one under an administrator task with the
+    /// shell's token; a refusal asking for administrator is said, and asks for no setup.
+    #[test]
+    fn a_launcher_is_started_at_its_level_and_a_refusal_needs_no_setup() {
+        let mut run = with_launcher(crate::Start::Unelevated);
+        run.fake.launch_signals = vec![0];
+        run.fake.launch_error = Some(LaunchError::ElevationRequired);
+        run.on(0.0);
+        assert_eq!(run.fake.started_as, [crate::Start::Unelevated]);
+        assert_eq!(
+            run.log
+                .count_at(Level::Warn, "ERROR_ELEVATION_REQUIRED (740)"),
+            1
+        );
+        assert!(run.sup.needs_setup.is_none());
+        assert_eq!(run.sup.state(), HelperState::Waiting);
+    }
+
+    /// The launcher's processes are never the game: they are not in the look's game processes,
+    /// so the launcher running is not the game running. The game itself, never launched by the
+    /// helper, is never closed as hung — with the launcher beside it nothing at all is closed or
+    /// ended, whatever the counts.
+    #[test]
+    fn a_launcher_is_never_the_game_nor_closed_with_it() {
+        let mut run = with_launcher(crate::Start::AsTask);
+        run.on_through(0.0, 5.0);
+        assert!(run.fake.obs.game_pids.is_empty());
+        assert_ne!(
+            run.sup.state(),
+            HelperState::Running,
+            "the launcher is not the game"
+        );
+        // The game comes, then hangs in its crash report beside the running launcher.
+        run.game(&[11], true);
+        run.on_through(5.5, 20.0);
+        assert_eq!(run.sup.state(), HelperState::Running);
+        run.game(&[11], false);
+        run.fake.obs.shown = vec![dialog("Scryde Crash Report")];
+        run.on_through(20.5, 600.0);
+        assert!(run.fake.closes.is_empty() && run.fake.terminated.is_empty());
+        assert!(run.fake.launches.is_empty() && !run.sup.launch_pending());
+    }
+
+    /// The candidates: the game's windows with the bound class, the launcher's with its class —
+    /// a window of the launcher's program that is not its window exe, or of another class, is
+    /// none, whatever names it.
+    #[test]
+    fn only_the_launchers_window_exe_and_class_make_a_candidate() {
+        let (r, l) = (record(), steam());
+        let class = r.window_class.clone();
+        assert_eq!(
+            candidate_of(&r, Some(&l), false, true, "SDL_app"),
+            Some(true)
+        );
+        assert_eq!(
+            candidate_of(&r, Some(&l), false, true, "sdl_APP"),
+            Some(true)
+        );
+        assert_eq!(
+            candidate_of(&r, Some(&l), false, true, "Chrome_WidgetWin_1"),
+            None
+        );
+        assert_eq!(candidate_of(&r, Some(&l), false, true, &class), None);
+        assert_eq!(candidate_of(&r, None, false, true, "SDL_app"), None);
+        // steam.exe's own window: not of its window exe, not the game's — no candidate.
+        assert_eq!(candidate_of(&r, Some(&l), false, false, "SDL_app"), None);
+        assert_eq!(candidate_of(&r, Some(&l), true, false, &class), Some(false));
+        assert_eq!(candidate_of(&r, Some(&l), true, false, "SDL_app"), None);
+        assert_eq!(candidate_of(&r, None, true, false, &class), Some(false));
+    }
+
+    /// A named launcher window is the one brought forward, the front judged by its process; the
+    /// game's window the other rules read is never the launcher's; unnamed, it is not chosen.
+    #[test]
+    fn a_named_launcher_window_is_chosen_and_never_the_games_window() {
+        let launcher = |named| Candidate {
+            window: 0x50,
+            pid: 20,
+            named: Ok(named),
+            launcher: true,
+        };
+        let game = candidate(0x10, 7, Ok(false));
+        let chosen = choose_window(&[launcher(true), game.clone()], 0x50, &[7]);
+        assert_eq!(chosen.named, Some((0x50, 20)));
+        assert!(chosen.launcher);
+        assert_eq!(
+            chosen.window,
+            Some((0x10, 7)),
+            "the game's, though the launcher is in front"
+        );
+        assert_eq!(chosen.front_pids, [20]);
+        let alone = choose_window(&[launcher(false)], 0x50, &[]);
+        assert_eq!(
+            (alone.window, alone.named, alone.launcher),
+            (None, None, false)
+        );
+        // The game's window named as well: two names, neither followed.
+        let both = choose_window(&[launcher(true), candidate(0x10, 7, Ok(true))], 0, &[7]);
+        assert_eq!((both.named, both.launcher), (None, false));
+        assert_eq!(both.front_pids, [7]);
+    }
+
+    /// The helper with a named launcher window: brought forward with the ladder, the signal read
+    /// again first, counted nowhere in the state file; in front, never raised above a cover;
+    /// unnamed, never brought forward though the game is the record's only one.
+    #[test]
+    fn a_named_launcher_window_is_brought_forward_and_never_raised() {
+        let mut run = with_launcher(crate::Start::AsTask);
+        let window = launcher_window(0x50, 20);
+        run.fake.obs.foreground = Foreground::Other {
+            window: 5,
+            exe: "elevated.exe".into(),
+        };
+        run.on_through(0.0, 2.0);
+        assert!(run.fake.focuses.is_empty(), "unnamed");
+        run.fake.obs.named = Some(window);
+        run.fake.obs.naming.named = vec![(0x50, 20)];
+        run.fake.focus_works = Some(FocusMethod::SetForeground);
+        run.on(2.5);
+        assert_eq!(run.fake.focuses, [window]);
+        assert_eq!(
+            run.log.count("bringing the launcher's window to the front"),
+            1
+        );
+        assert_eq!(
+            run.log
+                .count_at(Level::Info, "focus back on the launcher via"),
+            1
+        );
+        let now = run.t0 + Duration::from_secs(3);
+        let file = run.sup.state_file(now, SystemTime::UNIX_EPOCH, 7, true);
+        assert_eq!((file.focus_set_foreground, file.focus_refused), (0, 0));
+        // In front, under another program's window always on top: left as it is.
+        run.fake.obs.foreground = Foreground::Game;
+        run.fake.above = vec![(over(99), "overlay.exe", true)];
+        run.on_through(3.0, 30.0);
+        assert_eq!(run.fake.coverings, 0);
+        assert!(run.fake.raises.is_empty() && run.fake.unpins.is_empty());
+        assert_eq!(run.fake.focuses.len(), 1);
+    }
+
+    /// A record without a launcher: no `Launch.<index>` read for it, no line about one.
+    #[test]
+    fn a_game_without_a_launcher_says_and_starts_nothing_of_one() {
+        let mut run = served(0, 1, false);
+        run.fake.launch_signals = vec![0];
+        run.game(&[11], true);
+        run.on_through(0.0, 60.0);
+        assert!(run.fake.launches.is_empty());
+        assert_eq!(run.log.count("launcher"), 0);
     }
 }

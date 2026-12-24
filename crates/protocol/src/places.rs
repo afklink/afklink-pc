@@ -17,6 +17,10 @@
 //! to a screen session the PC's other windows (`wl`, asked by
 //! [`crate::InputMessage::WindowListQuery`]) and the windows it picked from them.
 //!
+//! Stills (rule 11): `sq` ([`crate::InputMessage::StillQuery`]) asks for one still of one place,
+//! `st` ([`Still`]) answers it in chunks or with `no`, and `pl.st` ([`PlaceList::st`]) says this
+//! agent answers `sq` in this session.
+//!
 //! This crate parses what a viewer sends strictly ([`crate::InputMessage::validate`]) and builds
 //! only what the contract accepts: [`PlaceList::validate`] says whether a list the agent is about to
 //! send is one the contract's schema takes, and the agent sends nothing it refuses.
@@ -64,6 +68,25 @@ pub const TITLE_MAX: usize = 64;
 
 /// A program's name in `wl`, UTF-16 code units (`PLACE_LIMITS.appMax`).
 pub const APP_MAX: usize = 32;
+
+/// A still's longer side, pixels (`STILL_LIMITS.sideMax`).
+pub const STILL_SIDE_MAX: u32 = 480;
+
+/// The JPEG's bytes in one `st` chunk; every chunk but the last carries exactly this many
+/// (`STILL_LIMITS.chunkBytes`).
+pub const STILL_CHUNK_BYTES: usize = 3_000;
+
+/// One chunk's `d`: [`STILL_CHUNK_BYTES`] in base64 (`STILL_LIMITS.chunkChars`).
+pub const STILL_CHUNK_CHARS: usize = 4_000;
+
+/// Chunks in one still (`STILL_LIMITS.chunksMax`).
+pub const STILL_CHUNKS_MAX: u32 = 32;
+
+/// The largest still, bytes of JPEG (`STILL_LIMITS.bytesMax`): a larger one is answered `no`.
+pub const STILL_BYTES_MAX: usize = 96_000;
+
+/// The PC answers a session's `sq` at least this many milliseconds apart (`STILL_LIMITS.pcGapMs`).
+pub const STILL_PC_GAP_MS: u64 = 250;
 
 /// Whether `text` is a text this wire may carry (`isPlaceText`): 1..`max` UTF-16 code units, no
 /// white space at either end, no control character, none of the direction overrides, embeddings
@@ -224,6 +247,9 @@ pub struct PlaceGame {
 pub enum GameRule {
     None,
     Launch,
+    /// A closed place shows the game's launcher window, and the PC may open the launcher; sent only
+    /// when it would take effect for the session (rule 7).
+    Launcher,
 }
 
 /// A place's state in the heartbeat's `ps` (`PLACE_STATES`); a game place without one is open.
@@ -235,6 +261,9 @@ pub enum PlaceState {
     Launching,
     Failed,
     Minimized,
+    /// A game place with no window and no process of the game shows its game's launcher window
+    /// (rule `launcher`); a viewer that predates it reads it as an open window.
+    Launcher,
 }
 
 /// The heartbeat's places' states, by place id (`hb.ps`).
@@ -285,12 +314,61 @@ pub struct PlaceList {
     /// This session may ask for the PC's other windows (`wlq`): a screen session's only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wl: bool,
+    /// The viewer may take over the initial choice of game place with `plq` (rule 7).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(deserialize_with = "deserialize_choose")]
+    pub choose: bool,
+    /// This agent answers `sq` in this session (rule 11): a game session too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub st: bool,
     /// The `s` of the viewer's `pls` this answers; absent when it answers none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub re: Option<u32>,
     /// Why that select was not carried out; only with `re`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub err: Option<PlaceRefusal>,
+}
+
+pub(crate) fn deserialize_choose<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    if bool::deserialize(d)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom("choose must be true when present"))
+    }
+}
+
+/// The answer to the `sq` whose `n` it carries, agent -> viewer on `input` (`stillSchema`,
+/// `t: "st"`, rule 11): one chunk of the still — `i`, `of` and `d` — or `no` alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Still {
+    /// The `n` of the `sq` it answers.
+    pub n: u32,
+    /// This chunk's place, from 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i: Option<u32>,
+    /// How many chunks the still has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<u32>,
+    /// This chunk's bytes of the JPEG, base64. Never logged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d: Option<String>,
+    /// No still for this request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no: bool,
+}
+
+impl Still {
+    /// No still for request `n`.
+    #[must_use]
+    pub fn none(n: u32) -> Self {
+        Self {
+            n,
+            i: None,
+            of: None,
+            d: None,
+            no: true,
+        }
+    }
 }
 
 impl PlaceList {
@@ -405,9 +483,35 @@ mod tests {
             list: vec![monitor("a", 1, 0, true), monitor("b", 2, 1920, false)],
             games: None,
             wl: false,
+            choose: false,
+            st: false,
             re: None,
             err: None,
         }
+    }
+
+    /// The largest chunk, as sent, fits one DataChannel message.
+    #[test]
+    fn the_largest_still_chunk_fits_one_message() {
+        let biggest = crate::AgentDataMessage::Still(Still {
+            n: u32::MAX,
+            i: Some(STILL_CHUNKS_MAX - 2),
+            of: Some(STILL_CHUNKS_MAX),
+            d: Some("A".repeat(STILL_CHUNK_CHARS)),
+            no: false,
+        });
+        assert!(biggest.to_json().unwrap().len() <= PLACES_MESSAGE_BYTES);
+    }
+
+    /// The limits as the contract's `STILL_LIMITS` sets them.
+    #[test]
+    fn still_limits_agree() {
+        assert_eq!(STILL_CHUNK_CHARS, STILL_CHUNK_BYTES / 3 * 4);
+        assert_eq!(
+            STILL_BYTES_MAX,
+            STILL_CHUNKS_MAX as usize * STILL_CHUNK_BYTES
+        );
+        assert_eq!((STILL_SIDE_MAX, STILL_PC_GAP_MS), (480, 250));
     }
 
     #[test]
@@ -437,6 +541,16 @@ mod tests {
         assert_eq!(json.matches("\"primary\"").count(), 1, "{json}");
         let back: PlaceList = serde_json::from_str(&json).unwrap();
         assert_eq!(back, l);
+    }
+
+    #[test]
+    fn choose_rejects_values_other_than_true() {
+        let mut wire = serde_json::to_value(list()).unwrap();
+        assert!(wire.get("choose").is_none());
+        for bad in [serde_json::json!(false), serde_json::Value::Null] {
+            wire["choose"] = bad;
+            assert!(serde_json::from_value::<PlaceList>(wire.clone()).is_err());
+        }
     }
 
     #[test]
@@ -597,6 +711,55 @@ mod tests {
             &"😀".repeat(11),
         ] {
             assert!(!is_place_text(bad, NAME_MAX), "{bad:?}");
+        }
+    }
+
+    /// Rule 10: the heartbeat's `game` for the active game place as a viewer that predates places reads
+    /// it — the state and `launching` — from that place's `ps` entry (`None`: open) and whether
+    /// `input_held` is set. The contract's `legacyGameState`, mirrored: a place showing its launcher
+    /// reads as an open window. The agent's own `game` comes from the window it captures, which is the
+    /// launcher's then; this says what that must equal.
+    fn legacy_game_state(
+        state: Option<PlaceState>,
+        held: bool,
+    ) -> (crate::heartbeat::GameWindowState, bool) {
+        use crate::heartbeat::GameWindowState as G;
+        match state {
+            None | Some(PlaceState::Launcher) if held => (G::Unfocused, false),
+            None | Some(PlaceState::Launcher) => (G::Shown, false),
+            Some(PlaceState::Minimized) => (G::Minimized, false),
+            Some(PlaceState::Starting) => (G::Starting, false),
+            Some(PlaceState::Launching) => (G::Absent, true),
+            Some(PlaceState::Closed | PlaceState::Failed) => (G::Absent, false),
+        }
+    }
+
+    /// The launcher rule and state are spelled as the contract's `GAME_RULES` and `PLACE_STATES`,
+    /// and the legacy `game` of each state is the contract's `legacyGameState`: a place showing its
+    /// launcher reads as an open window.
+    #[test]
+    fn the_launcher_is_spelled_and_read_as_the_contract_says() {
+        use crate::heartbeat::GameWindowState as G;
+        assert_eq!(
+            serde_json::to_string(&GameRule::Launcher).unwrap(),
+            "\"launcher\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PlaceState::Launcher).unwrap(),
+            "\"launcher\""
+        );
+        for (state, held, want) in [
+            (None, false, (G::Shown, false)),
+            (None, true, (G::Unfocused, false)),
+            (Some(PlaceState::Launcher), false, (G::Shown, false)),
+            (Some(PlaceState::Launcher), true, (G::Unfocused, false)),
+            (Some(PlaceState::Minimized), true, (G::Minimized, false)),
+            (Some(PlaceState::Starting), false, (G::Starting, false)),
+            (Some(PlaceState::Launching), false, (G::Absent, true)),
+            (Some(PlaceState::Closed), true, (G::Absent, false)),
+            (Some(PlaceState::Failed), false, (G::Absent, false)),
+        ] {
+            assert_eq!(legacy_game_state(state, held), want, "{state:?} {held}");
         }
     }
 

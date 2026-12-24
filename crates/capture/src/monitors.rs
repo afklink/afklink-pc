@@ -481,6 +481,20 @@ pub(crate) fn select<'a, T>(
     }
 }
 
+/// The monitor in `items` with the stable id `id`, for a still: exactly it, or none — never the
+/// primary standing in for it, as [`select`] does for a session's capture.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "used by the Win32 half and the tests")
+)]
+pub(crate) fn connected<'a, T>(
+    id: &str,
+    items: &'a [T],
+    info: impl Fn(&T) -> &MonitorInfo,
+) -> Option<&'a T> {
+    (items.iter()).find(|i| info(i).id_stable && info(i).id.as_str() == id)
+}
+
 /// A fingerprint of a list and of the warnings its read produced, so its lines are written only
 /// when either changed: a new warning on an unchanged list is written too.
 #[cfg_attr(

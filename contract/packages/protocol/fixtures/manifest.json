@@ -325,6 +325,10 @@
           "variant": "connect"
         },
         {
+          "file": "viewer-to-server/connect_free.json",
+          "variant": "connect"
+        },
+        {
           "file": "viewer-to-server/sdp.json",
           "variant": "sdp"
         },
@@ -679,8 +683,16 @@
           "variant": "plq"
         },
         {
+          "file": "input/places_query_choose.json",
+          "variant": "plq"
+        },
+        {
           "file": "input/window_list_query.json",
           "variant": "wlq"
+        },
+        {
+          "file": "input/still_query.json",
+          "variant": "sq"
         }
       ]
     },
@@ -802,6 +814,14 @@
           "variant": "hb"
         },
         {
+          "file": "agent-to-viewer/places_launcher.json",
+          "variant": "pl"
+        },
+        {
+          "file": "agent-to-viewer/heartbeat_places_launcher.json",
+          "variant": "hb"
+        },
+        {
           "file": "agent-to-viewer/places_pick_failed.json",
           "variant": "pl"
         },
@@ -816,6 +836,18 @@
         {
           "file": "agent-to-viewer/window_list_denied.json",
           "variant": "wl"
+        },
+        {
+          "file": "agent-to-viewer/places_stills.json",
+          "variant": "pl"
+        },
+        {
+          "file": "agent-to-viewer/still_chunk.json",
+          "variant": "st"
+        },
+        {
+          "file": "agent-to-viewer/still_none.json",
+          "variant": "st"
         }
       ]
     },
@@ -979,6 +1011,10 @@
         {
           "file": "product-events/session_rated.json",
           "variant": "session_rated"
+        },
+        {
+          "file": "product-events/key_confirm_pressed.json",
+          "variant": "key_confirm_pressed"
         },
         {
           "file": "product-events/engagement_decided.json",
@@ -1184,6 +1220,10 @@
           "variant": null
         },
         {
+          "file": "rest/viewer_key_confirm.json",
+          "variant": null
+        },
+        {
           "file": "rest/settings_response.json",
           "variant": null
         },
@@ -1256,11 +1296,27 @@
           "variant": null
         },
         {
+          "file": "rest/owner_requests_response_guest_ask.json",
+          "variant": null
+        },
+        {
+          "file": "rest/guest_ask_request.json",
+          "variant": null
+        },
+        {
+          "file": "rest/guest_ask_response.json",
+          "variant": null
+        },
+        {
           "file": "rest/owner_request_answer_request.json",
           "variant": null
         },
         {
           "file": "rest/owner_request_answer_request_grant.json",
+          "variant": null
+        },
+        {
+          "file": "rest/owner_request_answer_request_guest_ask.json",
           "variant": null
         },
         {

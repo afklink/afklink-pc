@@ -10,8 +10,8 @@
 //! what the window manager keeps and send nothing to the window's process. A process is opened only
 //! when its exe is named like the bound game's (a process snapshot names every process without
 //! opening any), and then for `PROCESS_QUERY_LIMITED_INFORMATION` alone, to read its full exe path —
-//! once per process, cached. Games with a kernel anti-cheat are the expected case: nothing here
-//! reads a game's memory, hooks it, or sends it input.
+//! once per process instance, cached with its start time. Games with a kernel anti-cheat are the
+//! expected case: nothing here reads a game's memory, hooks it, or sends it input.
 //!
 //! ## Why `windows-capture`, with the capture item made here
 //!
@@ -77,6 +77,7 @@ use windows_capture::settings::{
 };
 use windows_capture::window::Window;
 
+use crate::exe_paths::ExePaths;
 use crate::pace;
 use crate::retain::{LastFrame, ReadError, Retainer};
 use crate::session_options::{self, Resolved, SessionOption};
@@ -737,13 +738,20 @@ fn start_time(pid: u32) -> Result<u64, String> {
     Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
+/// [`start_time`], or `None` where it cannot be read.
+fn start_if_read(pid: u32) -> Option<u64> {
+    start_time(pid)
+        .map_err(|e| tracing::trace!(pid, "game finder: no process start time: {e}"))
+        .ok()
+}
+
 /* ── The finder's window list ──────────────────────────────────────────────────────────────── */
 
 /// The window list the finder reads, on the game capture's thread.
 pub struct Win32Windows {
     own_pid: u32,
-    /// Full exe paths of processes named like the bound exe, by pid: read once per process.
-    paths: HashMap<u32, Result<String, String>>,
+    /// Full exe paths of processes named like the bound exe: read once per process instance.
+    paths: ExePaths,
     dpi_ready: bool,
     own_note: OwnRectsNote,
 }
@@ -753,45 +761,30 @@ impl Win32Windows {
         Self {
             // SAFETY: a plain call.
             own_pid: unsafe { GetCurrentProcessId() },
-            paths: HashMap::new(),
+            paths: ExePaths::default(),
             dpi_ready: false,
             own_note: OwnRectsNote::default(),
         }
     }
 
-    fn path_of(&mut self, pid: u32) -> Result<String, String> {
-        self.paths
-            .entry(pid)
-            .or_insert_with(|| {
-                let path = exe_path(pid);
-                match &path {
-                    Ok(p) => tracing::debug!(
-                        pid,
-                        path = %p,
-                        "game finder: read the exe path of a process named like the game \
-                         (limited information only)"
-                    ),
-                    Err(e) => tracing::debug!(
-                        pid,
-                        "game finder: the exe path of a process named like the game could not be \
-                         read: {e}"
-                    ),
-                }
-                path
-            })
-            .clone()
-    }
-
-    /// The windows of `bindings`' classes and of the processes named like their exes. `table`:
-    /// for the window table — no title read, the process start time read once per process, those
-    /// processes listed (pid, exe file name); the caller sets the DPI context.
-    fn read(&mut self, bindings: &[GameBinding], table: bool) -> Result<TableRead, String> {
+    /// The windows of `bindings`' and `launchers`' classes and of the processes named like their
+    /// exes. `table`: for the window table — no title read but a launcher window's (its class and
+    /// exe path a launcher's: the table compares it in memory, never logs it), the process start
+    /// time read once per process, those processes listed (pid, exe file name); the caller sets the
+    /// DPI context.
+    fn read(
+        &mut self,
+        bindings: &[GameBinding],
+        launchers: &[GameBinding],
+        table: bool,
+    ) -> Result<TableRead, String> {
         if !table && !self.dpi_ready {
             per_monitor_dpi_for_this_thread("game finder");
             self.dpi_ready = true;
         }
         let exe_files: HashSet<String> = bindings
             .iter()
+            .chain(launchers)
             .map(|b| b.exe_file_name().to_lowercase())
             .collect();
         let names = process_names()?;
@@ -800,8 +793,7 @@ impl Win32Windows {
             .filter(|(_, name)| exe_files.contains(&name.to_lowercase()))
             .map(|(pid, _)| *pid)
             .collect();
-        // A process that is gone takes its path with it (a pid can be reused).
-        self.paths.retain(|pid, _| named_like.contains(pid));
+        self.paths.retain(|pid| named_like.contains(&pid));
 
         let mut starts: HashMap<u32, Option<u64>> = HashMap::new();
         let mut out = Vec::new();
@@ -812,16 +804,37 @@ impl Win32Windows {
             }
             let class = class_name(hwnd);
             let exe_like = named_like.contains(&pid);
-            if !exe_like && !bindings.iter().any(|b| b.class_matches(&class)) {
+            if !exe_like
+                && !bindings
+                    .iter()
+                    .chain(launchers)
+                    .any(|b| b.class_matches(&class))
+            {
                 continue;
             }
-            let exe_path = exe_like.then(|| self.path_of(pid));
+            // Unreadable: the path is read again, and the window ranks last.
+            let started = exe_like
+                .then(|| *starts.entry(pid).or_insert_with(|| start_if_read(pid)))
+                .flatten();
+            let exe_path = exe_like.then(|| {
+                (self.paths).path_of(pid, started, || exe_path(pid), || start_if_read(pid))
+            });
+            // A launcher's window: its title is read for the table to compare, and kept nowhere.
+            let launcher = table
+                && launchers.iter().any(|l| {
+                    l.class_matches(&class)
+                        && matches!(&exe_path, Some(Ok(path)) if l.exe_matches(path))
+                });
             let h = hwnd_of(hwnd);
             out.push(WindowInfo {
                 hwnd,
                 pid,
                 class,
-                title: if table { String::new() } else { title(hwnd) },
+                title: if table && !launcher {
+                    String::new()
+                } else {
+                    title(hwnd)
+                },
                 exe_name: names.get(&pid).cloned().unwrap_or_default(),
                 exe_path,
                 // SAFETY: plain calls; a gone window reads false.
@@ -830,18 +843,7 @@ impl Win32Windows {
                 minimized: unsafe { IsIconic(h) }.as_bool(),
                 cloaked: cloaked(hwnd),
                 area: area(drawn_bounds(hwnd)),
-                // A start time that cannot be read ranks the window last.
-                started: (table && exe_like)
-                    .then(|| {
-                        *starts.entry(pid).or_insert_with(|| {
-                            start_time(pid)
-                                .map_err(|e| {
-                                    tracing::trace!(pid, "window table: no start time: {e}")
-                                })
-                                .ok()
-                        })
-                    })
-                    .flatten(),
+                started: started.filter(|_| table),
             });
         }
         let processes = if table {
@@ -867,14 +869,18 @@ impl Default for Win32Windows {
 
 impl WindowSource for Win32Windows {
     fn windows(&mut self, binding: &GameBinding) -> Result<Vec<WindowInfo>, String> {
-        self.read(std::slice::from_ref(binding), false)
+        self.read(std::slice::from_ref(binding), &[], false)
             .map(|read| read.windows)
     }
 
     /// In physical pixels for the walk only: the thread's own context is restored (a blocking
     /// pool's thread is not left changed).
-    fn windows_of(&mut self, bindings: &[GameBinding]) -> Result<TableRead, String> {
-        with_physical_dpi(|| self.read(bindings, true))
+    fn windows_of(
+        &mut self,
+        bindings: &[GameBinding],
+        launchers: &[GameBinding],
+    ) -> Result<TableRead, String> {
+        with_physical_dpi(|| self.read(bindings, launchers, true))
     }
 
     /// The picker's filter, front to back, in physical pixels; a window whose size cannot be read is
@@ -1076,9 +1082,9 @@ fn picture_size(hwnd: usize, minimized: bool) -> Option<(u32, u32)> {
 
 /// The game window as a capture item: `CreateForWindow` made here, so its exact error reaches the
 /// log (the crate would report `ItemConvertFailed` and nothing else).
-struct GameItem {
-    hwnd: usize,
-    error: Arc<Mutex<Option<String>>>,
+pub(crate) struct GameItem {
+    pub(crate) hwnd: usize,
+    pub(crate) error: Arc<Mutex<Option<String>>>,
 }
 
 impl TryFrom<GameItem> for GraphicsCaptureItemType {

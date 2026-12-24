@@ -95,6 +95,12 @@ pub const KEYFRAME_PACKET_BYTES: u32 = 1_150;
 /// real re-asks came 0.6-1.9 s after, a repeat or two after a held one.
 pub const REASK_WITHIN: Duration = Duration::from_millis(1_500);
 
+/// How soon after the last frame sent a viewer's request must arrive to be answered on a still screen,
+/// by the last frame again. Chrome asks by itself after 3 s without a frame; answering that restarts
+/// its timer, a keyframe every 3-4 s for as long as the screen is still. A real loss is asked about
+/// every 200 ms.
+pub const IDLE_ASK: Duration = Duration::from_millis(2_500);
+
 /// At most one line a second for each of the aggregated decisions.
 const LINE_EVERY: Duration = Duration::from_secs(1);
 
@@ -148,6 +154,15 @@ impl ViewerAsks {
         }
         // After the requests are in: a reader that sees the flag finds them.
         self.pending.store(true, Ordering::Release);
+    }
+
+    /// When the latest request not yet taken arrived, taking nothing.
+    #[must_use]
+    pub fn latest(&self) -> Option<Instant> {
+        if !self.pending.load(Ordering::Acquire) {
+            return None;
+        }
+        lock(&self.asked).map(|a| a.last_at)
     }
 
     /// Everything noted since the last take, or `None`.

@@ -22,7 +22,9 @@ import {
   CLIENT_ERROR_KINDS,
   CLIENT_PLATFORM_PATTERN,
   CLIENT_SURFACES,
+  CONNECT_ALL_FROM,
   CONNECT_OUTCOMES,
+  CONNECT_SIGNINGS,
   CONNECT_STAGES,
   DRIVER_INSTALL_OUTCOMES,
   DRIVER_STATES,
@@ -551,6 +553,18 @@ export const connectAttemptShape = {
   outcome_ms: attemptMs.optional(),
   /** Whether the list showed the PC online at the tap. */
   pc_online: z.boolean().optional(),
+  /**
+   * A step of «Подключить все» (docs/design/multi-pc.md §7), not a press of its own: the `n`-th of `of`
+   * PCs, and where the one press was. Its steps tell the rest: how many it asked, which were passed over
+   * and why (`fail_code`), where the person stopped it (`cancel`). Absent from an ordinary connect.
+   */
+  all: z
+    .object({
+      n: z.number().int().min(1).max(32),
+      of: z.number().int().min(2).max(32),
+      from: z.enum(CONNECT_ALL_FROM),
+    })
+    .optional(),
   /** The PC it was for. */
   device_id: deviceIdSchema.optional(),
   /** The session it got, once `session_created` came. */
@@ -563,6 +577,11 @@ export const connectAttemptShape = {
    * does not know, so the rest of the attempt is taken as before.
    */
   signaling: connectSignalingSchema.optional(),
+  /**
+   * How far signing the offer got (`CONNECT_SIGNINGS`). A value this server does not know is dropped
+   * alone, never the attempt with it; a server older than the field strips it.
+   */
+  signing: z.enum(CONNECT_SIGNINGS).optional().catch(undefined),
 };
 export const connectAttemptSchema = z.object(connectAttemptShape);
 export type ConnectAttempt = z.infer<typeof connectAttemptSchema>;
@@ -674,3 +693,9 @@ export const sessionRatingSchema = z
   })
   .superRefine(ratingRuleCheck);
 export type SessionRating = z.infer<typeof sessionRatingSchema>;
+
+/* --- confirming this device ---------------------------------------------------------------- */
+
+/** Body of `POST /api/viewer/key-confirm` (`VIEWER_KEY_CONFIRM_PATH`): the refused session. */
+export const keyConfirmPressedSchema = z.object({ session_id: sessionIdSchema });
+export type KeyConfirmPressed = z.infer<typeof keyConfirmPressedSchema>;

@@ -374,6 +374,26 @@ fn select_with_no_listed_primary_takes_the_primary_by_handle() {
     );
 }
 
+/// A still's monitor is the one asked for or none: one that is unknown, unplugged or without a
+/// stable id is not stood in for by the primary.
+#[test]
+fn a_stills_monitor_is_never_another_one() {
+    let second = mon("second", Rect::at(1920, 0, 1920, 1080), false, 100);
+    let both = [primary(), second.clone()];
+    let found = |id: &MonitorId, list: &[MonitorInfo]| {
+        connected(id.as_str(), list, |m| m).map(|m| m.id.clone())
+    };
+    assert_eq!(found(&second.id, &both), Some(second.id.clone()));
+    assert_eq!(found(&primary().id, &both), Some(primary().id));
+    assert_eq!(found(&second.id, &[primary()]), None, "unplugged");
+    assert_eq!(found(&id("foreign"), &both), None, "unknown");
+    let unstable = MonitorInfo {
+        id_stable: false,
+        ..second.clone()
+    };
+    assert_eq!(found(&second.id, &[primary(), unstable]), None);
+}
+
 #[test]
 fn fingerprint_changes_with_the_layout() {
     let right = vec![

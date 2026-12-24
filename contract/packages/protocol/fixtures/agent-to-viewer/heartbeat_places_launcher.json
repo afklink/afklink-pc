@@ -1,0 +1,22 @@
+{
+  "t": "hb",
+  "seq": 61,
+  "state": "ok",
+  "since_capture_ms": 18,
+  "since_encode_ms": 19,
+  "still": false,
+  "h": 640,
+  "fps": 30,
+  "restarts": 0,
+  "rel_exact": true,
+  "game": {
+    "state": "shown",
+    "w": 1024,
+    "h": 640
+  },
+  "pl": 1,
+  "ps": {
+    "gw-90d3f61a": "launcher",
+    "gw-2e7c5d48": "closed"
+  }
+}

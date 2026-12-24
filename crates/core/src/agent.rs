@@ -65,6 +65,9 @@ pub struct Backends {
     pub make_game_capturer: GameCapturerFactory,
     pub make_encoder: Box<dyn Fn() -> Result<Box<dyn Encoder>> + Send + Sync>,
     pub injector: Arc<dyn InputInjector>,
+    /// One picture of a place for the viewer's tiles (`crate::stills`). `None`: this build answers
+    /// no `sq` and its `pl` never says `st` — the one thing that decides it.
+    pub still_source: Option<crate::stills::StillSourceRef>,
 }
 
 /// A snapshot of a live/pending session, surfaced to the UI.
@@ -1080,8 +1083,8 @@ impl AgentControl {
         self.goodbyes.held().map(|h| h.reason)
     }
 
-    /// The game helper launched the bound game itself and waits for its window (`Pending`), or no
-    /// longer (`None`), or does not get it to start (`Failed`: places only) —
+    /// The bound game waits its turn to launch or the helper waits for its window (`Pending`),
+    /// the game has no pending launch (`None`), or the launch failed (`Failed`: places only) —
     /// `crate::game::HelperLaunch`; `why` is what the desktop app read from the helper.
     /// Heartbeats say `game.launching` while the window is absent or starting. Only the desktop app
     /// calls this, per `position` of the game in the settings' list (0: the first). True when it
@@ -9410,6 +9413,28 @@ impl Agent {
                         .role_cell(&session_id)
                         .unwrap_or_else(|| Arc::new(crate::game_access::RoleCell::not_owner())),
                 );
+        // Stills of the tiles (`crate::stills`): answered exactly where this build has a still
+        // source and places are served. No source, no `st` in the `pl` and no `sq` answered.
+        let still_source = self
+            .backends
+            .still_source
+            .clone()
+            .filter(|_| self.places_enabled);
+        tracing::debug!(
+            session = %session_id,
+            stills = still_source.is_some(),
+            "stills: {}",
+            if still_source.is_some() {
+                "answered in this session"
+            } else {
+                "not answered: no still source in this build, or places off"
+            }
+        );
+        let places = if still_source.is_some() {
+            places.with_stills()
+        } else {
+            places
+        };
         // Where places are on, the game places too: the PC-wide window table, and the game helper
         // acting for the session once it is armed on a game slot.
         let places = Arc::new(if self.places_enabled {
@@ -9924,6 +9949,20 @@ impl Agent {
                 session_id.clone(),
             ));
         }
+        // The stills: one task beside the places task, fed by the event task's gate.
+        let still_gate = still_source.map(|source| {
+            let (gate, asks) = crate::stills::StillGate::new(&session_id);
+            tokio::spawn(crate::stills::stills_task(
+                places.clone(),
+                gate.clone(),
+                asks,
+                source,
+                peer.control_tx.clone(),
+                stop.clone(),
+                session_id.clone(),
+            ));
+            gate
+        });
 
         // Cursor reports: where the PC's cursor is, for the viewer's trackpad marker, with the
         // highest numbered relative move the event task below has handed to the injector — held
@@ -10014,6 +10053,8 @@ impl Agent {
             // The session's places: the viewer's `pls` and `plq`, the gate on input during a switch,
             // and the list once `input` opens (`crate::places`).
             let places = places.clone();
+            // The viewer's `sq`, through the one-outstanding gate (`crate::stills`).
+            let still_gate = still_gate.clone();
             // Device keys: the `ks` for the viewer once its `input` channel opens (spec §3.7).
             let mut ks = self.keyed.get(&session_id).and_then(|k| k.ks.clone());
             let ks_tx = peer.control_tx.clone();
@@ -10185,13 +10226,29 @@ impl Agent {
                                             input.release_all();
                                         }
                                     }
-                                    Ok(InputMessage::PlacesQuery) => {
+                                    Ok(InputMessage::PlacesQuery { choose }) => {
                                         tally.places();
-                                        places.query();
+                                        places.query(choose);
                                     }
                                     Ok(InputMessage::WindowListQuery { s }) => {
                                         tally.places();
                                         places.window_query(s, now);
+                                    }
+                                    // A still for a tile: to the still task when none is
+                                    // outstanding (dropped and counted otherwise, before any
+                                    // lock); ignored where this session answers none.
+                                    Ok(InputMessage::StillQuery { n, id }) => {
+                                        tally.places();
+                                        match &still_gate {
+                                            Some(gate) => {
+                                                gate.ask(n, id);
+                                            }
+                                            None => tracing::trace!(
+                                                session = %sid,
+                                                n,
+                                                "stills: sq ignored: this session answers none"
+                                            ),
+                                        }
                                     }
                                     // Not an input event: the viewer is saying how much a pixel
                                     // is worth. Handled here rather than passed to the injector,
@@ -13486,7 +13543,9 @@ impl EncodeControl {
 /// `crate::pipeline`); the keyframe flag it sets after a recovery is the one the transport's
 /// requests, a drain's end and the Mini App's `kf` set too, and always honoured. The viewer's PLIs
 /// and FIRs come through `viewer_kf`, and are held against the keyframe already on its way
-/// (`crate::keyframe_window`). Returns the `session_end` reason when the pipeline had to be given
+/// (`crate::keyframe_window`). A still screen delivers no frame, so a keyframe asked for while none
+/// comes is made of the last one, if the capture that made it still runs
+/// (`Supervisor::capture_epoch`). Returns the `session_end` reason when the pipeline had to be given
 /// up on, `None` when the loop ended because the session did.
 #[allow(
     clippy::too_many_arguments,
@@ -13543,7 +13602,7 @@ fn encode_loop(
     let mut queue_skips = 0u32;
     // The guard's other half, past the transport breaker's limit. See `HardHold`.
     let mut hard_hold = HardHold::default();
-    // Frames withheld in the current drain, and since when. See `QualityController::draining`.
+    // Live frames withheld in the current drain, and since when. See `QualityController::draining`.
     let mut drain_withheld = 0u32;
     let mut drain_since: Option<Instant> = None;
     // Frames dropped unencoded as a background hold began. See `crate::bg_hold`.
@@ -13553,6 +13612,13 @@ fn encode_loop(
     // `Throttle`.
     let mut fps_log = Throttle::new(Duration::from_secs(1));
     let mut keyframe_log = Throttle::new(Duration::from_secs(1));
+    let mut unmade_log = Throttle::new(Duration::from_secs(1));
+    let mut unrepeatable_log = Throttle::new(Duration::from_secs(10));
+    // The last live frame admitted and the capture it came from (`Supervisor::capture_epoch`):
+    // what a keyframe asked for on a still screen is made of. And how many were.
+    let mut last: Option<(u64, Frame)> = None;
+    let mut last_sent: Option<Instant> = None;
+    let mut repeats = 0u64;
 
     let fatal = loop {
         if control.stop.load(Ordering::SeqCst) || !control.admits_media() {
@@ -13570,15 +13636,52 @@ fn encode_loop(
         }
         // Wait for the next frame, but not for long: see `pipeline::SUPERVISE_EVERY`. Then skip to
         // the newest available to minimize latency (drop stale frames rather than queue them).
-        let (mut frame, offered_now) =
+        let (fresh, offered_now) =
             match control.receive_latest(&frame_rx, crate::pipeline::SUPERVISE_EVERY) {
-                Ok(batch) => batch,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Ok((frame, offered)) => (Some(frame), offered),
+                // No frame: the screen may be still. The one place that decides to send the last one
+                // again: only for a keyframe asked for, and only while the capture that made it
+                // runs. A viewer's request past `IDLE_ASK` is its idle timer, not a loss: it waits
+                // for a live frame. From here it goes the way of a live frame, with nothing offered. A
+                // media-only host repeats its own frames.
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let own = pending_kf.load(Ordering::SeqCst);
+                    let viewer_at = viewer_kf.latest();
+                    if control.feed.is_some() || !(own || viewer_at.is_some()) {
+                        continue;
+                    }
+                    let since_sent = viewer_at
+                        .zip(last_sent)
+                        .map(|(at, sent)| at.saturating_duration_since(sent));
+                    let idle_ask =
+                        !own && since_sent.is_some_and(|d| d >= crate::keyframe_window::IDLE_ASK);
+                    let epoch = sup.capture_epoch();
+                    let last_epoch = last.as_ref().map(|(of, _)| *of);
+                    if idle_ask || last_epoch != Some(epoch) {
+                        if let Some(held) = unrepeatable_log.ready(Instant::now()) {
+                            tracing::debug!(
+                                own,
+                                idle_ask,
+                                epoch,
+                                ?last_epoch,
+                                lines_held_back = held,
+                                "keyframe asked for, nothing repeated: it waits for a live frame"
+                            );
+                        }
+                        continue;
+                    }
+                    (None, 0)
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     tracing::debug!("frame delivery closed; encode loop ending");
                     break None;
                 }
             };
+        // The session may have ended during the wait.
+        if control.stop.load(Ordering::SeqCst) {
+            break None;
+        }
+        let repeat = fresh.is_none();
         counters
             .frames_captured
             .fetch_add(offered_now.into(), Ordering::Relaxed);
@@ -13612,7 +13715,15 @@ fn encode_loop(
         if !sup.admits_frame() || !control.admits_media() {
             continue;
         }
-        sup.frame_captured(Instant::now());
+        // Kept before anything below can withhold it, so a keyframe asked for later can be made of it.
+        // A repeat is no sign of a living capture, and is not reported as one.
+        if let Some(frame) = fresh {
+            last = Some((sup.capture_epoch(), frame));
+            sup.frame_captured(Instant::now());
+        }
+        let Some((_, frame)) = last.as_mut() else {
+            continue; // Not reached: a repeat is of `last`, and a live frame was just put there.
+        };
         // The encoder was condemned and its replacement is not due yet: there is nothing to encode
         // this frame with. It still counted as captured, which is what the heartbeat reports.
         let Some(enc) = encoder.as_mut() else {
@@ -13761,7 +13872,7 @@ fn encode_loop(
         // for the resume (whose own keyframe answers it). After the `leak` loop, as every other
         // withheld frame is. See `crate::quality::QualityController::draining`.
         if target.draining() {
-            if drain_withheld == 0 {
+            if drain_since.is_none() {
                 tracing::debug!(
                     rung = %format!("{}p@{}", target.max_h(), rung_fps),
                     queue_age_ms = target.queue_age_ms(),
@@ -13772,22 +13883,23 @@ fn encode_loop(
                 // holding the viewer's requests (`crate::keyframe_window`).
                 kf_window.note_drain(Instant::now());
             }
-            drain_withheld = drain_withheld.saturating_add(1);
+            // Live frames only: on a still screen the loop comes back here about ten times a second
+            // for a keyframe that waits.
+            drain_withheld = drain_withheld.saturating_add(u32::from(!repeat));
             counters
                 .frames_skipped_drain
-                .fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(withheld = drain_withheld, "drain: frame withheld");
+                .fetch_add(u64::from(!repeat), Ordering::Relaxed);
+            tracing::trace!(withheld = drain_withheld, repeat, "drain: frame withheld");
             continue;
         }
-        if drain_withheld > 0 {
+        if let Some(since) = drain_since.take() {
             tracing::debug!(
                 withheld = drain_withheld,
-                held_ms = drain_since.map_or(0, |t| t.elapsed().as_millis() as u64),
+                held_ms = since.elapsed().as_millis() as u64,
                 keyframe_pending = pending_kf.load(Ordering::SeqCst),
                 "drain: over; encoding again"
             );
             drain_withheld = 0;
-            drain_since = None;
         }
 
         // A keyframe asked for is never dropped: it is how a lost picture comes back, and
@@ -13837,6 +13949,10 @@ fn encode_loop(
             },
         };
         let forced_keyframe = own_keyframe || viewer_keyframe;
+        if repeat && !forced_keyframe {
+            tracing::trace!("last frame not repeated: the keyframe on its way answers the viewer");
+            continue;
+        }
         if forced_keyframe {
             enc.request_keyframe();
         }
@@ -13997,7 +14113,7 @@ fn encode_loop(
         // caught, so a panic inside the encoder condemns the encoder rather than the session.
         sup.health()
             .enter(crate::pipeline::Busy::Encode, encode_started);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| enc.encode(&frame)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| enc.encode(frame)));
         sup.health().leave();
         let spent = encode_started.elapsed();
         counters.encode_attempts.fetch_add(1, Ordering::Relaxed);
@@ -14018,20 +14134,28 @@ fn encode_loop(
                 true,
             ),
         };
-        // A keyframe asked for and none made: the request is spent (the encoder's flag is cleared
-        // by the encode) and no window opens, so the viewer's next request is honoured and the
-        // agent's own requests come again (the transport's after `KEYFRAME_RETRY`). Rare; said.
-        if forced_keyframe && !matches!(result, Ok(Some(ref ef)) if ef.is_keyframe) {
-            tracing::debug!(
-                outcome = match &result {
-                    Ok(Some(_)) => "delta",
-                    Ok(None) => "skipped",
-                    Err(_) => "error",
-                },
-                own = own_keyframe,
-                viewer = viewer_keyframe,
-                "a keyframe was asked of the encoder and it made none for this frame"
-            );
+        // The encode failed, or a keyframe was asked for and none made: the request is spent (the
+        // encoder's flag is cleared by the encode), so it is made again, for the next frame or, on
+        // a still screen, for this one.
+        if result.is_err()
+            || (forced_keyframe && !matches!(result, Ok(Some(ref ef)) if ef.is_keyframe))
+        {
+            pending_kf.store(true, Ordering::SeqCst);
+            if let Some(held) = unmade_log.ready(Instant::now()) {
+                tracing::debug!(
+                    outcome = match &result {
+                        Ok(Some(_)) => "delta",
+                        Ok(None) => "skipped",
+                        Err(_) => "error",
+                    },
+                    own = own_keyframe,
+                    viewer = viewer_keyframe,
+                    repeat,
+                    lines_held_back = held,
+                    "the encode failed, or made no keyframe where one was asked for: a keyframe is \
+                     asked for again"
+                );
+            }
         }
 
         match result {
@@ -14040,6 +14164,7 @@ fn encode_loop(
                 // A switch of monitors answers once its new capture's keyframe is here.
                 sup.place_frame_encoded(Instant::now(), Some(ef.is_keyframe));
                 count += 1;
+                repeats += u64::from(repeat);
                 counters.frames_encoded.fetch_add(1, Ordering::Relaxed);
                 counters
                     .bytes_sent
@@ -14138,6 +14263,8 @@ fn encode_loop(
                             queue_age_ms,
                             keyframes_held_back = held,
                             window_ms = window.len.as_millis() as u64,
+                            // Made of the last frame again: the screen is still.
+                            repeat,
                             "keyframe encoded"
                         );
                     }
@@ -14165,6 +14292,7 @@ fn encode_loop(
                     tracing::debug!("media channel closed: the peer is gone");
                     break None;
                 }
+                last_sent = Some(Instant::now());
             }
             // The encoder skipped this frame to hold the bitrate target. Not an error, but it is
             // frames the viewer does not see, so it is counted rather than ignored.
@@ -14189,6 +14317,7 @@ fn encode_loop(
     tracing::info!(
         gave_up = fatal.unwrap_or("-"),
         restarts = sup.health().restarts(),
+        repeats,
         "encode loop finished after {count} frames"
     );
     fatal
@@ -14612,6 +14741,7 @@ mod tests {
             make_game_capturer: Box::new(|_| Err(anyhow::anyhow!("no game capturer in test"))),
             make_encoder: Box::new(|| Err(anyhow::anyhow!("no encoder in test"))),
             injector: Arc::new(NoopInjector),
+            still_source: None,
         };
         let (mut agent, control) = Agent::new(config, Arc::new(identity), backends);
         // The scratch goes with the agent.
@@ -16820,7 +16950,9 @@ mod tests {
         lock(&r.encode).errors = crate::pipeline::ENCODE_ERRORS_BEFORE_RESTART;
         r.frames(crate::pipeline::ENCODE_ERRORS_BEFORE_RESTART as usize);
         r.wait_until("the encoder is recreated", |r| lock(&r.encode).created == 2);
-        r.frames(2);
+        // Of the last frame, before another comes: the screen may be still.
+        r.wait_samples(7);
+        r.frames(1);
         r.wait_samples(8);
         assert!(
             r.samples[6],
@@ -16834,7 +16966,8 @@ mod tests {
         r.wait_until("a panicking encoder is replaced at once", |r| {
             lock(&r.encode).created == 3
         });
-        r.frames(2);
+        r.wait_samples(9);
+        r.frames(1);
         r.wait_samples(10);
         assert!(
             r.samples[8],
@@ -16911,6 +17044,285 @@ mod tests {
 
         r.stop.store(true, Ordering::SeqCst);
         assert_eq!(r.thread.join().expect("no panic"), None);
+    }
+
+    /// A rig over a monitor's capture, with its places on.
+    fn still_rig(mode: crate::game::CaptureMode) -> (LoopRig, LoopExtras) {
+        use crate::pipeline::fakes::{fake_backends, CaptureWorld, EncoderWorld};
+        let capture = Arc::new(Mutex::new(CaptureWorld::default()));
+        let encode = Arc::new(Mutex::new(EncoderWorld::default()));
+        let backends = fake_backends(&capture, &encode);
+        loop_rig_places(capture, encode, backends, mode, true)
+    }
+
+    impl LoopRig {
+        /// The running fake capture delivers one frame marked `mark` (not zero).
+        fn marked(&self, mark: u8) {
+            let mut frame = crate::pipeline::fakes::test_frame();
+            frame.data[0] = mark;
+            let sink = lock(&self.capture).sink.clone().expect("running");
+            sink.send(frame).expect("channel open");
+        }
+
+        /// What the peer is sent within `wait`: each sample's mark and whether it is a keyframe.
+        fn sent_within(&mut self, wait: Duration) -> Vec<(u8, bool)> {
+            std::thread::sleep(wait);
+            std::iter::from_fn(|| self.media.try_recv().ok())
+                .map(|s| (s.data.last().copied().unwrap_or(0), s.is_keyframe))
+                .collect()
+        }
+
+        /// The peer is sent exactly `want` next, however slow the machine.
+        fn sends(&mut self, want: &[(u8, bool)], what: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut got = Vec::new();
+            while got.len() < want.len() && Instant::now() < deadline {
+                got.extend(self.sent_within(Duration::from_millis(5)));
+            }
+            assert_eq!(got, want, "{what}");
+        }
+
+        fn finish(self) {
+            self.stop.store(true, Ordering::SeqCst);
+            assert_eq!(self.thread.join().expect("no panic"), None);
+        }
+    }
+
+    /// Several of the loop's waits for a frame: long enough for a repeat, or for a second one.
+    const STILL: Duration = Duration::from_millis(450);
+
+    /// The frames before the connection were dropped by the transport and the screen is still: the
+    /// keyframe asked for on `Connected` is made of the last frame, and so is one asked for by
+    /// the viewer mid-session. One request, one frame; a request the keyframe in flight answers makes
+    /// none; and none of them counts as captured.
+    #[test]
+    fn a_keyframe_asked_on_a_still_screen_is_made_of_the_last_frame() {
+        let (mut r, x) = still_rig(crate::game::CaptureMode::Monitor);
+        x.counters.rtt_ms.store(1_000, Ordering::Relaxed);
+        r.marked(1);
+        r.sends(&[(1, true)], "the opening keyframe");
+        r.marked(2);
+        r.sends(&[(2, false)], "a delta");
+
+        x.pending_kf.store(true, Ordering::SeqCst);
+        r.sends(&[(2, true)], "asked on `Connected`");
+        assert_eq!(r.sent_within(Duration::from_millis(250)), [], "once");
+
+        x.viewer_kf.note(Instant::now());
+        assert_eq!(r.sent_within(STILL), [], "answered by the one in flight");
+        // Past the window of that keyframe, within `IDLE_ASK` of it.
+        x.viewer_kf
+            .note(Instant::now() + Duration::from_millis(1_200));
+        r.sends(&[(2, true)], "asked by the viewer");
+        assert_eq!(r.sent_within(STILL), [], "once");
+
+        assert_eq!(x.counters.frames_captured.load(Ordering::Relaxed), 2);
+        r.marked(3);
+        r.sends(&[(3, false)], "live frames go on");
+        r.finish();
+    }
+
+    /// The browser asks by itself after 3 s without a frame. Answered with a repeat, it would ask again
+    /// 3 s later, and so on: it waits for the live frame instead, which is then a keyframe.
+    #[test]
+    fn the_browsers_idle_request_on_a_still_screen_waits_for_a_live_frame() {
+        let (mut r, x) = still_rig(crate::game::CaptureMode::Monitor);
+        r.marked(1);
+        r.sends(&[(1, true)], "the opening keyframe");
+        for after in [3, 6] {
+            x.viewer_kf
+                .note(Instant::now() + Duration::from_secs(after));
+            assert_eq!(r.sent_within(STILL), [], "asked {after} s after the frame");
+        }
+        r.marked(2);
+        r.sends(&[(2, true)], "the live frame answers it");
+        assert_eq!(r.sent_within(STILL), [], "and nothing follows");
+        r.finish();
+    }
+
+    /// A frame withheld before the encoder — by a drain, or by the queue guard — is what the keyframe
+    /// after it is made of, once.
+    #[test]
+    fn a_withheld_last_frame_is_sent_with_the_next_keyframe() {
+        let (mut r, x) = still_rig(crate::game::CaptureMode::Monitor);
+        r.marked(1);
+        r.sends(&[(1, true)], "the opening keyframe");
+
+        x.target.set_draining(true);
+        r.marked(2);
+        r.wait_until("the drain withholds it", |_| {
+            x.counters.frames_skipped_drain.load(Ordering::Relaxed) > 0
+        });
+        x.pending_kf.store(true, Ordering::SeqCst);
+        assert_eq!(r.sent_within(STILL), [], "nothing is encoded into a drain");
+        assert_eq!(
+            x.counters.frames_skipped_drain.load(Ordering::Relaxed),
+            1,
+            "the live frame alone is counted, not the tries to repeat it"
+        );
+        x.target.set_draining(false);
+        r.sends(&[(2, true)], "the drain's end");
+
+        x.target.set_queue_age_ms(QUEUE_SKIP_MS + 1);
+        r.marked(3);
+        assert_eq!(r.sent_within(STILL), [], "the queue guard");
+        x.target.set_queue_age_ms(0);
+        assert_eq!(r.sent_within(STILL), [], "nobody asked");
+        x.pending_kf.store(true, Ordering::SeqCst);
+        r.sends(&[(3, true)], "the frame the queue guard withheld");
+        r.finish();
+    }
+
+    /// The encoder failed the only frame, broke on it, or made a delta where a keyframe was asked for:
+    /// on a still screen the frame is encoded again until the keyframe is out.
+    #[test]
+    fn a_keyframe_the_encoder_did_not_make_is_made_of_the_same_frame() {
+        let (mut r, x) = still_rig(crate::game::CaptureMode::Monitor);
+        lock(&r.encode).errors = 1;
+        r.marked(1);
+        r.sends(&[(1, true)], "after an error");
+
+        lock(&r.encode).deltas = 1;
+        x.pending_kf.store(true, Ordering::SeqCst);
+        r.sends(&[(1, false), (1, true)], "after a delta");
+
+        lock(&r.encode).panics = 1;
+        r.marked(2);
+        r.sends(&[(2, true)], "by the new encoder");
+        assert_eq!(lock(&r.encode).created, 2);
+        r.finish();
+    }
+
+    /// The last frame is of a capture since stopped or held: it is never sent again, and the keyframe
+    /// waits for the new capture's first frame.
+    #[test]
+    fn a_frame_of_a_capture_gone_is_never_repeated() {
+        use crate::game::CaptureMode;
+        use crate::places::{MonitorFacts, Selected};
+        const LEFT: &str = "7d31c0a2bb00bb00bb00bb00bb00bb00";
+        let game = || CaptureMode::GameWindow {
+            binding: Some(crate::game::fakes::binding()),
+        };
+        type Act = Box<dyn Fn(&LoopRig, &LoopExtras)>;
+        let restarted =
+            |r: &LoopRig| r.wait_until("a fresh capture", |r| lock(&r.capture).starts == 2);
+        let cases: Vec<(&str, CaptureMode, Act)> = vec![
+            (
+                "game only turned on",
+                CaptureMode::Monitor,
+                Box::new(move |r, x| {
+                    x.modes.set(game(), "test: on");
+                    restarted(r);
+                }),
+            ),
+            (
+                "game only turned on while the loop waits, a repeat due",
+                CaptureMode::Monitor,
+                Box::new(move |r, x| {
+                    x.modes.set(game(), "test: on");
+                    x.pending_kf.store(true, Ordering::SeqCst);
+                    restarted(r);
+                }),
+            ),
+            (
+                "another monitor",
+                CaptureMode::Monitor,
+                Box::new(move |r, x| {
+                    let m = |id: &str, number, x, primary| MonitorFacts {
+                        id: id.into(),
+                        id_stable: true,
+                        number,
+                        x,
+                        y: 0,
+                        w: 1920,
+                        h: 1080,
+                        primary,
+                    };
+                    let list = vec![
+                        m(LEFT, 2, -1920, false),
+                        m("1a90f3e5aa00aa00aa00aa00aa00aa00", 1, 0, true),
+                    ];
+                    x.places.set_list(Ok(list), Instant::now());
+                    let selected = x.places.select(LEFT, 1, Instant::now());
+                    assert_eq!(selected, Selected::Accepted);
+                    restarted(r);
+                }),
+            ),
+            (
+                "the capture restarted",
+                CaptureMode::Monitor,
+                Box::new(move |r, _| {
+                    lock(&r.capture).dead = true;
+                    restarted(r);
+                }),
+            ),
+            (
+                "a hold, the capture stopped",
+                CaptureMode::Monitor,
+                Box::new(move |r, x| {
+                    x.target.set_bg_hold(true);
+                    r.wait_until("stopped", |r| lock(&r.capture).stops == 1);
+                    x.pending_kf.store(true, Ordering::SeqCst);
+                    std::thread::sleep(STILL);
+                    x.target.set_bg_hold(false);
+                    restarted(r);
+                }),
+            ),
+            (
+                "a hold, the game's capture watching on",
+                game(),
+                Box::new(|r, x| {
+                    x.target.set_bg_hold(true);
+                    r.wait_until("held", |r| lock(&r.capture).held_calls == [true]);
+                    x.pending_kf.store(true, Ordering::SeqCst);
+                    std::thread::sleep(STILL);
+                    x.target.set_bg_hold(false);
+                    r.wait_until("released", |r| lock(&r.capture).held_calls == [true, false]);
+                }),
+            ),
+        ];
+        for (what, mode, act) in cases {
+            let (mut r, x) = still_rig(mode);
+            r.marked(1);
+            r.sends(&[(1, true)], what);
+            act(&r, &x);
+            x.pending_kf.store(true, Ordering::SeqCst);
+            assert_eq!(r.sent_within(STILL), [], "{what}: the old frame was sent");
+            r.marked(2);
+            r.sends(&[(2, true)], what);
+            r.finish();
+        }
+    }
+
+    /// A session that ended while the loop waited for a frame sends nothing more.
+    #[test]
+    fn no_frame_is_repeated_once_the_session_stopped() {
+        let (mut r, x) = still_rig(crate::game::CaptureMode::Monitor);
+        r.marked(1);
+        r.sends(&[(1, true)], "the opening keyframe");
+        r.stop.store(true, Ordering::SeqCst);
+        x.pending_kf.store(true, Ordering::SeqCst);
+        assert_eq!(r.sent_within(STILL), []);
+        r.finish();
+    }
+
+    /// Repeats are no sign of life from the capture: the pointer moving with no live frame still
+    /// restarts it, however many keyframes were made of the last frame meanwhile.
+    #[test]
+    fn repeats_do_not_hide_a_stalled_capture() {
+        let (mut r, x) = still_rig(crate::game::CaptureMode::Monitor);
+        r.marked(1);
+        r.sends(&[(1, true)], "the opening keyframe");
+        let mut repeated = 0;
+        let deadline = Instant::now() + crate::pipeline::INPUT_STALL_AFTER + Duration::from_secs(5);
+        while lock(&r.capture).starts == 1 {
+            assert!(Instant::now() < deadline, "the stall was never seen");
+            r.health.note_pointer_move();
+            x.pending_kf.store(true, Ordering::SeqCst);
+            repeated += r.sent_within(Duration::from_millis(100)).len();
+        }
+        assert!(repeated > 3, "{repeated}");
+        r.finish();
     }
 
     /// The viewer's keyframe requests through the real encode loop (`crate::keyframe_window`): a
@@ -17548,6 +17960,7 @@ mod tests {
             make_game_capturer: Box::new(|_| Err(anyhow::anyhow!("no game capturer in test"))),
             make_encoder: Box::new(|| Err(anyhow::anyhow!("no encoder in test"))),
             injector: Arc::new(NoopInjector),
+            still_source: None,
         };
         let (mut again, control) = Agent::new(config, identity, backends);
         again.test_scratch = scratch;
@@ -17597,6 +18010,7 @@ mod tests {
                 }),
                 make_encoder: Box::new(move || (fakes.make_encoder)()),
                 injector: Arc::new(NoopInjector),
+                still_source: None,
             })
         };
         let (mut r, x) = loop_rig_with(
@@ -18461,6 +18875,7 @@ mod tests {
             make_game_capturer: Box::new(|_| Err(anyhow::anyhow!("no game capturer in test"))),
             make_encoder: Box::new(|| Err(anyhow::anyhow!("no encoder in test"))),
             injector: Arc::new(NoopInjector),
+            still_source: None,
         };
         let (mut next, control) = Agent::new(on_disk, identity, backends);
         next.test_scratch = scratch;
@@ -22447,6 +22862,7 @@ mod tests {
                 (fakes.make_encoder)()
             }),
             injector: Arc::new(SlotInjector(slot.clone())),
+            still_source: None,
         };
         let (mut agent, control) = Agent::new(config, Arc::new(identity), backends);
         agent.setup_limit = Duration::from_millis(300);
@@ -23753,6 +24169,7 @@ mod tests {
             make_game_capturer: Box::new(move |request| (f2.make_game_capturer)(request)),
             make_encoder: Box::new(move || (f3.make_encoder)()),
             injector: Arc::new(SlotInjector(slot.clone())),
+            still_source: None,
         };
         let (mut agent, control) = Agent::new(config, Arc::new(identity), backends);
         if let Some(enabled) = enabled {
@@ -24201,6 +24618,82 @@ mod tests {
         r.end();
     }
 
+    /// An `sq` while the page is hidden and the session held: it is answered, the hold goes on, and
+    /// no capture of the session starts again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_sq_during_the_background_hold_leaves_the_hold_and_the_video_alone() {
+        use crate::stills::{StillMiss, StillSource};
+        struct Picture;
+        impl StillSource for Picture {
+            fn windows(&self) -> Box<dyn crate::game::WindowSource> {
+                Box::new(crate::game::fakes::ScriptedSource::new(Arc::new(
+                    Mutex::new(Ok(Vec::new())),
+                )))
+            }
+            fn window_frame(
+                &self,
+                _: usize,
+                _: Instant,
+                _: &Arc<AtomicBool>,
+            ) -> Result<Frame, StillMiss> {
+                Err(StillMiss::No("failed"))
+            }
+            fn monitor_frame(
+                &self,
+                _: &str,
+                _: Instant,
+                _: &Arc<AtomicBool>,
+            ) -> Result<Frame, StillMiss> {
+                Ok(Frame {
+                    data: vec![0; 64 * 64 * 4],
+                    width: 64,
+                    height: 64,
+                    timestamp_ms: 0,
+                })
+            }
+            fn ordinary_desktop(&self) -> Result<(), &'static str> {
+                Ok(())
+            }
+        }
+        let mut r = places_rig(true, false);
+        Arc::get_mut(&mut r.agent.backends)
+            .expect("nothing else holds the backends yet")
+            .still_source = Some(Arc::new(Picture));
+        let (ends, wire) = r.start().await;
+        bounded("input open", ends.events.send(PeerEvent::InputChannelOpen))
+            .await
+            .expect("listens");
+        until_wire(&wire, "the pl", |w| !places_sent(w).is_empty()).await;
+
+        viewer(&ends, r#"{"t":"vis","hidden":true}"#).await;
+        let bg = r.agent.sessions.get("b").expect("live").stats.bg.clone();
+        let grace_over = || Instant::now() + crate::bg_hold::BG_HOLD_GRACE;
+        until("the hold", || bg.poll(grace_over(), None).is_some()).await;
+        until("the capture stopped", || lock(&r.world).stops == 1).await;
+        let starts = lock(&r.world).starts;
+
+        viewer(
+            &ends,
+            &format!(r#"{{"t":"sq","n":1,"id":"{PLACE_PRIMARY}"}}"#),
+        )
+        .await;
+        until_wire(&wire, "the still", |w| {
+            w.iter()
+                .any(|m| m.starts_with(r#"rel:{"t":"st","n":1,"i":0"#))
+        })
+        .await;
+        // Past the supervisor's next looks, and a heartbeat made since.
+        let before = heartbeats(&lock(&wire)).len();
+        until_wire(&wire, "two heartbeats", |w| {
+            heartbeats(w).len() >= before + 2
+        })
+        .await;
+        let last = heartbeats(&lock(&wire)).pop().expect("a heartbeat");
+        assert_eq!(last["bg_hold"], true, "{last}");
+        assert_eq!(lock(&r.world).starts, starts, "the video stays stopped");
+        r.end();
+    }
+
     /// The window table is refreshed by the places task's list read, through the window source the
     /// binary gave, only where places are on. Off, the source is never made nor asked — no window
     /// list is read, whatever the game list holds; on, the table has the game's window.
@@ -24222,9 +24715,11 @@ mod tests {
             r.agent.game_access.set_policy(
                 GamePolicy {
                     games: vec![ListedGame {
+                        id: String::new(),
                         binding: binding(),
                         slots: vec!["slot-1".into()],
                         shown: Default::default(),
+                        launcher: None,
                     }],
                     ..GamePolicy::default()
                 },
@@ -24248,6 +24743,82 @@ mod tests {
         }
     }
 
+    /// The owner's pause (the kill switch) while a game's launch is queued: the order goes with the
+    /// session, so neither the launch nor the helper's leave to act stays; after the resume a new
+    /// session asks for nothing before it chooses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_kill_switch_takes_the_queued_launch_with_the_sessions() {
+        use crate::game::fakes::{binding, ScriptedSource};
+        use crate::game::{GameLaunch, SlotState};
+        use crate::game_access::{GamePolicy, ListedGame};
+        let mut r = places_rig(true, false);
+        r.agent.window_source = Some(Arc::new(|| {
+            Box::new(ScriptedSource::new(Arc::new(Mutex::new(Ok(Vec::new())))))
+        }));
+        r.agent.game_access.set_policy(
+            GamePolicy {
+                games: vec![ListedGame {
+                    id: String::new(),
+                    binding: binding(),
+                    slots: vec!["slot-1".into(), "slot-2".into()],
+                    shown: Default::default(),
+                    launcher: None,
+                }],
+                ..GamePolicy::default()
+            },
+            "test: a game with two windows",
+        );
+        let pending = [GameLaunch::Pending];
+        let slot_1 = |r: &PlacesRig| r.agent.window_table.state("slot-1", &pending);
+        let (ends, wire) = r.start().await;
+        r.agent
+            .handle_session_signal(SessionSignal::Connected("b".into()), &r.tx);
+        bounded("input open", ends.events.send(PeerEvent::InputChannelOpen))
+            .await
+            .expect("listens");
+        until_wire(&wire, "a pl with the game's windows", |w| {
+            places_sent(w)
+                .iter()
+                .any(|l| l.list.iter().any(|p| p.id() == "slot-1"))
+        })
+        .await;
+        viewer(&ends, r#"{"t":"pls","id":"slot-1","s":1}"#).await;
+        until("the launch ordered", || {
+            r.agent.game_access.helper_sessions().launch == [0]
+        })
+        .await;
+        assert_eq!(slot_1(&r), Some(SlotState::Launching));
+
+        r.agent
+            .handle_command(AgentCommand::KillSwitch, &r.tx)
+            .await;
+        let seen = r.agent.game_access.helper_sessions();
+        assert!(
+            seen.live == 0 && seen.launch.is_empty() && seen.game_only.is_empty(),
+            "{seen:?}"
+        );
+        assert_eq!(slot_1(&r), Some(SlotState::Closed), "the order went");
+
+        r.agent.handle_command(AgentCommand::Resume, &r.tx).await;
+        let (ends, wire) = r.start_as("c", 42).await;
+        r.agent
+            .handle_session_signal(SessionSignal::Connected("c".into()), &r.tx);
+        bounded("input open", ends.events.send(PeerEvent::InputChannelOpen))
+            .await
+            .expect("listens");
+        until_wire(&wire, "the new session's pl", |w| {
+            !places_sent(w).is_empty()
+        })
+        .await;
+        let seen = r.agent.game_access.helper_sessions();
+        assert!(
+            seen.live == 1 && seen.launch.is_empty() && seen.game_only.is_empty(),
+            "{seen:?}"
+        );
+        assert_eq!(slot_1(&r), Some(SlotState::Closed));
+        r.agent.end_session("c", true, "superseded", &r.tx);
+    }
+
     /// A full-access session on a game's window, with the agent's own wiring: its keys, moves,
     /// presses and text reach the injector in the game scope — here with no window, the fake
     /// capture showing none — so only a release is injected; never the desktop's scope.
@@ -24264,9 +24835,11 @@ mod tests {
         r.agent.game_access.set_policy(
             GamePolicy {
                 games: vec![ListedGame {
+                    id: String::new(),
                     binding: binding(),
                     slots: vec!["slot-1".into()],
                     shown: Default::default(),
+                    launcher: None,
                 }],
                 ..GamePolicy::default()
             },

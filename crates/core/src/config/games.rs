@@ -10,8 +10,13 @@
 //! - the binding (`exe_path`, `window_class`, `display_name`): today's [`GameBinding`], flattened.
 //! - `name` — the name the owner typed for it ([`GameEdit::Name`]); never derived from a window
 //!   title or a file name.
-//! - `rule` — what the PC does when the game's window is closed: `none` or `launch` ([`GameRule`]).
-//!   Free-form text like `lang`: a rule a newer build adds reads as `none` and is written back.
+//! - `rule` — what the PC does when the game's window is closed: `none`, `launch` or `launcher`
+//!   ([`GameRule`]). Free-form text like `lang`: a rule a newer build adds reads as `none` and is
+//!   written back. `launcher` is set only once the game has a usable launcher binding.
+//! - `launcher` — the launcher window the owner picked for the rule `launcher` ([`LauncherBinding`]):
+//!   absent until picked; kept when the rule changes, so picking the rule again finds it. One that
+//!   cannot be read, or cannot be used ([`LauncherBinding::unusable`]), is no launcher: the place
+//!   stays closed, black, and nothing is opened.
 //! - `launch_exe`, `launch_learned` — the launch exe the owner chose and the one learned from the
 //!   game's parent process, as the single-game keys had them.
 //! - `windows` — the game's window places, `[{id, name?}]`, at least one.
@@ -38,8 +43,8 @@
 //! write-only here: every change and every load writes them from game 1 ([`Config::mirror`]), so an
 //! older build that loads the file shows the same game with the same autostart. The invariant:
 //! `game_helper == (game 1's rule == "launch")`; a rule this build does not know mirrors `false`,
-//! and a build that adds a rule must do the same. With no game, `game` is not written and the
-//! other three keys are left as they are.
+//! and a build that adds a rule must do the same — `launcher` does. With an empty list, none of the
+//! four is written: no path of a removed game stays in the file.
 //!
 //! # Reading
 //!
@@ -73,6 +78,9 @@ pub enum GameRule {
     None,
     /// The game helper launches the game (its launch exe), as «Запускать игру автоматически» did.
     Launch,
+    /// A closed place shows the launcher window the owner picked ([`LauncherBinding`]), and the
+    /// game helper opens the launcher when none is there; the person starts the game from it.
+    Launcher,
 }
 
 impl GameRule {
@@ -80,8 +88,88 @@ impl GameRule {
         match self {
             Self::None => "none",
             Self::Launch => "launch",
+            Self::Launcher => "launcher",
         }
     }
+}
+
+/// The launcher window the owner picked on the PC for the rule `launcher`: the program and class
+/// of that window and its title at the pick — the launcher window is exactly one visible window of
+/// that program and class with that title (game-only-list §6) — and the program the game helper
+/// starts to open it (`program`: the window's own program, or its parent's for a store's client).
+///
+/// Its title and paths never go into a log line or onto the wire: no `Debug` of its fields.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherBinding {
+    /// The full path of the exe that owns the launcher's window.
+    pub exe: String,
+    /// The window's class.
+    pub class: String,
+    /// The window's title when the owner picked it.
+    pub title: String,
+    /// The full path of the program the game helper starts to open the launcher.
+    pub program: String,
+}
+
+impl std::fmt::Debug for LauncherBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LauncherBinding { .. }")
+    }
+}
+
+/// The longest window class a binding holds (Win32's own limit: 256).
+const CLASS_MAX_CHARS: usize = 256;
+
+impl LauncherBinding {
+    /// The launcher's window as a game binding — its program and class — for the window table's
+    /// match ([`GameBinding::exe_matches`], [`GameBinding::class_matches`]).
+    pub fn window(&self) -> GameBinding {
+        GameBinding::new(&self.exe, &self.class)
+    }
+
+    /// Whether `title` is the title the owner picked: compared in memory, exactly.
+    pub fn title_is(&self, title: &str) -> bool {
+        !title.is_empty() && title == self.title
+    }
+
+    /// Why this binding cannot be used for the game bound to `game`, if it cannot: an empty or
+    /// broken part, or the game's own window. Never says a value. The paths themselves are checked
+    /// by the game helper's record, which refuses a program that is not an absolute `.exe`.
+    pub fn unusable(&self, game: &GameBinding) -> Option<&'static str> {
+        if self.exe.trim().is_empty() {
+            Some("the launcher window's exe is empty")
+        } else if self.class.trim().is_empty()
+            || self.class.chars().count() > CLASS_MAX_CHARS
+            || self.class.chars().any(char::is_control)
+        {
+            Some("the launcher window's class is empty or not usable")
+        } else if self.title.trim().is_empty() {
+            Some("the launcher window's title is empty")
+        } else if self.program.trim().is_empty() {
+            Some("the launcher's program is empty")
+        } else if game.exe_matches(&self.exe) && game.class_matches(&self.class) {
+            Some("the launcher window is the game's own window")
+        } else {
+            None
+        }
+    }
+}
+
+/// `launcher` as config.json has it: anything but a launcher binding reads as none (and is gone at
+/// the next save), so a broken one never makes the whole list unreadable. Said once, at warn, with
+/// no value of the file.
+fn lenient_launcher<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LauncherBinding>, D::Error> {
+    let Some(raw) = Option::<Value>::deserialize(d)? else {
+        return Ok(None);
+    };
+    let read = serde_json::from_value(raw).ok();
+    if read.is_none() {
+        tracing::warn!(
+            "config: a game's launcher window cannot be read: no launcher for it (its places stay \
+             closed, black, and nothing is opened); gone at the next save"
+        );
+    }
+    Ok(read)
 }
 
 fn rule_none() -> String {
@@ -130,6 +218,12 @@ pub struct GameEntry {
     launch_learned: Option<String>,
     #[serde(default)]
     windows: Vec<GameWindowSlot>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_launcher"
+    )]
+    launcher: Option<LauncherBinding>,
 }
 
 impl GameEntry {
@@ -143,6 +237,7 @@ impl GameEntry {
             launch_exe: None,
             launch_learned: None,
             windows: vec![GameWindowSlot::fresh()],
+            launcher: None,
         }
     }
 
@@ -163,8 +258,23 @@ impl GameEntry {
     pub fn rule(&self) -> GameRule {
         match self.rule.as_str() {
             "launch" => GameRule::Launch,
+            "launcher" => GameRule::Launcher,
             _ => GameRule::None,
         }
+    }
+
+    /// The launcher window the owner picked, as stored — usable or not (the desktop app shows it).
+    pub fn launcher_binding(&self) -> Option<&LauncherBinding> {
+        self.launcher.as_ref()
+    }
+
+    /// The launcher the rule `launcher` goes by — the one decision of it: the game's rule is
+    /// `launcher` and its binding is usable ([`LauncherBinding::unusable`]). `None` otherwise — no
+    /// launcher: the place stays closed, black, and nothing is opened.
+    pub fn launcher(&self) -> Option<&LauncherBinding> {
+        self.launcher
+            .as_ref()
+            .filter(|l| self.rule() == GameRule::Launcher && l.unusable(&self.binding).is_none())
     }
 
     pub fn launch_exe(&self) -> Option<&str> {
@@ -209,6 +319,9 @@ pub enum GameEdit {
     /// The launch exe the owner chose.
     #[serde(skip_deserializing)]
     LaunchExe(Option<String>),
+    /// The launcher window the owner picked, or none ([`Config::set_launcher`]).
+    #[serde(skip_deserializing)]
+    Launcher(Option<LauncherBinding>),
     AddWindow,
     RemoveWindow {
         window: String,
@@ -230,6 +343,8 @@ impl GameEdit {
             Self::Name { .. } => "a game renamed",
             Self::Rule(_) => "a game's rule for a closed window changed",
             Self::LaunchExe(_) => "a game's launch exe chosen",
+            Self::Launcher(Some(_)) => "a game's launcher window picked",
+            Self::Launcher(None) => "a game's launcher window forgotten",
             Self::AddWindow => "a window added to a game",
             Self::RemoveWindow { .. } => "a window removed from a game",
             Self::NameWindow { .. } => "a game's window renamed",
@@ -388,6 +503,7 @@ const ENTRY_KEYS: &[&str] = &[
     "launch_exe",
     "launch_learned",
     "windows",
+    "launcher",
 ];
 const SLOT_KEYS: &[&str] = &["id", "name"];
 
@@ -506,7 +622,12 @@ impl Config {
                 self.game_launch_exe = first.launch_exe.clone();
                 self.game_launch_learned = first.launch_learned.clone();
             }
-            None => self.game = None,
+            None => {
+                self.game = None;
+                self.game_helper = false;
+                self.game_launch_exe = None;
+                self.game_launch_learned = None;
+            }
         }
     }
 
@@ -691,9 +812,10 @@ impl Config {
     }
 
     /// Change the game with id `game`; true when anything changed. Refused: an unreadable list, an
-    /// id not in it, a cap, the only window or the only game removed, another game's exe
+    /// id not in it, a cap, a game's only window removed, another game's exe
     /// ([`Refused::InList`]), a binding that matches nothing. Removing game 1 makes the next one
-    /// game 1, and the single-game keys follow it ([`Self::mirror`]).
+    /// game 1, and the single-game keys follow it ([`Self::mirror`]); removing the only game leaves
+    /// the list empty, as on a fresh install, and clears them.
     pub fn edit_game(&mut self, game: &str, edit: GameEdit) -> Result<bool, Refused> {
         let GameList::Read(games) = &mut self.games.list else {
             return Err(Refused::Other("the game list cannot be read"));
@@ -717,11 +839,29 @@ impl Config {
             GameEdit::Name { name } => replace(&mut games[at].name, named(name)),
             // A rule this build does not know reads as `none`, and is left as written for it.
             GameEdit::Rule(rule) if games[at].rule() == rule => false,
+            // The launcher rule only with a launcher the game can use.
+            GameEdit::Rule(GameRule::Launcher)
+                if games[at]
+                    .launcher
+                    .as_ref()
+                    .is_none_or(|l| l.unusable(&games[at].binding).is_some()) =>
+            {
+                return Err(Refused::Other(
+                    "the launcher rule needs a usable launcher window picked first",
+                ));
+            }
             GameEdit::Rule(rule) => {
                 games[at].rule = rule.as_str().to_string();
                 true
             }
             GameEdit::LaunchExe(exe) => replace(&mut games[at].launch_exe, exe),
+            GameEdit::Launcher(Some(launcher)) => {
+                if let Some(why) = launcher.unusable(&games[at].binding) {
+                    return Err(Refused::Other(why));
+                }
+                replace(&mut games[at].launcher, Some(launcher))
+            }
+            GameEdit::Launcher(None) => replace(&mut games[at].launcher, None),
             GameEdit::AddWindow => {
                 if windows >= GAME_WINDOWS_MAX {
                     return Err(Refused::Other("the games hold the most windows they may"));
@@ -747,12 +887,10 @@ impl Config {
                 replace(&mut slot.name, named(name))
             }
             GameEdit::Remove => {
-                if games.len() == 1 {
-                    return Err(Refused::Other(
-                        "the only game stays: another one is bound instead",
-                    ));
-                }
                 games.remove(at);
+                if games.is_empty() {
+                    tracing::debug!("config: the game removed was the last one: the list is empty");
+                }
                 true
             }
         };
@@ -765,6 +903,19 @@ impl Config {
             self.mirror();
         }
         Ok(changed)
+    }
+
+    /// Pick the launcher window of the game with id `game` for the rule `launcher`, or forget it
+    /// (`None`; under the rule the game then has no launcher: its places stay closed, black, and
+    /// nothing is opened — [`GameEntry::launcher`]). A binding that cannot be used is refused
+    /// ([`LauncherBinding::unusable`]). True when it changed. The rule is set apart, by
+    /// [`GameEdit::Rule`], and only once the game has a usable launcher.
+    pub fn set_launcher(
+        &mut self,
+        game: &str,
+        launcher: Option<LauncherBinding>,
+    ) -> Result<bool, Refused> {
+        self.edit_game(game, GameEdit::Launcher(launcher))
     }
 
     /// The list made what this build goes by, once per load: built from the single-game keys when
@@ -824,6 +975,16 @@ fn rebind(games: &mut [GameEntry], at: usize, binding: GameBinding) -> Result<bo
     }
     if !game.binding.exe_matches(&binding.exe_path) {
         forget_launch(game);
+        // Another program is another game: its launcher is not this one's.
+        if game.launcher.take().is_some() {
+            tracing::debug!(
+                rule_was_launcher = game.rule() == GameRule::Launcher,
+                "config: the game's launcher window is forgotten: another game"
+            );
+        }
+        if game.rule() == GameRule::Launcher {
+            game.rule = GameRule::None.as_str().to_string();
+        }
     }
     if !(game.binding.exe_matches(&binding.exe_path)
         && game.binding.class_matches(&binding.window_class))

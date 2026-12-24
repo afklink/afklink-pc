@@ -6137,3 +6137,162 @@ fn a_grant_refused_at_its_write_on_a_removed_key_is_key_revoked() {
         assert_eq!(spent, spent_before, "{case}: nothing spent by it");
     }
 }
+
+// --- §7: the owner lets in a known guest's new device, invitation and grant signed at once --------
+
+/// A key as the list has it: its person, role and mark when active.
+fn active_as(h: &mut Harness, k: &KeyId) -> Option<(i64, BindingRole, bool)> {
+    match h.store().lookup(k) {
+        Lookup::Active(r) => Some((r.person.telegram_user_id, r.role, r.unconfirmed)),
+        _ => None,
+    }
+}
+
+/// Strict mode, no pairing opened: the owner's confirmed key signs an invitation and a grant at
+/// the same millisecond for the unknown key of a guest the PC has. The key is admitted and stored
+/// as that guest's, confirmed; both ids are spent. The very same pair from another unknown key of
+/// the guest is refused and changes nothing.
+#[test]
+fn a_same_instant_pair_admits_a_known_guests_new_device_and_no_other_key() {
+    let (vera, phone, laptop, tablet) =
+        (Signer::new(), Signer::new(), Signer::new(), Signer::new());
+    let mut h = with_removed(
+        "strict",
+        vec![vera.record(1001, "owner"), phone.record(456, "guest")],
+        &[],
+    );
+    let token = h.grant_token().unwrap();
+    let at = u64::try_from(h.wall(1)).unwrap();
+    let pair = vera.grant_entry_at(&laptop.kid, 456, 1, at, token);
+    assert_eq!(pair["invite"]["issued_at"], pair["grant"]["issued_at"]);
+    assert_eq!(active_as(&mut h, &laptop.kid), None, "unknown before");
+
+    let got = offer_landed(&mut h, 456, &laptop, 1, vec![pair.clone()]);
+    assert_eq!(got, (Verdict::SIGNED, true));
+    assert_eq!(
+        active_as(&mut h, &laptop.kid),
+        Some((456, BindingRole::Guest, false))
+    );
+    let after = list_state(&mut h);
+    assert_eq!(
+        after,
+        (
+            set_of(&[vera.kid.as_str(), phone.kid.as_str(), laptop.kid.as_str()]),
+            BTreeSet::new(),
+            set_of(&[&b64(&[1; 16]), &b64(&[101; 16])]),
+        )
+    );
+
+    let got = offer_landed(&mut h, 456, &tablet, 2, vec![pair]);
+    assert_eq!(
+        got,
+        (Verdict::admit_refused("grant_key_mismatch"), false),
+        "the spent pair from another key"
+    );
+    assert_eq!(list_state(&mut h), after, "nothing changes");
+}
+
+/// The owner signs the pair, then «Удалить» at the PC takes another device of the guest: the press
+/// replaces the grant token, so the pair is `grant_stale` and changes nothing; a pair signed over
+/// the new token lets the device in.
+#[test]
+fn a_same_instant_pair_signed_before_a_removal_at_the_pc_is_grant_stale() {
+    let (vera, phone, old, laptop) = (Signer::new(), Signer::new(), Signer::new(), Signer::new());
+    let mut h = with_removed(
+        "strict",
+        vec![
+            vera.record(1001, "owner"),
+            phone.record(456, "guest"),
+            old.record(456, "guest"),
+        ],
+        &[],
+    );
+    let token = h.grant_token().unwrap();
+    let at = u64::try_from(h.wall(1)).unwrap();
+    let pair = vera.grant_entry_at(&laptop.kid, 456, 1, at, token);
+    let removed = h.delete_tree_result(&json!({"at_ms": 500, "key_id": old.kid.as_str()}));
+    assert_eq!(removed["revoked"], json!([old.kid.as_str()]));
+    assert!(
+        h.grant_token().unwrap() != token,
+        "the press replaced the token"
+    );
+
+    let before = list_state(&mut h);
+    let got = offer_landed(&mut h, 456, &laptop, 1, vec![pair]);
+    assert_eq!(got, (Verdict::admit_refused("grant_stale"), false));
+    assert_eq!(list_state(&mut h), before, "nothing changes");
+
+    let fresh = grant_now(&h, &vera, &laptop.kid, ([2; 16], [102; 16]));
+    let got = offer_landed(&mut h, 456, &laptop, 2, vec![fresh]);
+    assert_eq!(got, (Verdict::SIGNED, true), "over the new token");
+}
+
+/// Strict mode: a pair signed by the owner's key the PC has not confirmed admits nobody —
+/// `key_unconfirmed`, nothing written, nothing spent.
+#[test]
+fn an_unconfirmed_owner_keys_pair_is_refused_in_strict_mode() {
+    let (vera, phone, laptop) = (Signer::new(), Signer::new(), Signer::new());
+    let mut owner = vera.record(1001, "owner");
+    owner["unconfirmed"] = true.into();
+    let mut h = with_removed("strict", vec![owner, phone.record(456, "guest")], &[]);
+    let before = list_state(&mut h);
+    let pair = grant_now(&h, &vera, &laptop.kid, ([1; 16], [101; 16]));
+    let got = offer_landed(&mut h, 456, &laptop, 1, vec![pair]);
+    assert_eq!(got, (Verdict::KEY_UNCONFIRMED, false));
+    assert_eq!(list_state(&mut h), before, "nothing changes");
+}
+
+/// Strict mode, a proof of the key id, the nonce and the signature alone (no card, no `admit`): an
+/// active key is admitted; an unknown, a removed and an unconfirmed one are refused. None of the
+/// four changes the list or leaves an attempt of the guest, who is in the bindings.
+#[test]
+fn a_cardless_proof_in_strict_mode_admits_only_an_active_key_and_leaves_no_trace() {
+    let (vera, phone, stranger, gone, weak) = (
+        Signer::new(),
+        Signer::new(),
+        Signer::new(),
+        Signer::new(),
+        Signer::new(),
+    );
+    let mut unconfirmed = weak.record(456, "guest");
+    unconfirmed["unconfirmed"] = true.into();
+    let mut h = with_removed(
+        "strict",
+        vec![
+            vera.record(1001, "owner"),
+            phone.record(456, "guest"),
+            unconfirmed,
+        ],
+        &[(&gone, 456, "pc")],
+    );
+    h.engine.set_bindings(
+        &mut h.trusted,
+        [(1001, BindingRole::Owner), (456, BindingRole::Guest)],
+    );
+    let before = list_state(&mut h);
+    let cases = [
+        ("active", &phone, Verdict::SIGNED),
+        ("unknown", &stranger, Verdict::KEY_UNKNOWN),
+        ("removed", &gone, Verdict::KEY_REVOKED),
+        ("unconfirmed", &weak, Verdict::KEY_UNCONFIRMED),
+    ];
+    for (n, (case, key, want)) in (1u8..).zip(cases) {
+        let sid = format!("s{n}");
+        request_as(&mut h, &sid, 456, &nonce(n));
+        let mut proof = key.proof(&sid, &nonce(n), false, vec![]);
+        proof.as_object_mut().unwrap().remove("admit");
+        let d = offer_as(&mut h, &sid, &proof, true);
+        assert_eq!(d.verdict, want, "{case}");
+        // Never `AfterWrite`: no key waits to be added.
+        if case == "active" {
+            assert!(matches!(d.outcome, Outcome::Admit), "{case}");
+        } else {
+            assert!(matches!(d.outcome, Outcome::Refuse), "{case}");
+        }
+        assert_eq!(d.admit, None, "{case}");
+        assert!(d.journal.is_empty(), "{case}: {:?}", d.journal);
+        assert!(d.attempts.is_empty(), "{case}: {:?}", d.attempts);
+        assert!(h.trusted.attempts_of(456).is_empty(), "{case}");
+        assert_eq!(list_state(&mut h), before, "{case}: the list is unchanged");
+    }
+}

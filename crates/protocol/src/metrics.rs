@@ -971,6 +971,8 @@ pub enum PcSettingKey {
     GameOnly,
     GameOnlyForGuests,
     GameHelper,
+    /// Whether some game of the owner's list has the rule «Открывать лаунчер» (a boolean).
+    GameLauncher,
     Autostart,
     AutoUpdate,
     LogLevel,
@@ -978,10 +980,11 @@ pub enum PcSettingKey {
 
 impl PcSettingKey {
     /// Every key, in the contract's order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::GameOnly,
         Self::GameOnlyForGuests,
         Self::GameHelper,
+        Self::GameLauncher,
         Self::Autostart,
         Self::AutoUpdate,
         Self::LogLevel,
@@ -993,6 +996,7 @@ impl PcSettingKey {
             Self::GameOnly => "game_only",
             Self::GameOnlyForGuests => "game_only_for_guests",
             Self::GameHelper => "game_helper",
+            Self::GameLauncher => "game_launcher",
             Self::Autostart => "autostart",
             Self::AutoUpdate => "auto_update",
             Self::LogLevel => "log_level",

@@ -9,9 +9,9 @@ import {
   type GameWindowDto,
   getGameOnly,
   type HomeDto,
-  setGameHelper,
   setGameOnly,
   setGameOnlyForGuests,
+  setGameRule,
   setGameWindow,
   updateGameHelper,
 } from "../tauri";
@@ -234,9 +234,15 @@ export function GameOnlySettings({
           change={helperChange}
           error={helperError}
           onToggle={(on) =>
-            runHelper({ switchTo: on }, () => setGameHelper(on), `set_game_helper(${on})`)
+            runHelper(
+              { switchTo: on },
+              () => setGameRule(on ? "launch" : "none"),
+              `set_game_rule(${on ? "launch" : "none"})`,
+            )
           }
-          onConfirm={() => runHelper(byOutcome, () => setGameHelper(true), "set_game_helper(true)")}
+          onConfirm={() =>
+            runHelper(byOutcome, () => setGameRule("launch"), "set_game_rule(launch)")
+          }
           onChoose={() => runHelper(byOutcome, chooseGameLaunch, "choose_game_launch")}
           onUpdate={() => runHelper(byOutcome, updateGameHelper, "update_game_helper")}
           onApply={() => runHelper(byOutcome, applyFoundLaunch, "apply_found_launch")}
@@ -320,7 +326,7 @@ const TONE: Record<Tone, string> = { muted: "text-muted", attention: "text-atten
  * compact `xs` size, as every button in these lines), and the full path its tooltip shows (the
  * launch exe's, or the one found).
  */
-interface HelperLine {
+export interface HelperLine {
   /** What the line is: stable while it stays, so React keeps its element. */
   key: string;
   text: string;
@@ -328,6 +334,8 @@ interface HelperLine {
   title?: string;
   /** The line ends in a file's name: cut in the middle, so «.exe» stays. */
   middle?: boolean;
+  /** What the cut line is called in the log; «Файл запуска» by default. */
+  logAs?: string;
   button?: { label: string; onClick: () => void };
 }
 
@@ -337,9 +345,31 @@ interface HelperStatus {
   gaveUp: boolean;
 }
 
+/**
+ * The file line's words (`helperStatus`): the launch exe's under «Запускать игру», the launcher's
+ * under «Открывать лаунчер» («Нужен лаунчер» + «Выбрать», «Лаунчер: …» + «Изменить», the window
+ * picker in place of the Open dialog).
+ */
+const FILE_WORDS = {
+  launch: {
+    none: "app.gameHelperNoLaunch",
+    pick: "app.gameHelperPickFile",
+    line: "app.gameHelperLaunch",
+    change: "app.gameHelperChange",
+    logAs: "«Файл запуска» in Settings",
+  },
+  launcher: {
+    none: "app.launcherNone",
+    pick: "app.launcherChoose",
+    line: "app.launcherRow",
+    change: "app.launcherChange",
+    logAs: "«Лаунчер» in Settings",
+  },
+} as const;
+
 /** What the helper's buttons do: `game_helper.rs` commands, each through `runHelper`. */
-interface HelperActions {
-  /** «Разрешить»: the switch's setup (`setGameHelper(true)`). */
+export interface HelperActions {
+  /** «Разрешить»: the switch's setup (`setGameRule` with the rule as it is). */
   confirm: () => void;
   /** «Выбрать», «Изменить»: the Open dialog, then the setup (`chooseGameLaunch`). */
   choose: () => void;
@@ -395,17 +425,19 @@ export function helperStatus(
   helper: GameHelperDto | null,
   hasGame: boolean,
   actions: HelperActions,
+  file: keyof typeof FILE_WORDS = "launch",
 ): HelperStatus {
   const none: HelperStatus = { lines: [], gaveUp: false };
+  const words = FILE_WORDS[file];
   if (helper === null || !hasGame) return none;
   if (helper.launch_exe === null) {
     return {
       lines: [
         {
           key: "no-launch",
-          text: t("app.gameHelperNoLaunch"),
+          text: t(words.none),
           tone: "attention",
-          button: { label: t("app.gameHelperPickFile"), onClick: actions.choose },
+          button: { label: t(words.pick), onClick: actions.choose },
         },
       ],
       gaveUp: false,
@@ -441,13 +473,14 @@ export function helperStatus(
       gaveUp,
     };
   }
-  const file: HelperLine = {
+  const line: HelperLine = {
     key: "launch",
-    text: t("app.gameHelperLaunch", { name: helper.launch_name ?? "" }),
+    text: t(words.line, { name: helper.launch_name ?? "" }),
     tone: "muted",
     title: helper.launch_exe,
     middle: true,
-    button: { label: t("app.gameHelperChange"), onClick: actions.choose },
+    logAs: words.logAs,
+    button: { label: t(words.change), onClick: actions.choose },
   };
   if (helper.found_launch !== null) {
     const found: HelperLine = {
@@ -457,9 +490,9 @@ export function helperStatus(
       title: helper.found_launch,
       button: { label: t("app.gameHelperApply"), onClick: actions.apply },
     };
-    return { lines: [file, found], gaveUp };
+    return { lines: [line, found], gaveUp };
   }
-  return { lines: [file], gaveUp };
+  return { lines: [line], gaveUp };
 }
 
 /** What the helper's row shows (`HelperRow`); out of the component, like `helperStatus`. */
@@ -584,6 +617,37 @@ export function HelperRow({
           onCheckedChange={onToggle}
         />
       </div>
+      <HelperLines lines={lines} errors={errors} busy={busy} lineId={lineId} />
+    </Row>
+  );
+}
+
+/** The muted note under a game's helper lines, and in the launcher's window picker. */
+export function HelperNote({ text }: { text: string }) {
+  return <p className="mt-2 text-balance text-hint text-muted">{text}</p>;
+}
+
+/**
+ * The helper's status lines and, red under them, what failed (`HelperRow`'s, and a game page's
+ * under «Если окно закрыто»): each line as tall as the compact `xs` button its action is
+ * (`min-h-6`), 8px under what is above them and 4px apart; the first one's id is `lineId`, for the
+ * control they describe. `note`: muted text between the lines and the red ones.
+ */
+export function HelperLines({
+  lines,
+  errors,
+  busy,
+  lineId,
+  note,
+}: {
+  lines: HelperLine[];
+  errors: string[];
+  busy: boolean;
+  lineId: string;
+  note?: string | undefined;
+}) {
+  return (
+    <>
       {/* Empty, each has no height. */}
       <div aria-live="polite">
         {lines.map((line, i) => (
@@ -603,7 +667,7 @@ export function HelperRow({
                 <MiddleEllipsis
                   text={line.text}
                   title={line.title}
-                  logAs="«Файл запуска» in Settings"
+                  logAs={line.logAs ?? "«Файл запуска» in Settings"}
                 />
               ) : (
                 line.text
@@ -617,6 +681,7 @@ export function HelperRow({
           </div>
         ))}
       </div>
+      {note ? <HelperNote text={note} /> : null}
       <div role="status">
         {errors.map((text) => (
           <p key={text} className="mt-1 text-hint text-danger">
@@ -624,6 +689,6 @@ export function HelperRow({
           </p>
         ))}
       </div>
-    </Row>
+    </>
   );
 }

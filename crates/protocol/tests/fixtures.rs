@@ -542,7 +542,8 @@ fn clipboard_fixtures_cover_both_answers_and_whole_chunks() {
             | AgentDataMessage::Cursor(_)
             | AgentDataMessage::KeyStatus(_)
             | AgentDataMessage::Places(_)
-            | AgentDataMessage::WindowList(_) => {}
+            | AgentDataMessage::WindowList(_)
+            | AgentDataMessage::Still(_) => {}
         }
     }
     assert!(
@@ -1232,11 +1233,13 @@ fn places_fixtures_cover_every_shape() {
     let mut answered = false;
     let mut refused = false;
     let mut beat = false;
+    let mut choose = false;
     for (file, _) in group("agent-to-viewer") {
         match serde_json::from_value::<AgentDataMessage>(read_fixture(&file))
             .unwrap_or_else(|e| panic!("{file}: {e}"))
         {
             AgentDataMessage::Places(list) => {
+                choose |= list.choose;
                 list.validate()
                     .unwrap_or_else(|e| panic!("{file}: the contract's own list breaks {e}"));
                 match (list.re, list.err) {
@@ -1259,8 +1262,105 @@ fn places_fixtures_cover_every_shape() {
         }
     }
     assert!(
-        unasked && answered && refused && beat,
-        "{unasked} {answered} {refused} {beat}"
+        unasked && answered && refused && beat && choose,
+        "{unasked} {answered} {refused} {beat} {choose}"
+    );
+    for (name, choose) in [("places_query", false), ("places_query_choose", true)] {
+        let fixture = read_fixture(&format!("input/{name}.json"));
+        assert_eq!(
+            InputMessage::parse(&fixture.to_string()).unwrap(),
+            InputMessage::PlacesQuery { choose }
+        );
+    }
+}
+
+/// Stills (rule 11): the request, a list that offers them (a game session's), a chunk and `no` —
+/// each with what it carries checked, so a mirror that drops `st`, `i`, `of` or `no` fails here
+/// even where the round-trip would not see it.
+#[test]
+fn stills_fixtures_cover_every_shape() {
+    use afklink_protocol::{Place, Still};
+    let read = |name: &str| read_fixture(&format!("agent-to-viewer/{name}.json"));
+    assert_eq!(
+        InputMessage::parse(&read_fixture("input/still_query.json").to_string()).unwrap(),
+        InputMessage::StillQuery {
+            n: 12,
+            id: "gw-4b9e21c0".into()
+        }
+    );
+    let AgentDataMessage::Places(list) = serde_json::from_value(read("places_stills")).unwrap()
+    else {
+        panic!("places_stills is not a pl");
+    };
+    assert!(list.st, "places_stills: st dropped");
+    assert!(list.list.iter().all(|p| matches!(p, Place::Game(_))));
+    list.validate().unwrap();
+    let AgentDataMessage::Still(chunk) = serde_json::from_value(read("still_chunk")).unwrap()
+    else {
+        panic!("still_chunk is not an st");
+    };
+    assert_eq!(
+        chunk,
+        Still {
+            n: 12,
+            i: Some(2),
+            of: Some(3),
+            d: Some("EjT/2Q==".into()),
+            no: false
+        }
+    );
+    let AgentDataMessage::Still(none) = serde_json::from_value(read("still_none")).unwrap() else {
+        panic!("still_none is not an st");
+    };
+    assert_eq!(none, Still::none(13));
+    for (file, _) in group("agent-to-viewer") {
+        if let AgentDataMessage::Places(list) =
+            serde_json::from_value::<AgentDataMessage>(read_fixture(&file)).unwrap()
+        {
+            assert_eq!(list.st, file.ends_with("places_stills.json"), "{file}");
+        }
+    }
+}
+
+/// The launcher rule's fixtures decode into the launcher's rule and state, round-trip, and say no
+/// title or path: a place's `games` carry only `g`, the owner's name and the rule, and the heartbeat
+/// names the state only. The heartbeat's legacy `game` is an open window's.
+#[test]
+fn the_launcher_fixtures_decode_and_round_trip() {
+    use afklink_protocol::{GameRule, GameWindowState, PlaceState};
+    let raw = read_fixture("agent-to-viewer/places_launcher.json");
+    let AgentDataMessage::Places(list) = serde_json::from_value::<AgentDataMessage>(raw.clone())
+        .unwrap_or_else(|e| panic!("places_launcher: {e}"))
+    else {
+        panic!("places_launcher is not a place list");
+    };
+    list.validate()
+        .unwrap_or_else(|e| panic!("places_launcher: {e}"));
+    let games = list.games.clone().expect("games");
+    assert_eq!(games[0].rule, GameRule::Launcher);
+    assert_eq!(games[1].rule, GameRule::None);
+    let back = serde_json::to_value(AgentDataMessage::Places(list)).unwrap();
+    assert!(json_eq(&back, &raw), "places_launcher round trip: {back}");
+
+    let raw = read_fixture("agent-to-viewer/heartbeat_places_launcher.json");
+    let AgentDataMessage::Heartbeat(hb) = serde_json::from_value::<AgentDataMessage>(raw.clone())
+        .unwrap_or_else(|e| panic!("heartbeat_places_launcher: {e}"))
+    else {
+        panic!("heartbeat_places_launcher is not a heartbeat");
+    };
+    let ps = hb.ps.clone().expect("ps");
+    assert_eq!(ps.get("gw-90d3f61a"), Some(&PlaceState::Launcher));
+    assert_eq!(ps.get("gw-2e7c5d48"), Some(&PlaceState::Closed));
+    // The contract's `legacyGameState` of `launcher`: an open window.
+    let game = hb.game.expect("game");
+    assert_eq!(
+        (game.state, game.launching),
+        (GameWindowState::Shown, false)
+    );
+    let back = serde_json::to_value(AgentDataMessage::Heartbeat(hb)).unwrap();
+    assert!(
+        json_eq(&back, &raw),
+        "heartbeat_places_launcher round trip: {back}"
     );
 }
 
@@ -1321,15 +1421,16 @@ fn every_message_the_agent_speaks_has_a_fixture() {
 
     let expected_input: BTreeSet<&str> = [
         "m", "r", "w", "d", "u", "k", "text", "combo", "ra", "q", "vl", "vv", "kf", "vis",
-        "cb_sync", "cb_set", "pls", "plq", "wlq",
+        "cb_sync", "cb_set", "pls", "plq", "wlq", "sq",
     ]
     .into_iter()
     .collect();
 
-    let expected_agent_to_viewer: BTreeSet<&str> =
-        ["hb", "cp", "cb_state", "cb_pc", "cb_ack", "ks", "pl", "wl"]
-            .into_iter()
-            .collect();
+    let expected_agent_to_viewer: BTreeSet<&str> = [
+        "hb", "cp", "cb_state", "cb_pc", "cb_ack", "ks", "pl", "wl", "st",
+    ]
+    .into_iter()
+    .collect();
 
     for (name, expected) in [
         ("agent-to-server", expected_agent_to_server),
