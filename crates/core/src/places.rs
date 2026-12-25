@@ -29,7 +29,9 @@
 //! - stills (rule 11) — what one may be taken of ([`PlacesCell::still_target`], the ONE rule, beside
 //!   `capture_target`): a place of `offered` only, resolved as the session's own capture resolves
 //!   it; `pl.st` only where the session answers them ([`PlacesCell::with_stills`],
-//!   `crate::stills`).
+//!   `crate::stills`). While a switch is under way no capture is opened of the place left or entered,
+//!   and one opened beside the session's own is not kept once that has stopped
+//!   ([`PlacesCell::capture_stopped`]).
 //! - `armed` — whether the session counts for the closed-window rule: armed by an accepted select,
 //!   or [`START_RULE_GRACE`] after `input` opened unless the viewer agreed to offer the choice;
 //!   its armed place is the one it is on or switching to ([`PlacesCell::armed_slot`], read by
@@ -96,6 +98,7 @@ use crate::game::{
     SlotState, SlotTarget, WindowSource, WindowTable,
 };
 use crate::game_access::{ListedGame, RoleCell};
+use crate::stills::{Crossed, StillPlaces, StillTarget};
 use crate::sync::lock;
 use crate::traits::MonitorTarget;
 
@@ -120,6 +123,15 @@ pub const TICK_EVERY: Duration = Duration::from_millis(200);
 
 /// The `pl` messages waiting to be sent, at most; past it the oldest is dropped.
 pub const OUTBOX_MAX: usize = 16;
+
+/// The stopped captures remembered for the stills, at most ([`State::stopped`]): a still's capture
+/// is looked at every 100 ms, so far fewer are waiting to be seen.
+const STOPPED_MAX: usize = 16;
+
+/// The generations whose capture's subject is remembered, at most ([`State::shown`]): selects can go
+/// on while one capture runs. Past it the second oldest goes: the oldest is the one that runs
+/// ([`PlacesCell::capture_started`]), and one still to be started is made for the newest.
+pub(crate) const SHOWN_MAX: usize = 32;
 
 /// How often a capable session reads the monitor list again, to see monitors connected, removed or
 /// re-arranged.
@@ -400,6 +412,18 @@ struct Switch {
     accepted_at: Instant,
     /// A frame of its capture came.
     framed: bool,
+    /// What the session captured when it began, as a still's targets.
+    left: Vec<StillTarget>,
+}
+
+/// What a capture for one generation is of, as a still's targets.
+#[derive(Debug)]
+struct Shown {
+    gen: u64,
+    target: Target,
+    /// As last known, kept past the place's leaving the offer. A game place's window may change
+    /// under the capture: the one before is kept too, and so is the primary a capture fell back to.
+    stills: Vec<StillTarget>,
 }
 
 #[derive(Debug, Default)]
@@ -440,6 +464,12 @@ struct State {
     /// What the capture should capture now: the choice, or a switch's target.
     target: Target,
     switch: Option<Switch>,
+    /// What the session's own capture is of, by the generation it is made for, oldest first: from
+    /// the capture that runs, which may be made for an earlier one than is in force now.
+    shown: VecDeque<Shown>,
+    /// What the session's own capture was of, and when it stopped: one entry a target, at most
+    /// [`STOPPED_MAX`], the oldest dropped.
+    stopped: Vec<(StillTarget, Instant)>,
     outbox: VecDeque<PlaceList>,
     input_open: bool,
     /// Where the last input admitted was mapped ([`PlacesCell::input_target`]), for its line on a
@@ -779,6 +809,28 @@ fn ms(from: Instant, to: Instant) -> u64 {
     u64::try_from(to.saturating_duration_since(from).as_millis()).unwrap_or(u64::MAX)
 }
 
+impl StillPlaces for PlacesCell {
+    fn rights(&self) -> u64 {
+        self.modes.as_ref().map_or(0, |m| m.generation())
+    }
+
+    fn crossed(&self) -> Crossed {
+        if !self.enabled {
+            return Crossed::default();
+        }
+        let st = self.st();
+        let mut crossed = Crossed {
+            under_way: Vec::new(),
+            stopped: st.stopped.clone(),
+        };
+        if let Some(sw) = &st.switch {
+            crossed.under_way.clone_from(&sw.left);
+            crossed.under_way.extend(self.still_of(&st, &sw.to));
+        }
+        crossed
+    }
+}
+
 impl PlacesCell {
     /// Session `session`'s places, served when `enabled` (the build's [`PLACES_ENABLED`], or a
     /// test's), following the session's capture mode `modes`.
@@ -897,59 +949,162 @@ impl PlacesCell {
     ///
     /// Blocking for a game place (it walks the windows, outside every lock of this cell's and the
     /// table's): only on a blocking thread.
-    pub fn still_target(
+    pub fn still_target(&self, id: &str, windows: &mut dyn WindowSource) -> Option<StillTarget> {
+        self.look_at_stills(Some(id), windows)
+            .pop()
+            .map(|(_, target)| target)
+    }
+
+    /// [`Self::still_target`] of every place offered now that has one, by place id, from one look
+    /// at the window table: what the open captures are kept by (`crate::stills`).
+    pub fn still_targets(&self, windows: &mut dyn WindowSource) -> Vec<(String, StillTarget)> {
+        self.look_at_stills(None, windows)
+    }
+
+    fn look_at_stills(
         &self,
-        id: &str,
+        only: Option<&str>,
         windows: &mut dyn WindowSource,
-    ) -> Option<crate::stills::StillTarget> {
-        use crate::stills::StillTarget;
+    ) -> Vec<(String, StillTarget)> {
         let none = |why: &str| {
             tracing::trace!(session = %self.session, why, "places: no still target");
-            None
         };
+        let mut found = Vec::new();
         if !self.enabled {
-            return none("this cell serves no places");
+            none("this cell serves no places");
+            return found;
         }
-        let slot = {
+        let mut slots = Vec::new();
+        {
             let mut st = self.st();
             self.refresh(&mut st, Instant::now());
             if !st.capable {
-                return none("the session has no places now");
+                none("the session has no places now");
+                return found;
             }
-            let Some(offered) = st.offered.iter().find(|o| o.place == id) else {
-                return none("not a place this session is offered now");
-            };
-            match &offered.target {
-                Target::Monitor(_) if offered.place == st.primary_token => {
-                    return none("the monitor has no stable id");
+            self.note_shown(&mut st);
+            for offered in &st.offered {
+                let place = &offered.place;
+                if only.is_some_and(|id| id != place) {
+                    continue;
                 }
-                Target::Monitor(_) => return Some(StillTarget::Monitor(offered.place.clone())),
-                Target::Picked(token) => {
-                    return match st.picks.iter().find(|p| p.entry.id == *token) {
-                        Some(p) => Some(StillTarget::Window {
-                            hwnd: p.hwnd,
-                            pid: p.pid,
-                        }),
-                        None => none("the picked window left the list"),
-                    };
+                if let Target::Slot(slot) = &offered.target {
+                    slots.push((place.clone(), slot.clone()));
+                } else if let Some(target) = self.still_of(&st, &offered.target) {
+                    found.push((place.clone(), target));
+                } else {
+                    none("a monitor with no stable id, or a picked window that left the list");
                 }
-                Target::Black => return none("black"),
-                Target::Slot(slot) => slot.clone(),
             }
-        };
+        }
+        if slots.is_empty() {
+            return found;
+        }
         // Outside this cell's lock, as the session's slot capture does it (`SlotFinder::poll`): the
         // look drops a slot the policy does not list now and a launcher it does not name now.
         let Some(games) = self.games.as_ref() else {
-            return none("the game place has no window");
+            none("the game place has no window");
+            return found;
         };
         games.table.refresh(&*games.policy, windows);
-        match games.table.verdict(&slot).window {
-            Some(w) => Some(StillTarget::Window {
-                hwnd: w.hwnd,
-                pid: w.pid,
-            }),
-            None => none("the game place left the list or has no window, or the window list fails"),
+        for (place, slot) in slots {
+            match games.table.verdict(&slot).window {
+                Some(w) => found.push((
+                    place,
+                    StillTarget::Window {
+                        hwnd: w.hwnd,
+                        pid: w.pid,
+                    },
+                )),
+                None => {
+                    none("the game place left the list or has no window, or the window list fails");
+                }
+            }
         }
+        found
+    }
+
+    /// What a still of `target` is taken of as the session stands: a monitor by its stable id, the
+    /// primary by the one it has now; a picked window; a game place's window as the window table
+    /// last had it. `None` where there is none. Reads the table's state, no window.
+    fn still_of(&self, st: &State, target: &Target) -> Option<StillTarget> {
+        let window = |hwnd, pid| StillTarget::Window { hwnd, pid };
+        match target {
+            Target::Monitor(choice) => {
+                let id = match choice {
+                    MonitorChoice::Primary => &st.primary()?.place,
+                    MonitorChoice::Monitor(id) => id,
+                };
+                (*id != st.primary_token).then(|| StillTarget::Monitor(id.clone()))
+            }
+            Target::Picked(token) => (st.picks.iter())
+                .find(|p| p.entry.id == *token)
+                .map(|p| window(p.hwnd, p.pid)),
+            Target::Slot(slot) => (self.games.as_ref())
+                .and_then(|g| g.table.verdict(slot).window)
+                .map(|w| window(w.hwnd, w.pid)),
+            Target::Black => None,
+        }
+    }
+
+    /// Remember what the capture for the generation in force is of, while that can be told. The
+    /// primary's stays what it was: another monitor made the primary raises the generation, and by
+    /// then the offer has the new one already.
+    fn note_shown(&self, st: &mut State) {
+        let gen = self.generation();
+        let now = self.still_of(st, &st.target);
+        if st.shown.back().is_none_or(|last| last.gen != gen) {
+            if st.shown.len() >= SHOWN_MAX {
+                st.shown.remove(1);
+            }
+            st.shown.push_back(Shown {
+                gen,
+                target: st.target.clone(),
+                stills: Vec::new(),
+            });
+        }
+        let (Some(shown), Some(now)) = (st.shown.back_mut(), now) else {
+            return;
+        };
+        if shown.target != Target::PRIMARY || shown.stills.is_empty() {
+            shown.stills.retain(|still| *still != now);
+            let old = shown.stills.len().saturating_sub(1);
+            shown.stills.drain(..old);
+            shown.stills.push(now);
+        }
+    }
+
+    /// The session's capture made for generation `gen` runs now: what was remembered for the ones
+    /// before it is let go. Takes this cell's lock for a short section.
+    pub fn capture_started(&self, gen: u64) {
+        if self.enabled {
+            tracing::trace!(session = %self.session, gen, "places: the session's capture runs");
+            self.st().shown.retain(|shown| shown.gen >= gen);
+        }
+    }
+
+    /// The session's capture made for generation `gen` really stopped, at `at`: the ONE record of a
+    /// place's leaving the session's own capture ([`Crossed::stopped`]), whatever stopped it — a
+    /// switch, the background hold, a restart. Takes this cell's lock for a short section.
+    pub fn capture_stopped(&self, gen: u64, at: Instant) {
+        if !self.enabled {
+            return;
+        }
+        let mut st = self.st();
+        if gen == self.generation() {
+            self.note_shown(&mut st);
+        }
+        let of = st.shown.iter().find(|shown| shown.gen == gen);
+        let stills = of.map(|shown| shown.stills.clone()).unwrap_or_default();
+        tracing::debug!(session = %self.session, gen, ?stills, "places: the session's capture stopped; stills opened beside it are not kept");
+        for still in stills {
+            st.stopped.retain(|(known, _)| *known != still);
+            if st.stopped.len() >= STOPPED_MAX {
+                st.stopped.remove(0);
+            }
+            st.stopped.push((still, at));
+        }
+        st.shown.retain(|shown| shown.gen >= gen);
     }
 
     /// A capture of `slot`: through the window table, with the game list as the policy has it now.
@@ -1813,6 +1968,11 @@ impl PlacesCell {
         let Target::Monitor(MonitorChoice::Monitor(id)) = &gone else {
             return;
         };
+        self.note_shown(&mut st);
+        let primary = self.still_of(&st, &Target::PRIMARY);
+        if let Some(shown) = st.shown.back_mut() {
+            shown.stills.extend(primary);
+        }
         let dropped = listed && st.offered.iter().any(|o| o.target == gone);
         let switch = st.switch.as_ref().is_some_and(|sw| sw.gen == gen);
         if dropped {
@@ -2129,8 +2289,10 @@ impl PlacesCell {
         if !force && st.target == target {
             return false;
         }
+        self.note_shown(st);
         st.target = target;
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.note_shown(st);
         true
     }
 
@@ -2147,6 +2309,8 @@ impl PlacesCell {
         why: &str,
     ) {
         let from = st.choice.clone();
+        self.note_shown(st);
+        let left = (st.shown.back()).map_or_else(Vec::new, |shown| shown.stills.clone());
         self.retarget(st, to.clone(), true);
         if s.is_none() {
             st.choice = to.clone();
@@ -2170,6 +2334,7 @@ impl PlacesCell {
             gen,
             accepted_at: now,
             framed: false,
+            left,
         });
         self.discarded.store(0, Ordering::Relaxed);
         self.switching.store(true, Ordering::SeqCst);
@@ -2524,4 +2689,4 @@ pub async fn places_task(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

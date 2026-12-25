@@ -646,6 +646,16 @@ impl ScreenRect {
     pub fn is_empty(&self) -> bool {
         self.width() <= 0 || self.height() <= 0
     }
+
+    /// This rectangle seen from the top left corner of `origin`.
+    fn relative_to(&self, origin: &ScreenRect) -> ScreenRect {
+        ScreenRect {
+            left: self.left - origin.left,
+            top: self.top - origin.top,
+            right: self.right - origin.left,
+            bottom: self.bottom - origin.top,
+        }
+    }
 }
 
 impl std::fmt::Display for ScreenRect {
@@ -753,6 +763,35 @@ pub struct WindowGeometry {
     /// not stretched, whose per-monitor rectangles are exact — and for a stretched one whose own
     /// rectangles could not be read (the reader says why, and [`client_crop`] falls back).
     pub own: Option<OwnRects>,
+}
+
+impl WindowGeometry {
+    /// The same window but for where it is on the screen: the sizes, the client area's place in the
+    /// window, the DPIs, and a stretched window's own rectangles alike. A move alone changes
+    /// nothing in a frame. A stretched window's client area has its place from its own rectangles,
+    /// where they are read: the one Windows reports on screen is rounded apart from the bounds, and
+    /// a move alone shifts it a pixel against them ([`client_crop`]).
+    pub fn same_but_moved(&self, other: &Self) -> bool {
+        self.at_origin() == other.at_origin()
+    }
+
+    fn at_origin(&self) -> Self {
+        let client_from = match self.own {
+            Some(_) => &self.client,
+            None => &self.bounds,
+        };
+        Self {
+            bounds: self.bounds.relative_to(&self.bounds),
+            client: self.client.relative_to(client_from),
+            dpi: self.dpi,
+            // `window_px` is in the bounds' pixels, the other two in the window's own units.
+            own: self.own.map(|own| OwnRects {
+                window_px: own.window_px.relative_to(&self.bounds),
+                window: own.window.relative_to(&own.window),
+                client: own.client.relative_to(&own.window),
+            }),
+        }
+    }
 }
 
 /// A rectangle of a frame, in the frame's pixels.
@@ -1759,9 +1798,9 @@ struct Table {
 /// A slot whose id left the list is gone; one whose game's binding changed empties.
 ///
 /// Threads: nothing polls the table. It is refreshed by the places task's list read (on a blocking
-/// thread), by the poll of a capture made for a slot (its `game-capture` thread) and by a still of
-/// a game place, before it is taken and before it is sent (a blocking thread). The windows
-/// are read before the lock; the lock covers only the table's own data — no Win32 call, no wait.
+/// thread), by the poll of a capture made for a slot (its `game-capture` thread) and by the
+/// stills (a blocking thread): before one is taken, before it is sent, and once a second while a
+/// capture of theirs is open. The windows are read before the lock; the lock covers only the table's own data — no Win32 call, no wait.
 #[derive(Debug, Default)]
 pub struct WindowTable {
     table: Mutex<Table>,

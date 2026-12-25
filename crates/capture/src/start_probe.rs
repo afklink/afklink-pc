@@ -246,7 +246,9 @@ fn run(hwnd: usize, made: &mut Made, ok: &mut Vec<String>) -> Result<(), Failed>
     for option in set {
         let value = option.value();
         let result = match option {
-            SessionOption::Cursor => session.SetIsCursorCaptureEnabled(value),
+            SessionOption::Cursor | SessionOption::NoCursor => {
+                session.SetIsCursorCaptureEnabled(value)
+            }
             SessionOption::NoBorder => session.SetIsBorderRequired(value),
             SessionOption::NoSecondaryWindows => session.SetIncludeSecondaryWindows(value),
         };

@@ -66,6 +66,31 @@ struct FakePc {
     /// does a background program).
     grants: bool,
     attempts: Vec<usize>,
+    /// Windows grants the call that comes after the unassigned key.
+    grants_after_key: bool,
+    /// Windows' yes changes the front only later, as it does.
+    late: bool,
+    /// The calls made after the key, and the keys sent.
+    again: Vec<usize>,
+    keys: u32,
+    keyed: bool,
+    key_answer: Result<bool, String>,
+    raised: Vec<usize>,
+    raise_answer: Result<(), String>,
+    /// An ordinary window of Notepad's over this rectangle: a raise puts the game above it.
+    cover: Option<(i32, i32, i32, i32)>,
+    /// The process the game's handle is of now.
+    game_pid: u32,
+    /// What happens on the PC during a call: the first `SetForegroundWindow` of an attempt, the key,
+    /// the one after it, the reads of the window in front.
+    on_call: Option<fn(&mut FakePc)>,
+    on_key: Option<fn(&mut FakePc)>,
+    on_again: Option<fn(&mut FakePc)>,
+    on_describe: Option<fn(&mut FakePc)>,
+    on_gui: Option<fn(&mut FakePc)>,
+    front_mode_error: bool,
+    /// The exe of any program's window but the overlay's.
+    exe: Result<String, String>,
     target: Option<(i32, i32)>,
     /// An always-on-top window of another program over this rectangle (right, bottom exclusive).
     overlay: Option<(i32, i32, i32, i32)>,
@@ -87,6 +112,8 @@ struct FakePc {
     /// What `GetGUIThreadInfo` answers, and how often it was read.
     gui: Result<GuiThread, String>,
     gui_reads: u32,
+    /// The mode of the window in front, where it is not the launcher's.
+    front_mode: Option<&'static str>,
 }
 
 impl FakePc {
@@ -95,6 +122,23 @@ impl FakePc {
             foreground: GAME,
             grants: false,
             attempts: Vec::new(),
+            grants_after_key: false,
+            late: false,
+            again: Vec::new(),
+            keys: 0,
+            keyed: false,
+            key_answer: Ok(false),
+            raised: Vec::new(),
+            raise_answer: Ok(()),
+            cover: None,
+            game_pid: GAME_PID,
+            on_call: None,
+            on_key: None,
+            on_again: None,
+            on_describe: None,
+            on_gui: None,
+            front_mode_error: false,
+            exe: Ok("notepad.exe".into()),
             target: Some((1000, 1000)),
             overlay: None,
             embedded: None,
@@ -115,6 +159,7 @@ impl FakePc {
                 focus_root: LAUNCHER,
             }),
             gui_reads: 0,
+            front_mode: None,
         }
     }
 }
@@ -130,7 +175,8 @@ impl GuardHost for FakePc {
 
     fn window_pid(&mut self, window: usize) -> u32 {
         match window {
-            GAME | GAME_DIALOG => GAME_PID,
+            GAME => self.game_pid,
+            GAME_DIALOG => GAME_PID,
             LAUNCHER | LAUNCHER_POPUP => LAUNCHER_PID,
             OVERLAY => OVERLAY_PID,
             NOTEPAD => NOTEPAD_PID,
@@ -144,14 +190,18 @@ impl GuardHost for FakePc {
             "the game's own process is never opened"
         );
         self.described += 1;
+        // Not the look's own read, which comes before the attempt.
+        if !self.attempts.is_empty() {
+            self.on_describe.inspect(|happens| happens(self));
+        }
         let exe = if window == OVERLAY {
-            "overlay.exe"
+            Ok("overlay.exe".into())
         } else {
-            "notepad.exe"
+            self.exe.clone()
         };
         ForegroundInfo {
             pid: NOTEPAD_PID,
-            exe: Ok(exe.into()),
+            exe,
             elevated: Ok(false),
             agent_elevated: Ok(false),
         }
@@ -162,11 +212,38 @@ impl GuardHost for FakePc {
     }
 
     fn set_foreground(&mut self, window: usize) -> Result<bool, String> {
-        self.attempts.push(window);
-        if self.grants {
+        let after_key = std::mem::take(&mut self.keyed);
+        if after_key {
+            self.again.push(window);
+        } else {
+            self.attempts.push(window);
+        }
+        let granted = self.grants || (after_key && self.grants_after_key);
+        if granted && !self.late {
             self.foreground = window;
         }
-        Ok(self.grants)
+        let happens = if after_key {
+            self.on_again
+        } else {
+            self.on_call
+        };
+        happens.inspect(|happens| happens(self));
+        Ok(granted)
+    }
+
+    fn unassigned_key(&mut self) -> Result<bool, String> {
+        self.keys += 1;
+        self.keyed = self.key_answer.is_ok();
+        self.on_key.inspect(|happens| happens(self));
+        self.key_answer.clone()
+    }
+
+    fn raise(&mut self, window: usize) -> Result<(), String> {
+        self.raised.push(window);
+        if self.raise_answer.is_ok() {
+            self.cover = None;
+        }
+        self.raise_answer.clone()
     }
 
     fn window_at(&mut self, px: i32, py: i32) -> Result<WindowAt, String> {
@@ -187,6 +264,13 @@ impl GuardHost for FakePc {
                 pid: OVERLAY_PID,
                 root: OVERLAY,
                 root_pid: OVERLAY_PID,
+            }
+        } else if inside(self.cover, px, py) {
+            WindowAt {
+                hwnd: NOTEPAD,
+                pid: NOTEPAD_PID,
+                root: NOTEPAD,
+                root_pid: NOTEPAD_PID,
             }
         } else if inside(self.embedded, px, py) {
             WindowAt {
@@ -222,7 +306,17 @@ impl GuardHost for FakePc {
     }
 
     fn gui_thread(&mut self, window: usize) -> Result<GuiThread, String> {
-        assert_eq!(window, LAUNCHER, "only the launcher's thread is read");
+        if window != LAUNCHER {
+            assert_ne!(window, GAME, "nor the game's");
+            if self.front_mode_error {
+                return Err("GetGUIThreadInfo: denied".into());
+            }
+            self.on_gui.inspect(|happens| happens(self));
+            return Ok(GuiThread {
+                mode: self.front_mode,
+                focus_root: window,
+            });
+        }
         self.gui_reads += 1;
         self.gui.clone()
     }
@@ -1137,8 +1231,9 @@ fn every_decision_is_said_once_and_the_drops_are_aggregated() {
         r.admit(m(0.5, 0.5), &game());
     });
     let lines = log.lines().count();
-    // Notepad's refusal arms the guard: the arming, its look and the game's return are a line each.
-    assert!(lines <= 18, "{lines} debug lines:\n{log}");
+    // Notepad's refusal arms the guard: the arming, its look and the game's return are a line each,
+    // and each of the two attempts says its key and its raise.
+    assert!(lines <= 22, "{lines} debug lines:\n{log}");
     // The key log's line for the second of keys: the viewer's keyboard's only counted.
     assert!(log.contains("keys: presses"), "{log}");
     assert!(log.contains("other=1 dropped=2"), "{log}");
@@ -1155,6 +1250,9 @@ fn every_decision_is_said_once_and_the_drops_are_aggregated() {
         "text route",
         "moves_dropped=",
         "focus_attempts=",
+        "an unassigned key, and SetForegroundWindow again window=0x40666 foreground=0x20 \
+         answer=Ok(false) release_sent_again=false",
+        "the game's window raised above the windows not always on top",
         "keys_blocked=2",
         "presses_off_game=1",
     ] {
@@ -1707,6 +1805,186 @@ fn the_spell_ends_when_another_window_or_the_game_takes_the_front() {
         r.admit(down(0), &game()).activate.is_none(),
         "asked for again first"
     );
+}
+
+/// Windows' yes is the end of it, also while the front has not changed yet: no key, no raise.
+#[test]
+fn a_call_windows_accepts_sends_no_key_and_raises_nothing() {
+    for late in [false, true] {
+        let mut r = Rig::new();
+        r.pc.foreground = NOTEPAD;
+        (r.pc.grants, r.pc.late) = (true, late);
+        r.admit(rel(), &game());
+        assert_eq!(r.pc.attempts, vec![GAME]);
+        assert_eq!((r.pc.keys, r.pc.raised.len()), (0, 0), "late: {late}");
+    }
+}
+
+/// Refused, then granted after the key, whether or not its release had to be sent again: the
+/// window is not raised, also while the front has not changed yet.
+#[test]
+fn a_refused_call_is_made_again_after_the_key() {
+    for (resent, late) in [(false, false), (true, false), (false, true)] {
+        let mut r = Rig::new();
+        r.pc.foreground = NOTEPAD;
+        (r.pc.grants_after_key, r.pc.late) = (true, late);
+        r.pc.key_answer = Ok(resent);
+        r.admit(rel(), &game());
+        assert_eq!((r.pc.keys, &r.pc.again), (1, &vec![GAME]));
+        assert!(r.pc.raised.is_empty(), "late: {late}");
+        assert_eq!(r.passes(key("KeyW", true)), !late, "the game has the front");
+    }
+}
+
+/// Refused twice under another window: the game is raised, and the viewer's next press clicks it
+/// where the other window lay before. Not raised (an elevated game), the press finds that window.
+#[test]
+fn a_window_refused_twice_is_raised_and_the_next_press_clicks_it() {
+    for raise_answer in [Ok(()), Err("access denied".to_string())] {
+        let raises = raise_answer.is_ok();
+        let mut r = Rig::new();
+        r.admit(m(0.5, 0.5), &game());
+        r.pc.foreground = OVERLAY;
+        r.pc.cover = Some((0, 0, 3600, 2400));
+        r.pc.raise_answer = raise_answer;
+        assert!(r.admit(down(0), &game()).activate.is_none(), "asked first");
+        assert_eq!((r.pc.keys, &r.pc.again), (1, &vec![GAME]));
+        assert_eq!(r.pc.raised, vec![GAME]);
+        r.at(300);
+        let click = r.admit(down(0), &game()).activate;
+        assert_eq!(click.is_some(), raises);
+        assert_eq!(click.map_or(GAME, |c| c.game), GAME);
+        assert_eq!(r.pc.foreground, OVERLAY, "only a click activates it");
+    }
+}
+
+/// The key did not go in: the call is not made again, and the window is raised.
+#[test]
+fn without_the_key_the_window_is_raised_all_the_same() {
+    let mut r = Rig::new();
+    r.pc.foreground = NOTEPAD;
+    r.pc.key_answer = Err("SendInput inserted 0 of 2 events".into());
+    r.admit(rel(), &game());
+    assert!(r.pc.again.is_empty());
+    assert_eq!(r.pc.raised, vec![GAME]);
+}
+
+/// AFKLink's own window, an open menu, no window, a window of the game's process or one that cannot
+/// be read in front: one plain call, no key, no raise. A window being moved is no menu.
+#[test]
+fn no_key_and_no_raise_over_what_is_not_another_programs_window() {
+    let asked = |front: usize, exe: Result<&str, &str>, mode: Option<&'static str>| {
+        let mut r = Rig::new();
+        r.pc.foreground = front;
+        r.pc.exe = exe.map(Into::into).map_err(Into::into);
+        r.pc.front_mode = mode;
+        r.admit(rel(), &game());
+        assert_eq!(r.pc.attempts, vec![GAME]);
+        assert_eq!(r.pc.keys as usize, r.pc.raised.len());
+        r.pc.keys == 1
+    };
+    let notepad = Ok("notepad.exe");
+    assert!(asked(NOTEPAD, notepad, None));
+    assert!(asked(NOTEPAD, notepad, Some(super::MOVE_OR_SIZE)));
+    for exe in ["afklink-app.exe", "AFKLink.exe", "AFKLink-0.14.0.exe"] {
+        assert!(!asked(NOTEPAD, Ok(exe), None), "{exe}");
+    }
+    assert!(!asked(NOTEPAD, Err("denied"), None), "unreadable");
+    for menu in ["menu", "system menu", "popup menu"] {
+        assert!(!asked(NOTEPAD, notepad, Some(menu)), "{menu}");
+    }
+    assert!(!asked(0, notepad, None), "no window");
+    assert!(!asked(GAME_DIALOG, notepad, None), "the game's own");
+    assert!(!asked(0x99, notepad, None), "a window that is gone");
+}
+
+/// Whether a menu is open in front cannot be read: no key, no raise.
+#[test]
+fn a_front_whose_thread_cannot_be_read_gets_no_key() {
+    let mut r = Rig::new();
+    r.pc.foreground = NOTEPAD;
+    r.pc.front_mode_error = true;
+    r.admit(rel(), &game());
+    assert_eq!((r.pc.attempts.len(), r.pc.keys), (1, 0));
+    assert!(r.pc.raised.is_empty());
+}
+
+/// Another window takes the front during the refused call, or while the one in front is read: no
+/// key. On the key: the call after it is made, and nothing is raised over that window.
+#[test]
+fn a_front_that_changes_stops_the_steps() {
+    let changes: fn(&mut FakePc) = |pc| pc.foreground = OVERLAY;
+    let steps = |set: fn(&mut FakePc, fn(&mut FakePc))| {
+        let mut r = Rig::new();
+        r.pc.foreground = NOTEPAD;
+        set(&mut r.pc, changes);
+        r.admit(rel(), &game());
+        assert_eq!(r.pc.foreground, OVERLAY);
+        (r.pc.keys, r.pc.again.len(), r.pc.raised.len())
+    };
+    assert_eq!(steps(|pc, f| pc.on_call = Some(f)), (0, 0, 0));
+    assert_eq!(steps(|pc, f| pc.on_describe = Some(f)), (0, 0, 0));
+    assert_eq!(steps(|pc, f| pc.on_gui = Some(f)), (0, 0, 0));
+    assert_eq!(steps(|pc, f| pc.on_key = Some(f)), (1, 1, 0));
+    assert_eq!(steps(|pc, f| pc.on_again = Some(f)), (1, 1, 0));
+}
+
+/// The game's handle is another process's window: before the first call nothing is asked; after
+/// each step, nothing more is.
+#[test]
+fn a_reused_handle_is_not_asked_for_nor_raised() {
+    let reused: fn(&mut FakePc) = |pc| pc.game_pid = OVERLAY_PID;
+    let steps = |set: fn(&mut FakePc, fn(&mut FakePc))| {
+        let mut r = Rig::new();
+        r.pc.foreground = NOTEPAD;
+        set(&mut r.pc, reused);
+        r.admit(rel(), &game());
+        (
+            r.pc.attempts.len(),
+            r.pc.keys,
+            r.pc.again.len(),
+            r.pc.raised.len(),
+        )
+    };
+    assert_eq!(steps(|pc, f| f(pc)), (0, 0, 0, 0));
+    assert_eq!(steps(|pc, f| pc.on_call = Some(f)), (1, 0, 0, 0));
+    assert_eq!(steps(|pc, f| pc.on_key = Some(f)), (1, 1, 0, 0));
+    assert_eq!(steps(|pc, f| pc.on_again = Some(f)), (1, 1, 1, 0));
+}
+
+/// The interval is the whole ladder's: whatever the viewer sends, one key and one raise in it, and
+/// none from the focus watch.
+#[test]
+fn the_interval_holds_for_the_key_and_the_raise() {
+    let mut r = Rig::new();
+    r.pc.foreground = NOTEPAD;
+    for ms in (0..2_000).step_by(50) {
+        r.at(ms);
+        r.admit(rel(), &game());
+        r.admit(down(0), &game());
+        r.watch(&game());
+    }
+    assert_eq!(
+        (r.pc.attempts.len(), r.pc.keys, r.pc.raised.len()),
+        (1, 1, 1)
+    );
+    r.at(2_000);
+    r.watch(&game());
+    assert_eq!(r.pc.keys, 1, "the watch asks for nothing");
+    r.admit(rel(), &game());
+    assert_eq!(
+        (r.pc.attempts.len(), r.pc.keys, r.pc.raised.len()),
+        (2, 2, 2)
+    );
+}
+
+/// The window a place shows is the one asked for, a launcher's as well: no other is raised.
+#[test]
+fn a_launchers_window_is_raised_alike() {
+    let mut r = launcher_rig();
+    r.pc.foreground = NOTEPAD;
+    r.send_launcher(rel());
+    assert_eq!((r.pc.keys, &r.pc.raised), (1, &vec![LAUNCHER]));
 }
 
 /// The arming says the refused attempt, the line of the window in front `armed`; the activation

@@ -290,9 +290,10 @@ struct FrameCrop {
     plan: Result<ClientCrop, CropRefusal>,
 }
 
-/// The game window's geometry, read in physical pixels ([`window_geometry_physical`]), and the
+/// The window's geometry, read in physical pixels ([`window_geometry_physical`]), and the
 /// crop of a `fw`×`fh` frame of it. The one way the window capture crops: a live frame on the WGC
-/// callback thread and the retained frame on the game capture's thread both come here, so for the
+/// callback thread and the retained frame on the game capture's
+/// thread come here, so for the
 /// same window and frame size they get the same crop, and the region a sent frame was retained
 /// with is the crop its resend asks for. An error is the geometry unreadable.
 fn frame_crop(hwnd: usize, fw: u32, fh: u32) -> Result<FrameCrop, String> {
@@ -1300,7 +1301,7 @@ impl WindowHandler {
             Err(ReadError::Unusable(why)) => {
                 return Retained::Unusable(format!("read back {crop}: {why}"))
             }
-            Err(ReadError::Failed(why)) => {
+            Err(ReadError::Busy(why) | ReadError::Failed(why)) => {
                 return Retained::Failed(format!("read back {crop}: {why}"))
             }
         };
@@ -1377,7 +1378,7 @@ impl GraphicsCaptureApiHandler for WindowHandler {
         let retainer = ctx
             .gate
             .retains_frames()
-            .then(|| Retainer::new(device, context, ctx.hwnd));
+            .then(|| Retainer::new(device, context, ctx.hwnd, "game window"));
         Ok(Self {
             ctx,
             retainer,

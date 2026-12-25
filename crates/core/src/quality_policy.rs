@@ -2626,7 +2626,9 @@ mod tests {
             e.contains("refused at") && e.contains("values.qp_up"),
             "{e}"
         );
-        assert!(!e.contains("50"), "no value in the error: {e}");
+        // Without the path: the process id in it may hold the same digits.
+        let said = e.replace(&refused.display().to_string(), "");
+        assert!(!said.contains("50"), "no value in the error: {e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

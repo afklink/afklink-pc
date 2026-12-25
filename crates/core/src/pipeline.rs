@@ -596,6 +596,9 @@ pub struct Supervisor {
     /// Moves on whenever the frame channel is emptied. See [`Self::capture_epoch`].
     capture_epoch: u64,
     capture: Capture,
+    /// The place generation the capture that runs was made for; `None` once it is stopped. The
+    /// background hold of a capturer that watches stops none.
+    live: Option<u64>,
     capture_failures: u32,
     next_check: Instant,
     /// The pointer-move count as last seen, and as it stood at the last frame.
@@ -641,6 +644,8 @@ impl Supervisor {
             pointer_stall_evidence = capture_source.answers_pointer_moves(),
             "pipeline supervisor started"
         );
+        let live = capture_source.place_generation();
+        capture_source.places().capture_started(live);
         Self {
             health,
             capture_source,
@@ -650,6 +655,7 @@ impl Supervisor {
             pending_kf,
             capture_epoch: 0,
             capture: Capture::Running,
+            live: Some(live),
             capture_failures: 0,
             next_check: now + CAPTURE_CHECK_EVERY,
             moves_seen: moves,
@@ -932,6 +938,21 @@ impl Supervisor {
         }
     }
 
+    /// A capture made for the place generation `gen` runs now. Every start here comes to this, after
+    /// [`Self::note_stop`] for the one before.
+    fn note_start(&mut self, gen: u64) {
+        self.live = Some(gen);
+        self.capture_source.places().capture_started(gen);
+    }
+
+    /// The capture was stopped at `at`: the session's places are told, if one ran. Every stop here
+    /// comes to this, outside the capturer's lock.
+    fn note_stop(&mut self, at: Instant) {
+        if let Some(gen) = self.live.take() {
+            self.capture_source.places().capture_stopped(gen, at);
+        }
+    }
+
     /// The background hold began: stop the capture — or, for a capturer that can hold, leave it
     /// watching and delivering nothing — and empty the channel of what it left. Inside the stuck-call
     /// marker, as a restart is: a stop that never returns is the same fault.
@@ -956,6 +977,9 @@ impl Supervisor {
         };
         self.health.leave();
         let took = began.elapsed();
+        if !watching {
+            self.note_stop(now + took);
+        }
         if self.refused_frames > 0 {
             tracing::debug!(
                 refused = std::mem::take(&mut self.refused_frames),
@@ -1018,12 +1042,13 @@ impl Supervisor {
         }
         let began = Instant::now();
         self.health.enter(Busy::CaptureRestart, now);
-        let (result, how, stale) = {
+        let (result, how, stale, stopped) = {
             let mut current = lock(&self.capturer);
             if watching && changed.is_none() && placed.is_none() && current.hold(false) {
-                (Ok(()), "released", 0)
+                (Ok(()), "released", 0, None)
             } else {
                 current.stop();
+                let stopped = now + began.elapsed();
                 let stale = discard_stale(&mut self.capture_epoch, frames);
                 let result = match self.capture_source.make() {
                     Ok(mut fresh) => {
@@ -1037,15 +1062,19 @@ impl Supervisor {
                     }
                     Err(e) => Err(format!("create: {e:#}")),
                 };
-                (result, "started", stale)
+                (result, "started", stale, Some(stopped))
             }
         };
+        if let Some(stopped) = stopped {
+            self.note_stop(stopped);
+        }
         self.health.leave();
         let took = began.elapsed();
         let done = now + took;
         let held_ms = now.saturating_duration_since(since).as_millis() as u64;
         match result {
             Ok(()) => {
+                self.note_start(self.capture_source.place_generation());
                 // The viewer's decoder last saw the screen as it was before the hold.
                 self.pending_kf.store(true, Ordering::SeqCst);
                 self.capture = Capture::Resuming { since: done };
@@ -1220,10 +1249,11 @@ impl Supervisor {
         // instant this supervisor holds is on the caller's clock.
         let began = Instant::now();
         self.health.enter(Busy::CaptureRestart, now);
-        let (result, stale) = {
+        let (result, stale, stopped) = {
             let mut current = lock(&self.capturer);
             // Stopped first even when it already died: that is what collects its thread.
             current.stop();
+            let stopped = now + began.elapsed();
             // What the old capture left in the channel shows the screen before the failure. Emptied
             // here — after its thread is gone, before the new one can add anything — so none of it
             // passes for the new capture's first frame, and none of the new capture's is discarded.
@@ -1240,14 +1270,16 @@ impl Supervisor {
                 },
                 Err(e) => Err(format!("create: {e:#}")),
             };
-            (result, stale)
+            (result, stale, stopped)
         };
+        self.note_stop(stopped);
         self.health.leave();
         let took = began.elapsed();
         let took_ms = took.as_millis() as u64;
         let done = now + took;
         match result {
             Ok(()) => {
+                self.note_start(self.capture_source.place_generation());
                 self.health.note_restart();
                 self.health.note_capture_restart(cause);
                 // The viewer's decoder has nothing to predict the new capture's first frame from.
@@ -1326,9 +1358,10 @@ impl Supervisor {
         self.forget_input_evidence();
         let began = Instant::now();
         self.health.enter(Busy::CaptureRestart, now);
-        let (result, stale) = {
+        let (result, stale, stopped) = {
             let mut current = lock(&self.capturer);
             current.stop();
+            let stopped = now + began.elapsed();
             // The old monitor's frames still in the channel never reach the encoder.
             let stale = discard_stale(&mut self.capture_epoch, frames);
             let result = match self.capture_source.make() {
@@ -1341,13 +1374,15 @@ impl Supervisor {
                 },
                 Err(e) => Err(format!("create: {e:#}")),
             };
-            (result, stale)
+            (result, stale, stopped)
         };
+        self.note_stop(stopped);
         self.health.leave();
         let took = began.elapsed();
         let done = now + took;
         match result {
             Ok(()) => {
+                self.note_start(change.generation);
                 // The viewer's decoder has nothing of this monitor to predict from; a keyframe
                 // asked for meanwhile is answered by this one too.
                 self.pending_kf.store(true, Ordering::SeqCst);
@@ -3042,6 +3077,169 @@ mod tests {
         drop(w);
         assert!(r.places.take_outbox().is_empty());
         assert!(!r.places.switching());
+    }
+
+    /// A PC put in the background is asked for the place it is on, and the tile's capture opens
+    /// beside the session's. The hold stops the session's: the tile's closes, and the next `sq`
+    /// opens one that the hold's end leaves alone.
+    #[test]
+    fn a_tile_opened_before_the_hold_starts_afresh_once_the_capture_stopped() {
+        let mut r = places_rig();
+        let tiles = crate::stills::tests::Hand::over(r.places.clone(), r.t0);
+        r.frame(50);
+        assert_eq!(tiles.sq(PRIMARY_ID, 100), Ok(()));
+        r.poll(1_000);
+        tiles.look(1_100);
+        assert_eq!(tiles.open(), 1, "the session's capture runs");
+        r.target.set_bg_hold(true);
+        r.poll(10_000);
+        tiles.look(10_900);
+        assert_eq!(tiles.open(), 0);
+        assert_eq!(tiles.sq(PRIMARY_ID, 11_000), Ok(()));
+        r.poll(12_000);
+        r.target.set_bg_hold(false);
+        r.poll(13_000);
+        tiles.look(13_900);
+        assert_eq!((tiles.opened(), tiles.open()), (2, 1));
+    }
+
+    /// A window's capture goes on through the hold, only silent: it has stopped once the hold ends
+    /// on another place, not before.
+    #[test]
+    fn a_window_captured_through_the_hold_is_left_when_the_hold_ends() {
+        use crate::stills::{StillPlaces as _, StillTarget};
+        let mut r = places_rig();
+        r.frame(50);
+        let token = crate::stills::tests::handed(&r.places, &[0x200], r.at(60)).remove(0);
+        r.places.select(&token, 1, r.at(70));
+        r.poll(100);
+        r.frame(120);
+        r.sup.place_frame_encoded(r.at(130), Some(true));
+        assert!(!r.places.switching());
+        r.target.set_bg_hold(true);
+        r.poll(1_000);
+        assert_eq!(lock(&r.capture).held_calls, [true]);
+        r.places.select(PRIMARY_ID, 2, r.at(1_100));
+        r.poll(1_200);
+        let window_left = |r: &Rig| {
+            let stopped = r.places.crossed().stopped;
+            let window = |of: &StillTarget| matches!(of, StillTarget::Window { hwnd: 0x200, .. });
+            stopped.iter().any(|(of, _)| window(of))
+        };
+        assert!(!window_left(&r), "it runs yet");
+        r.target.set_bg_hold(false);
+        r.poll(1_300);
+        assert!(window_left(&r));
+    }
+
+    /// `n` selects of the monitor on the left, one after another from `from`, each failed by its
+    /// deadline; `each` once in every one of them.
+    fn timed_out_selects(r: &mut Rig, n: u64, from: u64, each: impl Fn(u64)) -> u64 {
+        let within = crate::places::SWITCH_WITHIN.as_millis() as u64;
+        let mut ms = from;
+        for _ in 0..n {
+            let accepted = r.places.select(LEFT_ID, 1, r.at(ms));
+            assert_eq!(accepted, crate::places::Selected::Accepted);
+            each(ms + 100);
+            r.poll(ms + 200);
+            r.places.tick(r.at(ms + within));
+            assert!(!r.places.switching());
+            ms += within + 100;
+        }
+        ms
+    }
+
+    /// More selects than generations are remembered, while a window's capture goes on through the
+    /// hold: its real stop still closes its tile.
+    #[test]
+    fn many_selects_during_a_hold_do_not_forget_the_capture_that_runs() {
+        let mut r = places_rig();
+        let tiles = crate::stills::tests::Hand::over_a_window(r.places.clone(), r.t0);
+        r.frame(50);
+        let token = crate::stills::tests::handed(&r.places, &[0x100], r.at(60)).remove(0);
+        r.places.select(&token, 1, r.at(70));
+        r.poll(100);
+        r.frame(120);
+        r.sup.place_frame_encoded(r.at(130), Some(true));
+        assert_eq!(tiles.sq(&token, 500), Ok(()));
+        r.target.set_bg_hold(true);
+        r.poll(1_000);
+        let before = r.places.generation();
+        let now = timed_out_selects(&mut r, 20, 1_100, |ms| {
+            assert_eq!(tiles.sq(&token, ms), Ok(()));
+        });
+        assert!(r.places.generation() - before > crate::places::SHOWN_MAX as u64);
+        assert_eq!((tiles.opened(), tiles.open()), (1, 1), "it runs yet");
+        r.places.select(PRIMARY_ID, 2, r.at(now));
+        r.target.set_bg_hold(false);
+        r.poll(now + 100);
+        tiles.look(now + 200);
+        assert_eq!(tiles.open(), 0);
+    }
+
+    /// As many while no capture runs: the one started at the hold's end is remembered.
+    #[test]
+    fn many_selects_during_a_hold_do_not_forget_the_capture_started_after() {
+        let mut r = places_rig();
+        let tiles = crate::stills::tests::Hand::over(r.places.clone(), r.t0);
+        r.frame(50);
+        r.target.set_bg_hold(true);
+        r.poll(1_000);
+        let now = timed_out_selects(&mut r, 20, 1_100, |_| {});
+        r.target.set_bg_hold(false);
+        r.poll(now);
+        assert_eq!(tiles.sq(PRIMARY_ID, now + 100), Ok(()));
+        r.places.select(LEFT_ID, 2, r.at(now + 200));
+        r.poll(now + 300);
+        tiles.look(now + 400);
+        assert_eq!(tiles.open(), 0);
+    }
+
+    /// The capture dies and is made again: what was opened beside the old one closes, once — a
+    /// start that fails stops nothing more.
+    #[test]
+    fn a_restart_closes_the_tile_opened_beside_the_old_capture() {
+        let mut r = places_rig();
+        let tiles = crate::stills::tests::Hand::over(r.places.clone(), r.t0);
+        r.frame(50);
+        assert_eq!(tiles.sq(PRIMARY_ID, 100), Ok(()));
+        {
+            let mut w = lock(&r.capture);
+            w.dead = true;
+            w.fail_starts = 2;
+        }
+        r.poll(400);
+        tiles.look(500);
+        assert_eq!(tiles.open(), 0);
+        assert_eq!(tiles.sq(PRIMARY_ID, 1_000), Ok(()));
+        for ms in (2_000..4_000).step_by(100) {
+            r.poll(ms);
+        }
+        tiles.look(4_000);
+        assert_eq!((tiles.opened(), tiles.open()), (2, 1));
+    }
+
+    /// A select fails by its deadline while the capture made for it still runs, and an `sq` comes
+    /// before that one is stopped: its capture closes with the stop, and the next one stays.
+    #[test]
+    fn a_tile_opened_between_a_selects_timeout_and_the_stop_starts_afresh() {
+        let mut r = places_rig();
+        let tiles = crate::stills::tests::Hand::over(r.places.clone(), r.t0);
+        r.frame(50);
+        r.places.select(LEFT_ID, 1, r.at(70));
+        r.poll(100);
+        assert_eq!(lock(&r.capture).showing, Some(left()));
+        r.places.tick(r.at(70) + crate::places::SWITCH_WITHIN);
+        assert!(!r.places.switching());
+        assert_eq!(tiles.sq(LEFT_ID, 2_600), Ok(()));
+        tiles.look(2_650);
+        assert_eq!(tiles.open(), 1, "the capture of it runs yet");
+        r.poll(2_700);
+        tiles.look(3_600);
+        assert_eq!(tiles.open(), 0);
+        assert_eq!(tiles.sq(LEFT_ID, 3_700), Ok(()));
+        tiles.look(4_700);
+        assert_eq!((tiles.opened(), tiles.open()), (2, 1));
     }
 
     /// The new monitor's capture dies before its first frame: the ordinary restart brings back the

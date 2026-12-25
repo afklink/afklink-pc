@@ -671,21 +671,27 @@ pub(super) struct GpuSample {
 
 impl Gpu {
     pub(super) fn open() -> std::result::Result<Self, String> {
+        Self::open_counter(GPU_COUNTER)
+    }
+
+    /// Another per-process GPU counter (`\GPU Process Memory(*)\…`, in bytes), its instances named
+    /// by pid as the engines' are. The stills probe's.
+    pub(super) fn open_counter(path: &str) -> std::result::Result<Self, String> {
         let mut query = PDH_HQUERY::default();
         // SAFETY: a live output handle; no data source (live counters).
         let status = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
         if status != 0 {
             return Err(format!("PdhOpenQueryW: status {status:#010x}"));
         }
-        let path: Vec<u16> = GPU_COUNTER.encode_utf16().chain(Some(0)).collect();
+        let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
         let mut counter = PDH_HCOUNTER::default();
-        // SAFETY: the query just opened; `path` is NUL-terminated and outlives the call.
+        // SAFETY: the query just opened; `wide` is NUL-terminated and outlives the call.
         let status =
-            unsafe { PdhAddEnglishCounterW(query, PCWSTR(path.as_ptr()), 0, &mut counter) };
+            unsafe { PdhAddEnglishCounterW(query, PCWSTR(wide.as_ptr()), 0, &mut counter) };
         let gpu = Self { query, counter };
         if status != 0 {
             return Err(format!(
-                "PdhAddEnglishCounterW({GPU_COUNTER}): status {status:#010x}"
+                "PdhAddEnglishCounterW({path}): status {status:#010x}"
             ));
         }
         gpu.collect()?;

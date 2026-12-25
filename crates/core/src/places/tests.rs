@@ -224,7 +224,7 @@ fn msg(s: &str) -> InputMessage {
 }
 
 /// What `f` logs at every level, on this thread.
-fn logged(f: impl FnOnce()) -> String {
+pub(crate) fn logged(f: impl FnOnce()) -> String {
     #[derive(Clone, Default)]
     struct Capture(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Capture {

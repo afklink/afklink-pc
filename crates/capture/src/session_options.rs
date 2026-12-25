@@ -18,9 +18,9 @@
 //! 2. If the capture still refuses one at start (`windows-capture` checks again, the same way), the
 //!    start is tried once more without it ([`Plan::after_failure`]) — at most once per property.
 //!
-//! What leaving each one alone looks like is in [`SessionOption::without_it`]: only the border is a
-//! visible difference (a yellow frame around what is captured); WGC's default for the cursor draws it
-//! anyway, and its default for secondary windows includes none.
+//! What leaving each one alone looks like is in [`SessionOption::without_it`]: visible differences are
+//! the border (a yellow frame around what is captured) and, for a capture that wants no cursor, the
+//! cursor, which WGC's default draws; its default for secondary windows includes none.
 //!
 //! `MinUpdateInterval` and `DirtyRegionMode` (both Windows 11 24H2) are never set — pacing is ours
 //! (`wgc::start`), and dirty regions are unused — so they are not options here.
@@ -35,6 +35,9 @@ use std::fmt;
 pub enum SessionOption {
     /// `IsCursorCaptureEnabled = true`: the cursor drawn into the frames.
     Cursor,
+    /// `IsCursorCaptureEnabled = false`: the frames without the cursor (the tiles' stills). Wanted
+    /// instead of [`Self::Cursor`], never beside it.
+    NoCursor,
     /// `IsBorderRequired = false`: no yellow frame around what is captured.
     NoBorder,
     /// `IncludeSecondaryWindows = false`: no other window composited into a window capture. A
@@ -43,14 +46,14 @@ pub enum SessionOption {
 }
 
 impl SessionOption {
-    /// Every option, in the order the log names them.
+    /// The options of the session's own window capture, in the order the log names them.
     pub const ALL: [Self; 3] = [Self::Cursor, Self::NoBorder, Self::NoSecondaryWindows];
 
     /// The session property, as `ApiInformation::IsPropertyPresent` is asked about it.
     #[must_use]
     pub const fn property(self) -> &'static str {
         match self {
-            Self::Cursor => "IsCursorCaptureEnabled",
+            Self::Cursor | Self::NoCursor => "IsCursorCaptureEnabled",
             Self::NoBorder => "IsBorderRequired",
             Self::NoSecondaryWindows => "IncludeSecondaryWindows",
         }
@@ -61,7 +64,7 @@ impl SessionOption {
     pub const fn value(self) -> bool {
         match self {
             Self::Cursor => true,
-            Self::NoBorder | Self::NoSecondaryWindows => false,
+            Self::NoCursor | Self::NoBorder | Self::NoSecondaryWindows => false,
         }
     }
 
@@ -70,7 +73,7 @@ impl SessionOption {
     #[must_use]
     pub const fn first_build(self) -> u32 {
         match self {
-            Self::Cursor => 19_041,
+            Self::Cursor | Self::NoCursor => 19_041,
             Self::NoBorder => 20_348,
             Self::NoSecondaryWindows => 26_100,
         }
@@ -81,6 +84,7 @@ impl SessionOption {
     pub const fn key(self) -> &'static str {
         match self {
             Self::Cursor => "cursor",
+            Self::NoCursor => "no_cursor",
             Self::NoBorder => "border",
             Self::NoSecondaryWindows => "secondary_windows",
         }
@@ -90,6 +94,7 @@ impl SessionOption {
     const fn what(self) -> &'static str {
         match self {
             Self::Cursor => "turning cursor capture on",
+            Self::NoCursor => "keeping the cursor out of the frames",
             Self::NoBorder => "turning the WGC capture border off",
             Self::NoSecondaryWindows => "keeping other windows out of a window capture",
         }
@@ -100,6 +105,7 @@ impl SessionOption {
     pub const fn without_it(self) -> &'static str {
         match self {
             Self::Cursor => "WGC's default stands, and it draws the cursor into the frames anyway",
+            Self::NoCursor => "WGC's default stands, and the cursor is in the frames",
             Self::NoBorder => {
                 "the capture runs with the yellow border Windows draws around what is captured"
             }
@@ -107,10 +113,10 @@ impl SessionOption {
         }
     }
 
-    /// Whether WGC's default looks different from the setting. Only the border does.
+    /// Whether WGC's default looks different from the setting: the border's and the cursor left out.
     #[must_use]
     pub const fn default_differs(self) -> bool {
-        matches!(self, Self::NoBorder)
+        matches!(self, Self::NoBorder | Self::NoCursor)
     }
 
     const fn index(self) -> usize {
@@ -118,6 +124,7 @@ impl SessionOption {
             Self::Cursor => 0,
             Self::NoBorder => 1,
             Self::NoSecondaryWindows => 2,
+            Self::NoCursor => 3,
         }
     }
 }
@@ -216,12 +223,14 @@ impl Plan {
     /// is not an option's, or the option it names was not set — and the start's error stands.
     #[must_use]
     pub fn after_failure(&self, failure: StartFailure, error: &str) -> Option<Self> {
-        let StartFailure::Refused(option) = failure else {
+        let StartFailure::Refused(refused) = failure else {
             return None;
         };
-        if !self.sets(option) {
-            return None;
-        }
+        // By the property: the capture's refusal does not say which way it was to be set.
+        let (option, _) = *self
+            .choices
+            .iter()
+            .find(|(o, c)| o.property() == refused.property() && *c == Choice::Set)?;
         let mut next = self.clone();
         for (o, c) in &mut next.choices {
             if *o == option {
@@ -360,6 +369,8 @@ mod win {
             Self {
                 cursor: if plan.sets(SessionOption::Cursor) {
                     CursorCaptureSettings::WithCursor
+                } else if plan.sets(SessionOption::NoCursor) {
+                    CursorCaptureSettings::WithoutCursor
                 } else {
                     CursorCaptureSettings::Default
                 },
@@ -436,7 +447,8 @@ mod win {
     }
 
     /// One flag per option: its skipped line has been logged in this process.
-    static NOTICED: [AtomicBool; 3] = [
+    static NOTICED: [AtomicBool; 4] = [
+        AtomicBool::new(false),
         AtomicBool::new(false),
         AtomicBool::new(false),
         AtomicBool::new(false),
@@ -444,6 +456,10 @@ mod win {
 
     /// The plan, as one debug line per start, and each option left out once per process.
     fn report(what: &str, plan: &Plan, build: &Result<u32, String>, attempt: u32) {
+        let cursor = match plan.choice(SessionOption::NoCursor) {
+            Some(_) => SessionOption::NoCursor,
+            None => SessionOption::Cursor,
+        };
         tracing::debug!(
             what,
             attempt,
@@ -451,7 +467,7 @@ mod win {
                 Ok(b) => b.to_string(),
                 Err(e) => format!("unknown ({e})"),
             },
-            cursor = %plan.describe(SessionOption::Cursor),
+            cursor = %plan.describe(cursor),
             border = %plan.describe(SessionOption::NoBorder),
             secondary_windows = %plan.describe(SessionOption::NoSecondaryWindows),
             min_update_interval = "default (never set: pacing is ours)",
@@ -679,6 +695,19 @@ mod tests {
             next.after_failure(StartFailure::Refused(NoBorder), error),
             None
         );
+    }
+
+    /// The capture that wants no cursor: refused the property, it starts with the cursor drawn.
+    #[test]
+    fn a_refused_cursor_property_is_dropped_whichever_way_it_was_set() {
+        let plan = Plan::decide(&[SessionOption::NoCursor, NoBorder], |_| Presence::Present);
+        let next = plan
+            .after_failure(StartFailure::Refused(Cursor), "refused")
+            .unwrap_or_else(|| unreachable!("the property was set, so there is a retry"));
+        assert!(!next.sets(SessionOption::NoCursor));
+        assert!(next.sets(NoBorder));
+        let (level, line) = notice(SessionOption::NoCursor, &Skip::Absent, &Ok(18_363));
+        assert_eq!(level, Level::Warn, "{line}");
     }
 
     #[test]

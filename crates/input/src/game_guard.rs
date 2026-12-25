@@ -11,9 +11,17 @@
 //!   second). Otherwise moves, presses, new key-downs, the wheel, text and combos are dropped;
 //!   releases (`u`, key-up, `ra`) always pass, and everything held is released the moment the game
 //!   loses the front (a held key would auto-repeat into the other window). At most every
-//!   [`FOCUS_ATTEMPT_EVERY`] the game is asked back (`SetForegroundWindow`; Windows usually refuses
-//!   and flashes its taskbar button); no other window is ever minimized or touched. While the window
-//!   is not shown only releases pass.
+//!   [`FOCUS_ATTEMPT_EVERY`], and only on the viewer's input, the game is asked back; no other
+//!   window is ever minimized or touched. While the window is not shown only releases pass.
+//! - **How the game is asked back** ([`GameGuard::try_focus`]), each step only when Windows refused
+//!   the one before, none of them waited for: `SetForegroundWindow` (Windows usually refuses a
+//!   background program and flashes the taskbar button; a yes is taken at its word, the front
+//!   follows some milliseconds later); then, with the same window still in front and [`key_allowed`],
+//!   one press of an unassigned key — Windows lets the program behind the last input take the
+//!   front — and the call again; then the game's window is raised to the top of the ordinary
+//!   windows, neither activated nor made always on top. A Start or Search host in front refuses
+//!   both calls, but its window covers nothing: the raise takes the game out from under any other
+//!   window, so that the activation click finds it.
 //! - **The activation click: the viewer's click asks for the game, and one click of ours brings
 //!   it.** Once such an attempt has been refused while a window keeps the front (whichever
 //!   program's: a cloaked Start or Search host of a suspended process holds it for good, and only a
@@ -36,8 +44,9 @@
 //!   then the focus watch ([`GameGuard::watch`]) reports it unfocused, so the viewer sees that the
 //!   game is not in focus instead of presses vanishing. A press that lands on the game, or any
 //!   change of the look (the game loses the front, is not shown, its window changes), clears the
-//!   mark. The guard only reads: raising the game above the window — made always on top over one
-//!   that is — is the game helper's, which can do it for an elevated game (the agent cannot).
+//!   mark. The guard does nothing about such a cover: it asks and raises only while another window
+//!   has the front. Raising a game that has it — made always on top over a window that is — is the
+//!   game helper's, which can do it for an elevated game too (the agent cannot).
 //! - **No escape keys.** Win (alone or in any combination), Alt+Tab, Alt+Esc, Ctrl+Esc and
 //!   Ctrl+Shift+Esc are dropped before injection, whichever key comes second, as is every `combo`
 //!   (`ctrl_alt_del`). A dropped key-down's release is dropped with it, and a release of a key that
@@ -64,9 +73,10 @@
 //! ## Logs
 //!
 //! `debug`: every change of where input may go, with what was held then (`released=true` says
-//! releases were sent; `held_*` say what was held); each focus attempt and Windows' answer; each
-//! blocked key or combo with its source (`src`); each Alt+F4 let through; each dropped press with
-//! why; every change of the text's route; one `game input` line a second while anything was dropped
+//! releases were sent; `held_*` say what was held); each step of a focus attempt and Windows' answer,
+//! or why it was not taken; each blocked key or combo with its source (`src`); each Alt+F4 let
+//! through; each dropped press with why; every change of the text's route; one `game input` line a
+//! second while anything was dropped
 //! or blocked (`covered` says the mark). The covered mark's setting (with the window over the
 //! game: its exe and elevation), a change of that window, and its clearing (and why) are each a
 //! line. The arming says the refused attempt; the line of another window in front says
@@ -167,16 +177,71 @@ enum LauncherDrop {
     Press,
 }
 
-/// What a window's GUI thread is doing (`GetGUIThreadInfo`), for keys into a launcher.
+/// The mode of a window being moved or resized ([`GuiThread::mode`]): the one that is no menu.
+pub(crate) const MOVE_OR_SIZE: &str = "move or size";
+
+/// What a window's GUI thread is doing (`GetGUIThreadInfo`): for keys into a launcher, and for a
+/// menu open in the window in front.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GuiThread {
-    /// The mode the thread is in, if any: `menu`, `system menu`, `popup menu`, `move or size`.
+    /// The mode the thread is in, if any: `menu`, `system menu`, `popup menu`,
+    /// [`MOVE_OR_SIZE`].
     pub(crate) mode: Option<&'static str>,
     /// The top-level window of the thread's keyboard focus (`GetAncestor(GA_ROOT)`); 0 for none.
     pub(crate) focus_root: usize,
 }
 
-/// What the guard reads of the PC — behind a trait, so the tests drive a fake one.
+/// AFKLink's own windows, by their exe's file name: `afklink-app.exe`, the portable
+/// `AFKLink-<version>….exe`, the `AFKLink.exe` the bot sends. The game helper's rule.
+fn is_afklink(exe: &str) -> bool {
+    let name = exe.to_ascii_lowercase();
+    name.starts_with("afklink") && name.ends_with(".exe")
+}
+
+/// The handle `game` is still a window of the process `game_pid`: Windows gives a gone window's
+/// handle to another.
+fn still_the_game(host: &mut dyn GuardHost, game: usize, game_pid: u32) -> bool {
+    host.window_pid(game) == game_pid
+}
+
+/// Whether the game may be asked for harder than by `SetForegroundWindow` alone, with a key and by
+/// raising it, while `foreground` has the front: only over another program's window. Never over
+/// no window, one that cannot be read, a window of the game's own process, AFKLink's own, or an open
+/// menu — the game helper's rule — nor where a menu cannot be ruled out. That the window still has
+/// the front is read last: the reads before it take time.
+fn key_allowed(
+    host: &mut dyn GuardHost,
+    game_pid: u32,
+    foreground: usize,
+) -> Result<(), &'static str> {
+    if foreground == 0 {
+        return Err("no window has the front");
+    }
+    match host.window_pid(foreground) {
+        0 => return Err("the process of the window in front cannot be read"),
+        pid if pid == game_pid => return Err("a window of the game's own process has the front"),
+        _ => {}
+    }
+    match host.describe(foreground).exe {
+        Err(_) => return Err("the program in front cannot be read"),
+        Ok(exe) if is_afklink(&exe) => return Err("AFKLink's own window has the front"),
+        Ok(_) => {}
+    }
+    match host.gui_thread(foreground) {
+        Err(_) => return Err("whether a menu is open in front cannot be read"),
+        Ok(gui) if gui.mode.is_some_and(|mode| mode != MOVE_OR_SIZE) => {
+            return Err("a menu is open in front")
+        }
+        Ok(_) => {}
+    }
+    if host.foreground() != foreground {
+        return Err("another window has the front now");
+    }
+    Ok(())
+}
+
+/// What the guard reads of the PC, and the three things it does there — behind a trait, so the
+/// tests drive a fake one.
 pub(crate) trait GuardHost {
     /// `GetForegroundWindow`: 0 for none.
     fn foreground(&mut self) -> usize;
@@ -188,6 +253,12 @@ pub(crate) trait GuardHost {
     fn describe(&mut self, window: usize) -> ForegroundInfo;
     /// `SetForegroundWindow`: whether Windows said yes.
     fn set_foreground(&mut self, window: usize) -> Result<bool, String>;
+    /// A key no layout and no shortcut uses, down and up at once. `Ok(true)`: only the down went in
+    /// at first, and the up once more. `Err`: why it did not go in.
+    fn unassigned_key(&mut self) -> Result<bool, String>;
+    /// Put `window` above every window that is not always on top, without activating, moving or
+    /// resizing it. Asked for, not waited for. `Err`: why Windows refused.
+    fn raise(&mut self, window: usize) -> Result<(), String>;
     /// The primary monitor's size (`GetSystemMetrics`): the screen the absolute paths reach.
     fn screen(&mut self) -> (i32, i32);
     /// `WindowFromPoint` at this pixel of the virtual screen.
@@ -1425,7 +1496,8 @@ impl GameGuard {
     }
 
     /// Ask the game back to the front — on the viewer's input only, at most every
-    /// [`FOCUS_ATTEMPT_EVERY`].
+    /// [`FOCUS_ATTEMPT_EVERY`]: the steps of the module's rule. Runs under the input's locks: no step
+    /// waits, not even to see the front change.
     /// Refused while `foreground` keeps the front: the guard is armed for an activation click on
     /// that window, taken in by the next look.
     fn try_focus(
@@ -1444,12 +1516,17 @@ impl GameGuard {
         }
         self.attempted_at = Some(now);
         self.stats.since.get_or_insert(now);
-        self.stats.focus_attempts += 1;
-        let answer = host.set_foreground(game);
-        let in_front = host.foreground() == game;
-        if in_front {
-            self.stats.focus_won += 1;
+        if !still_the_game(host, game, game_pid) {
+            tracing::debug!(
+                window = %format!("{game:#x}"),
+                game_pid,
+                "game input: the game's window is gone or another process's; not asked for"
+            );
+            return;
         }
+        self.stats.focus_attempts += 1;
+        let mut answer = host.set_foreground(game);
+        let in_front = host.foreground() == game;
         match &answer {
             Ok(accepted) => tracing::debug!(
                 window = %format!("{game:#x}"),
@@ -1464,6 +1541,13 @@ impl GameGuard {
                 in_front,
                 "game input: SetForegroundWindow on the game's window failed"
             ),
+        }
+        if answer == Ok(false) && !in_front {
+            answer = Self::ask_harder(game, game_pid, foreground, host);
+        }
+        let in_front = host.foreground() == game;
+        if in_front {
+            self.stats.focus_won += 1;
         }
         if in_front || self.armed == Some(foreground) {
             return;
@@ -1494,6 +1578,86 @@ impl GameGuard {
              window has the front (taken in by the next look)"
         );
         self.armed = Some(foreground);
+    }
+
+    /// Windows refused the game the front while `foreground` has it: the key and the call again, and
+    /// that refused too, the raise. What the last call answered.
+    fn ask_harder(
+        game: usize,
+        game_pid: u32,
+        foreground: usize,
+        host: &mut dyn GuardHost,
+    ) -> Result<bool, String> {
+        let (window, front) = (format!("{game:#x}"), format!("{foreground:#x}"));
+        let gone = |host: &mut dyn GuardHost| {
+            let gone = !still_the_game(host, game, game_pid);
+            if gone {
+                tracing::debug!(%window, game_pid, "game input: the game's window went away meanwhile; nothing more is asked");
+            }
+            gone
+        };
+        if gone(host) {
+            return Ok(false);
+        }
+        if let Err(why) = key_allowed(host, game_pid, foreground) {
+            tracing::debug!(
+                %window,
+                foreground = %front,
+                why,
+                "game input: no key and no raise for the game's window"
+            );
+            return Ok(false);
+        }
+        match host.unassigned_key() {
+            Ok(resent) => {
+                if gone(host) {
+                    return Ok(false);
+                }
+                let answer = host.set_foreground(game);
+                tracing::debug!(
+                    %window,
+                    foreground = %front,
+                    ?answer,
+                    release_sent_again = resent,
+                    "game input: an unassigned key, and SetForegroundWindow again"
+                );
+                if answer != Ok(false) {
+                    return answer;
+                }
+            }
+            Err(error) => tracing::debug!(
+                %window,
+                foreground = %front,
+                %error,
+                "game input: the unassigned key did not go in; SetForegroundWindow not asked again"
+            ),
+        }
+        if host.foreground() != foreground {
+            tracing::debug!(
+                %window,
+                foreground = %front,
+                "game input: the front has changed; the game's window is not raised"
+            );
+            return Ok(false);
+        }
+        if gone(host) {
+            return Ok(false);
+        }
+        match host.raise(game) {
+            Ok(()) => tracing::debug!(
+                %window,
+                foreground = %front,
+                "game input: the game's window raised above the windows not always on top, not \
+                 activated: the viewer's next press can reach it"
+            ),
+            Err(error) => tracing::debug!(
+                %window,
+                foreground = %front,
+                %error,
+                "game input: the game's window could not be raised"
+            ),
+        }
+        Ok(false)
     }
 
     /// An event dropped because input may not go now. A press is said at `debug` (presses are

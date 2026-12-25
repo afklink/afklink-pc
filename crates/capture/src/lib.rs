@@ -47,22 +47,22 @@ mod wgc;
 #[cfg(windows)]
 mod start_probe;
 
-/// The game window capture's last frame, kept on the GPU for the resend after a background hold.
+/// A capture's last frame, kept on the GPU: for the game window's resend after a background hold
+/// and for the tiles' stills.
 /// See the module.
 #[cfg(windows)]
 mod retain;
 
-/// One capture per still of the viewer's tiles (`afklink_core::stills`). See the module.
+/// The captures the viewer's tiles are taken from (`afklink_core::stills`). See the module.
 #[cfg(windows)]
 mod stills;
 
 /// The still source of this PC (`afklink_core::stills`), its monitor ids keyed by `salt` as
-/// [`monitor_lister`]'s are. `None` — the build answers no still — elsewhere than Windows, and on a
-/// Windows whose capture border cannot be turned off.
+/// [`monitor_lister`]'s are: on every Windows. `None` — the build answers no still — elsewhere.
 pub fn still_source(salt: Vec<u8>) -> Option<StillSourceRef> {
     #[cfg(windows)]
     {
-        stills::WgcStills::new(salt).map(|s| Arc::new(s) as StillSourceRef)
+        Some(Arc::new(stills::WgcStills::new(salt)))
     }
     #[cfg(not(windows))]
     {

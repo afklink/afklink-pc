@@ -1,5 +1,7 @@
-//! The game window capture's last frame, kept on the GPU for one use: the picture a still window
-//! is resumed on after a background hold (`afklink_core::game::WindowCapture::retained`).
+//! A capture's last frame, kept on the GPU for two uses: the picture a still window is resumed on
+//! after a background hold (`afklink_core::game::WindowCapture::retained`), and the tiles' stills,
+//! read from captures that stay open (`crate::stills`). What follows is said of the first; the
+//! second keeps every frame the same way and differs where [`crate::stills`] says so.
 //!
 //! ## Why every frame, and why on the GPU
 //!
@@ -39,7 +41,7 @@
 //!
 //! The immediate context is not thread-safe. [`Retainer::keep`] runs on the capture's own thread
 //! (the crate's, inside `on_frame_arrived`); [`Retainer::read`] on the game capture's thread
-//! (`game-capture`), reached through `CaptureControl::callback` — the crate's own lock on the frame
+//! (`game-capture`) or a still's blocking thread, reached through `CaptureControl::callback` — the crate's own lock on the frame
 //! handler, which its thread holds for every `on_frame_arrived` — so the two never use the context
 //! at once. Windows' capture also uses the device on threads of its own, outside that lock: the
 //! device's multithread protection, turned on in [`Retainer::new`] before the frame pool exists,
@@ -92,6 +94,8 @@ pub(crate) struct Retainer {
     /// left (it could not be made for a new size), what [`Self::last`] reports.
     failing: Option<String>,
     hwnd: usize,
+    /// Whose frame this is, for the log.
+    who: &'static str,
 }
 
 // SAFETY: the D3D11 device is free-threaded; the immediate context and the textures are used only
@@ -135,7 +139,9 @@ pub(crate) enum ReadError {
     /// capture's thread at all. Only a new frame changes that, and a fresh frame ends the resend
     /// anyway.
     Unusable(String),
-    /// This try failed (the GPU busy, a staging texture or a `Map` failing); a later one may not.
+    /// The GPU did not finish the copy in time; a later try may find it done.
+    Busy(String),
+    /// This try failed (a staging texture or a `Map` failing, the device lost among them).
     Failed(String),
 }
 
@@ -176,7 +182,13 @@ impl Retainer {
     /// On the capture's own thread, as its frame handler is made — before the frame pool exists,
     /// so nothing else uses the device yet: turns the device's multithread protection on, through
     /// the immediate context's `ID3D11Multithread` or else the device's `ID3D10Multithread`.
-    pub(crate) fn new(device: ID3D11Device, context: ID3D11DeviceContext, hwnd: usize) -> Self {
+    /// `who` and `hwnd` (0 for a monitor) name the capture in the log.
+    pub(crate) fn new(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        hwnd: usize,
+        who: &'static str,
+    ) -> Self {
         let hwnd_text = format!("{hwnd:#x}");
         let protected = match context.cast::<ID3D11Multithread>() {
             Ok(multithread) => {
@@ -187,10 +199,11 @@ impl Retainer {
                 };
                 tracing::debug!(
                     hwnd = %hwnd_text,
+                    who,
                     interface = "ID3D11Multithread (immediate context)",
                     was_on = was.as_bool(),
                     now_on = now.as_bool(),
-                    "game window capture: D3D11 multithread protection on (the retained last \
+                    "window capture: D3D11 multithread protection on (the retained last \
                      frame may be read back off the capture's thread)"
                 );
                 now.as_bool().then_some("ID3D11Multithread")
@@ -204,11 +217,12 @@ impl Retainer {
                     };
                     tracing::debug!(
                         hwnd = %hwnd_text,
+                        who,
                         interface = "ID3D10Multithread (device)",
                         no_d3d11_interface = %error_text(&e11),
                         was_on = was.as_bool(),
                         now_on = now.as_bool(),
-                        "game window capture: D3D11 multithread protection on through the \
+                        "window capture: D3D11 multithread protection on through the \
                          device's ID3D10Multithread (the immediate context has no \
                          ID3D11Multithread)"
                     );
@@ -217,10 +231,11 @@ impl Retainer {
                 Err(e10) => {
                     tracing::warn!(
                         hwnd = %hwnd_text,
-                        "game window capture: no multithread interface on the capture's device \
-                         (context ID3D11Multithread: {}; device ID3D10Multithread: {}); a still \
-                         window's last frame cannot be read back after a background hold, and \
-                         the viewer waits for the window's next frame instead",
+                        who,
+                        "window capture: no multithread interface on the capture's device \
+                         (context ID3D11Multithread: {}; device ID3D10Multithread: {}); its last \
+                         frame cannot be read back: no resend of a still window after a \
+                         background hold, no still of a tile",
                         error_text(&e11),
                         error_text(&e10)
                     );
@@ -231,7 +246,8 @@ impl Retainer {
         if protected.is_none() {
             tracing::debug!(
                 hwnd = %hwnd_text,
-                "game window capture: multithread protection is off; read-backs are refused"
+                who,
+                "window capture: multithread protection is off; read-backs are refused"
             );
         }
         Self {
@@ -241,6 +257,7 @@ impl Retainer {
             last: None,
             failing: None,
             hwnd,
+            who,
         }
     }
 
@@ -332,6 +349,7 @@ impl Retainer {
             };
             tracing::debug!(
                 hwnd = %format!("{:#x}", self.hwnd),
+                who = self.who,
                 size = %format!("{}x{}", desc.Width, desc.Height),
                 region = %region,
                 whole = region == whole,
@@ -340,7 +358,7 @@ impl Retainer {
                 vram_bytes = u64::from(desc.Width)
                     * u64::from(desc.Height)
                     * bytes_per_pixel(desc.Format),
-                "game window capture: the texture the last frame is retained in is made, the \
+                "window capture: the texture the last frame is retained in is made, the \
                  frame's size (each frame is copied into it on the GPU: a sent frame's client \
                  area, any other frame whole)"
             );
@@ -385,8 +403,9 @@ impl Retainer {
         if let Some(why) = self.failing.take() {
             tracing::debug!(
                 hwnd = %format!("{:#x}", self.hwnd),
+                who = self.who,
                 after = %why,
-                "game window capture: the last frame is retained again"
+                "window capture: the last frame is retained again"
             );
         }
         Some(u64::from(region.w) * u64::from(region.h) * bytes_per_pixel(desc.Format))
@@ -397,8 +416,9 @@ impl Retainer {
         if self.failing.is_none() {
             tracing::warn!(
                 hwnd = %format!("{:#x}", self.hwnd),
-                "game window capture: the last frame cannot be retained: {why}; a still window \
-                 after a background hold has no picture to resume on until this recovers"
+                who = self.who,
+                "window capture: the last frame cannot be retained: {why}; there is no picture to \
+                 resume a still window on, or to make a still of, until this recovers"
             );
         }
         self.failing = Some(why);
@@ -419,12 +439,22 @@ impl Retainer {
     }
 
     /// Read `crop` (frame pixels) of the retained frame back from the GPU into `out`: BGRA rows,
-    /// no padding. On the game capture's thread, under the crate's lock on the frame handler; a
+    /// no padding. Off the capture's thread, under the crate's lock on the frame handler; a
     /// staging texture of the crop's size, made for this one read; the GPU polled, never blocked
     /// on, for [`MAP_DEADLINE`] at most. Each failing step says its HRESULT, and whether a later
     /// try can do better ([`ReadError`]).
     pub(crate) fn read(&self, crop: Crop, out: &mut Vec<u8>) -> Result<ReadBack, ReadError> {
-        use ReadError::{Failed, Unusable};
+        self.read_within(crop, out, MAP_DEADLINE)
+    }
+
+    /// [`Self::read`], the GPU polled for `within` at most.
+    pub(crate) fn read_within(
+        &self,
+        crop: Crop,
+        out: &mut Vec<u8>,
+        within: Duration,
+    ) -> Result<ReadBack, ReadError> {
+        use ReadError::{Busy, Failed, Unusable};
         if self.protected.is_none() {
             return Err(Unusable(
                 "the device's multithread protection is off: no read-back off the capture's thread"
@@ -519,8 +549,8 @@ impl Retainer {
                 Err(e) if e.code() == WAS_STILL_DRAWING => {
                     busy_polls += 1;
                     let waited = waiting.elapsed();
-                    if waited >= MAP_DEADLINE {
-                        return Err(Failed(format!(
+                    if waited >= within {
+                        return Err(Busy(format!(
                             "the GPU is busy: the read-back's copy is not done after {} ms \
                              ({busy_polls} polls)",
                             waited.as_millis()
@@ -561,7 +591,7 @@ impl Retainer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! On a WARP device (Windows' software rasterizer): the multithread interface is found, a
     //! region copy and the read-back keep every pixel where it was, rows unpadded, a crop outside
     //! the retained region is refused for good, and a frame retained whole gives any crop of it —
@@ -639,7 +669,17 @@ mod tests {
         (texture.expect("texture"), desc)
     }
 
-    fn expect_rows(out: &[u8], crop: Crop, tag: u8) {
+    /// A retainer on a WARP device holding `region` of a test frame `tag` of size `w`×`h`.
+    pub(crate) fn retaining((w, h): (u32, u32), region: Crop, tag: u8) -> Retainer {
+        let (device, context) = warp();
+        let mut r = Retainer::new(device.clone(), context, 0x1, "test");
+        let (texture, desc) = frame(&device, w, h, tag);
+        r.keep_texture(&texture, &desc, Some(region), Instant::now(), false)
+            .expect("kept");
+        r
+    }
+
+    pub(crate) fn expect_rows(out: &[u8], crop: Crop, tag: u8) {
         assert_eq!(out.len(), (crop.w * crop.h * 4) as usize, "unpadded rows");
         for y in 0..crop.h {
             for x in 0..crop.w {
@@ -661,7 +701,7 @@ mod tests {
     #[test]
     fn a_retained_region_reads_back_every_pixel_in_place() {
         let (device, context) = warp();
-        let mut r = Retainer::new(device.clone(), context, 0x1);
+        let mut r = Retainer::new(device.clone(), context, 0x1, "test");
         assert!(r.protected.is_some(), "a multithread interface is found");
         // Odd widths, so the staging texture's row pitch is padded past a row.
         let (texture, desc) = frame(&device, 77, 41, 7);
@@ -734,7 +774,7 @@ mod tests {
     #[test]
     fn a_crop_moved_outside_the_kept_region_is_refused_for_good() {
         let (device, context) = warp();
-        let mut r = Retainer::new(device.clone(), context, 0x1);
+        let mut r = Retainer::new(device.clone(), context, 0x1, "test");
         let (texture, desc) = frame(&device, 80, 60, 1);
         // Title bar and menu above the client area.
         let before = Crop {
@@ -767,7 +807,7 @@ mod tests {
     #[test]
     fn a_frame_retained_whole_gives_a_moved_crop() {
         let (device, context) = warp();
-        let mut r = Retainer::new(device.clone(), context, 0x1);
+        let mut r = Retainer::new(device.clone(), context, 0x1, "test");
         let (sent, desc) = frame(&device, 80, 60, 1);
         let (held, _) = frame(&device, 80, 60, 2);
         let before = Crop {

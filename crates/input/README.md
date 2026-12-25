@@ -552,7 +552,11 @@ the game guard before either path sees the event:
   game's window is in front (the chat line is dropped with the release, as for a secure desktop); and
   the heartbeat says `unfocused`. On the viewer's input, at most every 2 s, the game is asked back
   with `SetForegroundWindow` — from an unelevated agent Windows usually refuses and flashes the game's
-  taskbar button (§14). No other window is minimized or touched.
+  taskbar button (§14). Refused, with another program's window still in front (not AFKLink's own, not
+  the game's process, no menu open there): one press of the unassigned key 0xE8 and the call again;
+  refused again, the game's window is raised to the top of the windows not always on top
+  (`SetWindowPos`, neither activated nor made topmost), where the activation click can reach it. No
+  step waits: this runs under the input's locks. No other window is minimized or touched.
 - **A press lands only on the game.** Before a button goes down, `WindowFromPoint` at the pixel it
   will land on (the planner's: where the move just sent puts the cursor, else the cursor) must be a
   window of the game's process, or its top-level window must be — pids compared, no process opened.
@@ -585,8 +589,8 @@ window, smooth SendInput otherwise.
 Logs: `debug` — every change of where input may go (with the foreground window's exe when another
 has the front; the game's own process is never opened for a line) with what was down through us at
 that moment (`held_keys`, `held_mods`, `held_buttons`, `held_ours`, `held_other`: `released=true`
-only says releases were sent, whether or not anything was held), each focus attempt and Windows'
-answer, each blocked key or combo with its combination and `src`, each Alt+F4 let through with its
+only says releases were sent, whether or not anything was held), each step of a focus attempt and
+Windows' answer, each blocked key or combo with its combination and `src`, each Alt+F4 let through with its
 `src`, each dropped press with why, each change of the text's route, the coordinate space at session
 start and on each change (at most one line a second), the typing worker's queue gate on each change,
 and a `game input` line a second while anything was dropped, blocked or attempted (`moves_dropped`,

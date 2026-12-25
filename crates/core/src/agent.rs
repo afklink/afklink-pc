@@ -24622,34 +24622,45 @@ mod tests {
     /// no capture of the session starts again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_sq_during_the_background_hold_leaves_the_hold_and_the_video_alone() {
-        use crate::stills::{StillMiss, StillSource};
+        use crate::stills::{
+            FrameFacts, FrameMiss, Frames, Go, StillCapture, StillMiss, StillSource, StillTarget,
+        };
         struct Picture;
-        impl StillSource for Picture {
-            fn windows(&self) -> Box<dyn crate::game::WindowSource> {
-                Box::new(crate::game::fakes::ScriptedSource::new(Arc::new(
-                    Mutex::new(Ok(Vec::new())),
-                )))
-            }
-            fn window_frame(
+        impl StillCapture for Picture {
+            fn last(
                 &self,
-                _: usize,
                 _: Instant,
-                _: &Arc<AtomicBool>,
-            ) -> Result<Frame, StillMiss> {
-                Err(StillMiss::No("failed"))
-            }
-            fn monitor_frame(
-                &self,
-                _: &str,
-                _: Instant,
-                _: &Arc<AtomicBool>,
-            ) -> Result<Frame, StillMiss> {
+                _: &AtomicBool,
+                _: &dyn Fn(&FrameFacts) -> Result<(), FrameMiss>,
+            ) -> Result<Frame, FrameMiss> {
                 Ok(Frame {
                     data: vec![0; 64 * 64 * 4],
                     width: 64,
                     height: 64,
                     timestamp_ms: 0,
                 })
+            }
+            fn ended(&self) -> bool {
+                false
+            }
+            fn frames(&self) -> Frames {
+                Frames::default()
+            }
+            fn stop(&self) {}
+        }
+        impl StillSource for Picture {
+            fn windows(&self) -> Box<dyn crate::game::WindowSource> {
+                Box::new(crate::game::fakes::ScriptedSource::new(Arc::new(
+                    Mutex::new(Ok(Vec::new())),
+                )))
+            }
+            fn open(
+                &self,
+                _: &StillTarget,
+                _: Option<crate::game::WindowGeometry>,
+                _: Go,
+            ) -> Result<Arc<dyn StillCapture>, StillMiss> {
+                Ok(Arc::new(Picture))
             }
             fn ordinary_desktop(&self) -> Result<(), &'static str> {
                 Ok(())
