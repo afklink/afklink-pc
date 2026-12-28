@@ -33,6 +33,11 @@
 //! first device — `notify.partyGuest.native`; a member's device the full list refused —
 //! `notify.partyDeviceLimit.native`. People named as the pairing window names a requester; the
 //! party's name as the join signed it, cleaned.
+//!
+//! And the owner's device let in while the PC is paused ([`AgentEvent::EnteredOnPause`], as its first
+//! answer goes out): `notify.pausedEntry.native` with the device under it, or
+//! `notify.pausedEntryUnnamed.native` for one without a name. The session has no
+//! `notify.sessionStarted.native` after it (`SessionToasts` in lib.rs).
 
 use afklink_core::agent::{NewDeviceHow, PartyEvent};
 use afklink_core::journal::TrustedDevice;
@@ -133,6 +138,20 @@ pub(crate) fn new_device_lines(
         }
         NewDeviceHow::OwnerAllowed => NativeText::NotifyDeviceOwnerAllowed
             .toast(locale, &[("user", &name.text), ("device", &shown)]),
+    }
+}
+
+/// The toast for `name`'s `device` let in while the PC is paused, in `locale`.
+pub(crate) fn paused_entry_lines(
+    locale: Locale,
+    name: &PersonName,
+    device: &TrustedDevice,
+) -> ToastLines {
+    match device_text(locale, device) {
+        (_, true) => NativeText::NotifyPausedEntryUnnamed.toast(locale, &[("user", &name.text)]),
+        (shown, false) => {
+            NativeText::NotifyPausedEntry.toast(locale, &[("user", &name.text), ("device", &shown)])
+        }
     }
 }
 
@@ -237,6 +256,29 @@ pub(crate) fn spawn(app: AppHandle, locale: Locale, mut events: broadcast::Recei
                         Err(e) => tracing::warn!(
                             telegram_user_id,
                             "new-device toast not shown: {e}; the journal has the device"
+                        ),
+                    }
+                }
+                Ok(AgentEvent::EnteredOnPause {
+                    session_id,
+                    telegram_user_id,
+                    name,
+                    device,
+                }) => {
+                    let lines = paused_entry_lines(locale, &name, &device);
+                    match crate::toast::show(&app, &lines) {
+                        Ok(()) => tracing::debug!(
+                            session = %session_id,
+                            telegram_user_id,
+                            name_source = name.source.as_str(),
+                            bold = lines.event_template,
+                            under = lines.detail_template.unwrap_or("-"),
+                            "entry-on-pause toast handed to Windows"
+                        ),
+                        Err(e) => tracing::warn!(
+                            session = %session_id,
+                            telegram_user_id,
+                            "entry-on-pause toast not shown: {e}; the journal has the entry"
                         ),
                     }
                 }
@@ -414,6 +456,17 @@ mod tests {
             device_text(Locale::En, &device_of("browser", "unknown", "pair")).0,
             "Browser"
         );
+    }
+
+    /// The owner's device on a paused PC: who, and the device under it when it has a name.
+    #[test]
+    fn an_entry_on_pause_names_the_device_or_nothing() {
+        let known = paused_entry_lines(Locale::Ru, &named("Вера"), &device("iphone", "pair"));
+        assert_eq!(known.event, "Вера подключается, пока ПК на паузе");
+        assert_eq!(known.detail.as_deref(), Some("Telegram на iPhone"));
+        let unnamed = paused_entry_lines(Locale::En, &named("Vera"), &device("toaster", "pair"));
+        assert_eq!(unnamed.event, "Vera is connecting while the PC is paused");
+        assert_eq!(unnamed.detail, None);
     }
 
     /// A vouched-for device names the device that vouched; a known guest's new device by the

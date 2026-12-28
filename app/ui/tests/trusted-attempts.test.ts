@@ -4,8 +4,11 @@
  * the attempt's hint. Run: `bun test ./app/ui/tests` from agent/.
  */
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { translator } from "@afklink/i18n/pc";
+import { createElement, type ReactNode } from "react";
+import * as reactDom from "react-dom";
+import { renderToStaticMarkup } from "react-dom/server";
 
 import {
   type Asking,
@@ -24,15 +27,31 @@ import {
   failurePlan,
   followList,
   homeAccessLine,
+  listShutsEveryone,
+  ModeDialog,
   modeBlocked,
   modeNeeds,
+  modeUndecided,
   ownerMissingStep,
   questionAfter,
   questionHold,
   reviewAgain,
   reviewOf,
+  wontConnect,
 } from "../src/components/TrustedDevices";
-import type { TrustedAttemptDto, TrustedDeviceDto, TrustedDto } from "../src/tauri";
+import { I18nProvider } from "../src/i18n";
+import {
+  type TrustedAttemptDto,
+  type TrustedDeviceDto,
+  type TrustedDto,
+  type TrustedError,
+  trustedError,
+} from "../src/tauri";
+
+// The server render has no DOM for a dialog's portal: its content is rendered in place.
+mock.module("react-dom", () => ({ ...reactDom, createPortal: (node: ReactNode) => node }));
+// The provider sets `document.documentElement.lang`; the server render has no document.
+(globalThis as { document?: unknown }).document ??= { documentElement: {} };
 
 const ru = translator("ru");
 
@@ -265,12 +284,40 @@ describe("the review before the mode goes on", () => {
     };
   };
 
-  test("every owner device under «Владелец», attempts apart, the bound with nothing last", () => {
+  test("every owner device under «Владелец», attempts apart", () => {
     const r = reviewOf(withOwner(), view([8]));
     expect(r.owner.map((p) => p.id)).toEqual([8]);
     expect(r.guests).toEqual([]);
     expect(r.attempts.map((p) => p.id)).toEqual([5]);
-    expect(r.missing).toEqual(["Мирон", "Вера"]);
+  });
+
+  test("the owner's attempts under «Владелец», with or without a device, never among the others", () => {
+    const r = reviewOf(withOwner(), view([5, 8]));
+    expect(r.owner.map((p) => [p.id, p.devices.length, p.attempts.length])).toEqual([
+      [5, 0, 1],
+      [8, 1, 0],
+    ]);
+    expect(r.attempts).toEqual([]);
+    expect(reviewOf(list({ role: "owner" }), view([])).owner.map((p) => p.id)).toEqual([5]);
+  });
+
+  test("what the owner has not decided on comes first: his attempts, then unconfirmed devices", () => {
+    const base = withOwner().people[1];
+    const known = base?.devices[0];
+    if (base === undefined || known === undefined) throw new Error("no owner device");
+    const waiting = { ...known, key_id: "W".repeat(43), key_short: "WWWWWWWW", unconfirmed: true };
+    const people = [
+      { ...base, telegram_user_id: 7 },
+      { ...base, devices: [known, waiting] },
+      ...withOwner().people.slice(0, 1),
+    ];
+    const r = reviewOf({ ...withOwner(), people }, view([5, 7, 8]));
+    expect(r.owner.map((p) => p.id)).toEqual([5, 8, 7]);
+    expect(r.owner[1]?.devices.map((d) => d.key_short)).toEqual(["WWWWWWWW", known.key_short]);
+    // The list itself keeps its order, and so do the guests.
+    expect(people[1]?.devices[0]).toBe(known);
+    const guest = reviewOf({ ...withOwner(), people }, view([])).guests.find((p) => p.id === 8);
+    expect(guest?.devices[0]).toBe(known);
   });
 
   test("the owner by the role of their keys too, and nothing from a damaged list", () => {
@@ -287,10 +334,19 @@ describe("the review before the mode goes on", () => {
   });
 });
 
+describe("whether a damaged list lets nobody in", () => {
+  test("only with the mode on, and not before the list has been read", () => {
+    expect(listShutsEveryone({ ...list(), state: "damaged" })).toBe(true);
+    expect(listShutsEveryone({ ...list(), state: "damaged", trusted_mode: false })).toBe(false);
+    expect(listShutsEveryone(list())).toBe(false);
+    expect(listShutsEveryone(null)).toBe(false);
+  });
+});
+
 describe("the home «Доступ» line", () => {
   test("amber while the list is damaged and the mode is on (or unknown: on)", () => {
     expect(homeAccessLine(ru, { ...list(), state: "damaged" })).toEqual({
-      text: ru("app.trustedHomeDamaged"),
+      text: ru("app.trustedHomeUnreadable"),
       attention: true,
     });
     expect(homeAccessLine(ru, { ...list(), state: "damaged", trusted_mode: false }).attention).toBe(
@@ -420,13 +476,13 @@ describe("a one press answered `second_step`", () => {
 
 describe("the review again after a row's question asked from it", () => {
   test("a clean window: the review with the list's token", () => {
-    expect(reviewAgain(list({ token: "7" }), false)).toEqual({
+    expect(reviewAgain(list({ token: "7" }))).toEqual({
       kind: "mode",
       on: true,
       token: "7",
       spent: false,
     });
-    expect(reviewAgain(list({ clean: false }), false)).toEqual({
+    expect(reviewAgain(list({ clean: false }))).toEqual({
       kind: "mode",
       on: true,
       token: null,
@@ -434,16 +490,9 @@ describe("the review again after a row's question asked from it", () => {
     });
   });
 
-  test("the row's question closed as a session came: the review with no token", () => {
-    const again = reviewAgain(list({ token: "7" }), true);
-    expect(again).toEqual({ kind: "mode", on: true, token: null, spent: false });
-    if (again === null) return;
-    expect(questionHold(again, list({ token: "7" }))).not.toBeNull();
-  });
-
   test("nothing over a damaged or unread list", () => {
-    expect(reviewAgain({ ...list(), state: "damaged" }, false)).toBeNull();
-    expect(reviewAgain(null, false)).toBeNull();
+    expect(reviewAgain({ ...list(), state: "damaged" })).toBeNull();
+    expect(reviewAgain(null)).toBeNull();
   });
 });
 
@@ -482,9 +531,8 @@ describe("the switch, as the agent reads the owner's own device", () => {
     expect(ownerMissingStep(null)).toBe("app.trustedOnNeedOwnDeviceShort");
   });
 
-  test("the review names the owner without a device with the others who will not connect", () => {
-    const l = list();
-    const r = reviewOf(l, {
+  test("the question names the owner without a device with the others who will not connect", () => {
+    const view = {
       names: new Map([
         [5, "Мирон"],
         [8, "Дима"],
@@ -492,8 +540,9 @@ describe("the switch, as the agent reads the owner's own device", () => {
       ]),
       bound: [5, 8, 9],
       owners: [8],
-    });
-    expect(r.missing).toEqual(["Мирон", "Дима", "Вера"]);
+    };
+    expect(wontConnect(list(), view).missing).toEqual(["Мирон", "Дима", "Вера"]);
+    expect(wontConnect({ ...list(), state: "damaged" }, view).missing).toEqual([]);
   });
 
   test("«Включить» waits only while no confirmed owner device is here, whoever has none", () => {
@@ -506,6 +555,121 @@ describe("the switch, as the agent reads the owner's own device", () => {
     expect(modeBlocked(off("needs_device"))).toBe(true);
     expect(modeBlocked(off("needs_confirm"))).toBe(true);
     expect(modeBlocked(null)).toBe(false);
+  });
+});
+
+describe("the enable dialog while an own device is undecided", () => {
+  const undecided = (over: Partial<TrustedDto> = {}): TrustedDto => ({
+    ...list({ role: "owner" }),
+    trusted_mode: false,
+    owner_device: "needs_decision",
+    ...over,
+  });
+  const dialog = (
+    trusted: TrustedDto,
+    over: { hold?: string; failure?: TrustedError; locked?: boolean } = {},
+  ) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(ModeDialog, {
+          on: true,
+          trusted,
+          view: { names: new Map(), bound: [], unbinds: new Map(), bindings: [], owners: [] },
+          hold: over.hold ?? null,
+          review: {
+            notes: [],
+            busy: false,
+            full: trusted.full,
+            onConfirm() {},
+            onRemove() {},
+            onAllow() {},
+            onHide() {},
+            onRemoveAttempts() {},
+          },
+          sending: false,
+          failure: over.failure ?? null,
+          locked: over.locked ?? false,
+          onCancel() {},
+          onConfirm() {},
+        }),
+      ),
+    );
+  const en = translator("en");
+  const count = (html: string, key: Parameters<typeof en>[0]) =>
+    html.split(en(key).replaceAll("'", "&#x27;")).length - 1;
+  const waits = (html: string) => /<button[^>]*aria-disabled="true"[^>]*>Turn on</.test(html);
+
+  test("the switch stays offered, its action waits with the reason", () => {
+    expect(modeNeeds(undecided())).toBeNull();
+    expect(modeBlocked(undecided())).toBe(false);
+    expect(modeUndecided(undecided())).toBe(true);
+    expect(modeUndecided(undecided({ owner_device: "ready" }))).toBe(false);
+    expect(modeUndecided(undecided({ trusted_mode: true }))).toBe(false);
+    expect(modeUndecided(null)).toBe(false);
+    const html = dialog(undecided());
+    expect(count(html, "app.trustedOnDecideOwn")).toBe(1);
+    expect(waits(html)).toBe(true);
+    // Its own false reason is not said.
+    expect(count(html, "app.trustedOnOwnerMissing")).toBe(0);
+    const ready = dialog(undecided({ owner_device: "ready" }));
+    expect(count(ready, "app.trustedOnDecideOwn")).toBe(0);
+    expect(waits(ready)).toBe(false);
+  });
+
+  test("the attempt stands under «Владелец» alone, with what «Скрыть» means and one explanation", () => {
+    const html = dialog(undecided());
+    expect(count(html, "app.trustedOnAttempts")).toBe(0);
+    expect(count(html, "app.trustedOnHideOwn")).toBe(1);
+    expect(count(html, "app.trustedAttemptAbout")).toBe(1);
+    const guest = { ...list().people[0], telegram_user_id: 9 } as TrustedDto["people"][number];
+    const both = dialog(undecided({ people: [...undecided().people, guest] }));
+    expect(count(both, "app.trustedOnAttempts")).toBe(1);
+    expect(count(both, "app.trustedAttemptAbout")).toBe(1);
+    const others = dialog(undecided({ people: [guest], owner_device: "ready" }));
+    expect(count(others, "app.trustedOnHideOwn")).toBe(0);
+  });
+
+  test("his attempt and what «Скрыть» means stand over his devices", () => {
+    const device: TrustedDeviceDto = {
+      key_id: "D".repeat(43),
+      key_short: "DDDDDDDD",
+      kind: "telegram",
+      platform: "iphone",
+      role: "owner",
+      source: "pairing",
+      by: null,
+      by_key_id: null,
+      unconfirmed: false,
+      dependents: 0,
+      added_at: NOW,
+      last_used_at: null,
+      in_session: false,
+    };
+    const people = undecided().people.map((p) => ({ ...p, devices: [device] }));
+    const html = dialog(undecided({ people }));
+    const order = [en("app.trustedAttemptHide"), en("app.trustedOnHideOwn"), "DDDDDDDD"];
+    const at = order.map((s) => html.indexOf(s.replaceAll("'", "&#x27;")));
+    expect(at.every((i) => i >= 0)).toBe(true);
+    expect(at).toEqual([...at].sort((a, b) => a - b));
+  });
+
+  test("over a full list «Скрыть» still answers", () => {
+    const html = dialog(undecided({ full: true }));
+    expect(html).toContain(`>${en("app.trustedAttemptHide")}<`);
+    expect(html).not.toContain(`>${en("app.trustedAttemptAllow")}<`);
+  });
+
+  test("a session's line wins; the agent's own refusal says the same reason in amber", () => {
+    const busy = en("app.trustedBusySession");
+    const held = dialog(undecided(), { hold: busy });
+    expect(held).toContain(busy);
+    expect(count(held, "app.trustedOnDecideOwn")).toBe(0);
+    expect(trustedError("own_device_undecided")).toBe("own_device_undecided");
+    const refused = dialog(undecided(), { failure: "own_device_undecided" });
+    expect(count(refused, "app.trustedOnDecideOwn")).toBe(1);
+    expect(refused).toMatch(/role="status" class="[^"]*text-attention/);
   });
 });
 

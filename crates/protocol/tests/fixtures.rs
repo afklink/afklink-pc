@@ -580,6 +580,23 @@ fn clipboard_fixtures_cover_both_answers_and_whole_chunks() {
     assert!(saw_set, "need a cb_set chunk");
 }
 
+/// The access reset: a request that carries nothing, and both answers.
+#[test]
+fn access_reset_fixtures_ask_and_answer_both_ways() {
+    let ask = read_fixture("agent-to-server/access_reset.json");
+    let mine = serde_json::to_value(AgentToServer::AccessReset {}).expect("serializes");
+    assert_eq!(mine, ask);
+    let answers: BTreeSet<bool> = group("server-to-agent")
+        .iter()
+        .filter_map(|(file, _)| serde_json::from_value(read_fixture(file)).ok())
+        .filter_map(|msg| match msg {
+            ServerToAgent::AccessResetDone { ok } => Some(ok),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, BTreeSet::from([false, true]));
+}
+
 /// The roles' fixtures carry what a mirror could drop while still round-tripping another: a role on
 /// each binding and on `binding_added`, `has_owner` on the prompt, the role an approval gives,
 /// `owner_changed` to an account and to nobody (`null`, present), and `owner_request_state` waiting
@@ -1047,6 +1064,12 @@ fn telemetry_v2_fixtures_cover_every_new_shape() {
                         assert!(raw.get(key).is_none(), "{file}: {key} absent, not null");
                     }
                 }
+                // Valid by the contract, each field being optional; this agent always says all three.
+                (Some(build), Some(boot), None) => {
+                    assert_eq!(build.check(), Ok(()), "{file}");
+                    assert!(afklink_protocol::diagnostics::is_uuid(&boot), "{file}");
+                    assert!(raw.get("last_exit").is_none(), "{file}: absent, not null");
+                }
                 other => panic!("{file}: a hello with some of the v2 fields: {other:?}"),
             },
             AgentToServer::SessionEnd { reason, detail, .. } => match detail {
@@ -1056,12 +1079,17 @@ fn telemetry_v2_fixtures_cover_every_new_shape() {
                     assert!(dropped.is_empty(), "{file}: {dropped:?}");
                     assert_eq!(kept, d);
                     // A device-key refusal (spec §11) may come before any peer: its detail is the
-                    // `ended_detail` alone. Every other end says how far its peer got.
+                    // `ended_detail` alone, and so does a Windows too old for a session. The fixtures of
+                    // a PC nobody can reach name the word alone too. Every other end says how far its
+                    // peer got.
                     let key_end = afklink_protocol::KeyEndReason::ALL
                         .iter()
                         .any(|r| reason.as_deref() == Some(r.as_str()));
+                    let word = d.base.ended_detail.as_deref();
+                    let bare = [Some("windows_old"), Some("vpn"), Some("pc_network")];
+                    let no_peer = key_end || bare.contains(&word);
                     assert!(
-                        d.base.ended_detail.is_some() && (d.base.stage.is_some() || key_end),
+                        d.base.ended_detail.is_some() && (d.base.stage.is_some() || no_peer),
                         "{file}"
                     );
                     // The PC's mode rides only on an end of device keys, and is one of its words.
@@ -1110,6 +1138,9 @@ fn telemetry_v2_fixtures_cover_every_new_shape() {
                     AgentEventKind::DriverInstallFinished { .. } => "driver_install_finished",
                     AgentEventKind::PcSettingChanged { .. } => "pc_setting_changed",
                     AgentEventKind::SecureDesktopEnded { .. } => "secure_desktop_ended",
+                    AgentEventKind::PauseChanged { .. } => "pause_changed",
+                    AgentEventKind::PairingPanelClosed { .. } => "pairing_panel_closed",
+                    AgentEventKind::GameLine { .. } => "game_line",
                 });
             }
             _ => {}
@@ -1133,6 +1164,9 @@ fn telemetry_v2_fixtures_cover_every_new_shape() {
             "agent_crashed",
             "agent_started",
             "driver_install_finished",
+            "game_line",
+            "pairing_panel_closed",
+            "pause_changed",
             "pc_setting_changed",
             "secure_desktop_ended",
             "update_finished"
@@ -1141,13 +1175,15 @@ fn telemetry_v2_fixtures_cover_every_new_shape() {
     );
 }
 
-/// The beta's `agent_hello.hw`: the contract's golden hello with a fingerprint (`agent_hello_hw.json`)
-/// parses into [`afklink_protocol::AgentHw`] whole and passes the agent's own check, and a hello
+/// The beta's `agent_hello.hw`: the contract's golden hellos with a fingerprint — an older agent's
+/// (`agent_hello_hw.json`) and one with a hash per part (`agent_hello_hw_parts.json`) — parse into
+/// [`afklink_protocol::AgentHw`] whole and pass the agent's own check, and a hello
 /// without one has no `hw` key at all — a mirror that dropped the field would still round-trip that
 /// one, and an agent that sent `"hw": null` would be refused by the server's schema.
 #[test]
 fn hello_fixtures_cover_a_fingerprint_and_none() {
     let (mut with_hw, mut without) = (false, false);
+    let mut with_part_hashes = Vec::new();
     for (file, variant) in group("agent-to-server") {
         if variant.as_deref() != Some("agent_hello") {
             continue;
@@ -1167,6 +1203,8 @@ fn hello_fixtures_cover_a_fingerprint_and_none() {
                     raw["hw"],
                     "{file}: hw whole"
                 );
+                let name = file.rsplit('/').next().unwrap_or(&file).to_string();
+                with_part_hashes.push((name, hw.part_hashes.is_some()));
                 assert!(
                     (1..=afklink_protocol::AGENT_HW_PARTS).contains(&hw.parts),
                     "{file}: parts"
@@ -1181,6 +1219,15 @@ fn hello_fixtures_cover_a_fingerprint_and_none() {
     assert!(
         with_hw && without,
         "need a hello with the fingerprint and one without"
+    );
+    with_part_hashes.sort();
+    assert_eq!(
+        with_part_hashes,
+        [
+            ("agent_hello_hw.json".to_string(), false),
+            ("agent_hello_hw_parts.json".to_string(), true),
+        ],
+        "an older agent's fingerprint and one with a hash per part"
     );
 }
 
@@ -1383,6 +1430,7 @@ fn every_message_the_agent_speaks_has_a_fixture() {
         "party_ack",
         "party_state",
         "unbind",
+        "access_reset",
         "owner_request",
         "owner_request_cancel",
         "sdp",
@@ -1393,6 +1441,7 @@ fn every_message_the_agent_speaks_has_a_fixture() {
         "agent_goodbye",
         "agent_event",
         "secure_desktop_ongoing",
+        "pause_state",
     ]
     .into_iter()
     .collect();
@@ -1405,8 +1454,10 @@ fn every_message_the_agent_speaks_has_a_fixture() {
         "pair_cancelled",
         "binding_added",
         "binding_removed",
+        "guest_reasons",
         "owner_changed",
         "owner_request_state",
+        "access_reset_done",
         "party_join",
         "party_leave",
         "session_request",
@@ -1480,4 +1531,59 @@ fn input_fixtures_land_on_the_channel_the_contract_assigns() {
             "{file}: wrong channel - losing a discrete event leaves state stuck on the desktop",
         );
     }
+}
+
+/// The way to the server and the STUN answers: the contract's one word is this crate's, and the
+/// hello's flag is the literal `true`.
+#[test]
+fn the_way_and_the_stun_flag_are_the_contracts() {
+    let ready = read_fixture("server-to-agent/agent_ready_way.json");
+    assert!(matches!(
+        serde_json::from_value(ready).expect("agent_ready"),
+        ServerToAgent::AgentReady { way: Some(way), .. } if way == afklink_protocol::WAY_RU
+    ));
+    let hello = read_fixture("agent-to-server/agent_hello_stun_all.json");
+    assert!(matches!(
+        serde_json::from_value(hello).expect("agent_hello"),
+        AgentToServer::AgentHello {
+            stun_all: Some(true),
+            pc_relay: None,
+            ..
+        }
+    ));
+}
+
+/// The PC's own relay: the hello's flag, the relay itself and the summary's word.
+#[test]
+fn the_pcs_own_relay_is_the_contracts() {
+    let hello = read_fixture("agent-to-server/agent_hello_pc_relay.json");
+    assert!(matches!(
+        serde_json::from_value(hello).expect("agent_hello"),
+        AgentToServer::AgentHello {
+            pc_relay: Some(true),
+            ..
+        }
+    ));
+    let raw = read_fixture("server-to-agent/session_request_pc_relay.json");
+    let ServerToAgent::SessionRequest { pc_relay, .. } =
+        serde_json::from_value(raw.clone()).expect("session_request")
+    else {
+        panic!("a session_request");
+    };
+    let relay = pc_relay.and_then(|r| r.read()).expect("a relay that reads");
+    let said = &raw["pc_relay"];
+    assert_eq!(relay.id, said["id"]);
+    assert_eq!(serde_json::json!(relay.creds.urls), said["urls"]);
+    assert_eq!(relay.creds.username, said["username"]);
+    assert_eq!(relay.creds.credential, said["credential"]);
+    assert_eq!(relay.relay_ip.to_string(), said["relay_ip"]);
+    let stats = read_fixture("agent-to-server/session_stats_final.json");
+    assert_eq!(stats["stats"]["summary"]["pc_relay"], "tls");
+    let AgentToServer::SessionStats { stats, .. } =
+        serde_json::from_value(stats).expect("session_stats")
+    else {
+        panic!("session_stats");
+    };
+    let way = stats.summary.expect("a summary").pc_relay;
+    assert_eq!(way, Some(afklink_protocol::metrics::PcRelayWay::Tls));
 }

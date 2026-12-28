@@ -377,7 +377,7 @@ fn only_exe_path_and_class_together_fill_a_slot_and_once() {
 fn the_six_states_each_from_its_condition() {
     let none: &[GameLaunch] = &[];
     let launching = &[GameLaunch::Pending];
-    let failed = &[GameLaunch::Failed];
+    let failed = &[GameLaunch::Failed(PlaceGaveUp::Starts)];
     let table = WindowTable::new();
     look(&table, &games(), vec![]);
     assert_eq!(table.state("a1", none), Some(SlotState::Closed));
@@ -399,7 +399,10 @@ fn the_six_states_each_from_its_condition() {
         table.state("b1", &[GameLaunch::None, GameLaunch::Pending]),
         Some(SlotState::Launching)
     );
-    assert_eq!(table.state("a2", failed), Some(SlotState::Failed));
+    assert_eq!(
+        table.state("a2", failed),
+        Some(SlotState::Failed(Some(PlaceGaveUp::Starts)))
+    );
     assert_eq!(table.state("b1", failed), Some(SlotState::Closed));
 
     look(&table, &games(), vec![win(0x10, 10, 1)]);
@@ -1196,8 +1199,8 @@ fn the_launcher_opens_only_while_none_is_there_and_three_failures_stop_it() {
         Vec::<usize>::new(),
         "third failure"
     );
-    assert_eq!(table.state("a1", &[]), Some(SlotState::Failed));
-    assert_eq!(table.state("a2", &[]), Some(SlotState::Failed));
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Failed(None)));
+    assert_eq!(table.state("a2", &[]), Some(SlotState::Failed(None)));
     assert_eq!(
         ask(&table, "a2", true, at(400)).0,
         Vec::<usize>::new(),
@@ -1453,7 +1456,7 @@ fn leaving_and_returning_does_not_dodge_the_three_failures() {
             "left again"
         );
     }
-    assert_eq!(table.state("a1", &[]), Some(SlotState::Failed));
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Failed(None)));
     assert!(ask_a1(&table, true, at(300)).is_empty(), "no more openings");
 }
 
@@ -1498,7 +1501,7 @@ fn a_launcher_seen_or_the_game_coming_resets_the_failures() {
     );
     assert_eq!(ask_a1(&table, true, at(800)), vec![0]);
     assert!(ask_a1(&table, false, at(861)).is_empty());
-    assert_eq!(table.state("a1", &[]), Some(SlotState::Failed));
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Failed(None)));
 }
 
 /// While the windows cannot be read no launcher is asked for and no launcher window is named for
@@ -1538,7 +1541,7 @@ fn another_game_or_launcher_at_the_same_position_starts_clean() {
         assert_eq!(ask_a1(&table, true, at(round * 61)), vec![0]);
     }
     assert!(ask_a1(&table, true, at(183)).is_empty());
-    assert_eq!(table.state("a1", &[]), Some(SlotState::Failed));
+    assert_eq!(table.state("a1", &[]), Some(SlotState::Failed(None)));
 
     let mut other_launcher = launcher_games();
     if let Some(l) = other_launcher[0].launcher.as_mut() {
@@ -1562,4 +1565,30 @@ fn another_game_or_launcher_at_the_same_position_starts_clean() {
         Some(SlotState::Closed),
         "another game: no rest"
     );
+}
+
+/// What the game's page says of its launcher: two or more visible windows of its program and
+/// class — by the same reading that leaves the place black — and nothing for one, a hidden second
+/// one, or another program's.
+#[test]
+fn a_launcher_with_several_windows_is_told_from_one() {
+    let many = |windows: Vec<WindowInfo>| {
+        launcher_has_many(&launcher_binding(), &mut Listed::with(windows, Vec::new()))
+    };
+    let one = lwin(L, L_PID, L_TITLE);
+    let friends = lwin(0x701, L_PID, "Friends");
+    let hidden = WindowInfo {
+        visible: false,
+        ..friends.clone()
+    };
+    let other = WindowInfo {
+        exe_path: Some(Ok(r"C:\Other\other.exe".into())),
+        ..friends.clone()
+    };
+    assert_eq!(many(vec![]), Ok(false));
+    assert_eq!(many(vec![friends.clone()]), Ok(false));
+    assert_eq!(many(vec![one.clone(), hidden]), Ok(false));
+    assert_eq!(many(vec![one.clone(), other]), Ok(false));
+    assert_eq!(many(vec![one, friends]), Ok(true));
+    assert!(launcher_has_many(&launcher_binding(), &mut Listed::failing()).is_err());
 }

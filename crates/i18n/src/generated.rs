@@ -25,6 +25,8 @@ pub enum NativeText {
     DurationUnderMinute,
     /// «Доступ уже приостановлен\nНажми „Возобновить“ в окне AFKLink или в трее»
     NotifyAlreadyPaused,
+    /// «AFKLink работает в трее\nНажми на значок и выбери „Открыть окно“»
+    NotifyClosedToTray,
     /// «Браузер на {platform}»
     NotifyDeviceBrowser,
     /// «Браузер»
@@ -63,11 +65,17 @@ pub enum NativeText {
     NotifyPartyLeader,
     /// «ПК убран из пати „{party}“»
     NotifyPartyLeft,
-    /// «Доступ приостановлен\nНажми „Возобновить“ в окне AFKLink или в трее»
+    /// «Доступ приостановлен, для тебя тоже\nНажми „Возобновить“ в окне AFKLink или в трее»
     NotifyPaused,
+    /// «{user} подключается, пока ПК на паузе\n{device}»
+    NotifyPausedEntry,
+    /// «{user} подключается, пока ПК на паузе»
+    NotifyPausedEntryUnnamed,
+    /// «Доступ приостановлен\nПодключиться можно только с твоего подтверждённого устройства»
+    NotifyPausedOwner,
     /// «{user} отключается»
     NotifySessionEnded,
-    /// «{user} управляет ПК»
+    /// «{user} подключается»
     NotifySessionStarted,
     /// «AFKLink»
     NotifyTitle,
@@ -101,6 +109,8 @@ pub enum NativeText {
     TrayStatusOffline,
     /// «На паузе»
     TrayStatusPaused,
+    /// «Подключение недоступно»
+    TrayStatusUnavailable,
     /// «AFKLink»
     TrayTooltip,
 }
@@ -116,6 +126,7 @@ impl NativeText {
             Self::DurationMinutes => "duration.minutes.native",
             Self::DurationUnderMinute => "duration.underMinute.native",
             Self::NotifyAlreadyPaused => "notify.alreadyPaused.native",
+            Self::NotifyClosedToTray => "notify.closedToTray.native",
             Self::NotifyDeviceBrowser => "notify.deviceBrowser.native",
             Self::NotifyDeviceBrowserAny => "notify.deviceBrowserAny.native",
             Self::NotifyDeviceDesktop => "notify.deviceDesktop.native",
@@ -136,6 +147,9 @@ impl NativeText {
             Self::NotifyPartyLeader => "notify.partyLeader.native",
             Self::NotifyPartyLeft => "notify.partyLeft.native",
             Self::NotifyPaused => "notify.paused.native",
+            Self::NotifyPausedEntry => "notify.pausedEntry.native",
+            Self::NotifyPausedEntryUnnamed => "notify.pausedEntryUnnamed.native",
+            Self::NotifyPausedOwner => "notify.pausedOwner.native",
             Self::NotifySessionEnded => "notify.sessionEnded.native",
             Self::NotifySessionStarted => "notify.sessionStarted.native",
             Self::NotifyTitle => "notify.title.native",
@@ -154,6 +168,7 @@ impl NativeText {
             Self::TrayStatusLiveMany => "tray.statusLiveMany.native",
             Self::TrayStatusOffline => "tray.statusOffline.native",
             Self::TrayStatusPaused => "tray.statusPaused.native",
+            Self::TrayStatusUnavailable => "tray.statusUnavailable.native",
             Self::TrayTooltip => "tray.tooltip.native",
         }
     }
@@ -173,6 +188,8 @@ impl NativeText {
             (Self::DurationUnderMinute, Locale::En) => "under a minute",
             (Self::NotifyAlreadyPaused, Locale::Ru) => "Доступ уже приостановлен\nНажми «Возобновить» в окне AFKLink или в трее",
             (Self::NotifyAlreadyPaused, Locale::En) => "Access already paused\nClick “Resume” in the AFKLink window or tray",
+            (Self::NotifyClosedToTray, Locale::Ru) => "AFKLink работает в трее\nНажми на значок и выбери «Открыть окно»",
+            (Self::NotifyClosedToTray, Locale::En) => "AFKLink is still running in the tray\nClick the icon and choose “Show window”",
             (Self::NotifyDeviceBrowser, Locale::Ru) => "Браузер на {platform}",
             (Self::NotifyDeviceBrowser, Locale::En) => "Browser on {platform}",
             (Self::NotifyDeviceBrowserAny, Locale::Ru) => "Браузер",
@@ -211,12 +228,18 @@ impl NativeText {
             (Self::NotifyPartyLeader, Locale::En) => "New leader of “{party}”: {user}",
             (Self::NotifyPartyLeft, Locale::Ru) => "ПК убран из пати «{party}»",
             (Self::NotifyPartyLeft, Locale::En) => "PC removed from “{party}”",
-            (Self::NotifyPaused, Locale::Ru) => "Доступ приостановлен\nНажми «Возобновить» в окне AFKLink или в трее",
-            (Self::NotifyPaused, Locale::En) => "Access paused\nClick “Resume” in the AFKLink window or tray",
+            (Self::NotifyPaused, Locale::Ru) => "Доступ приостановлен, для тебя тоже\nНажми «Возобновить» в окне AFKLink или в трее",
+            (Self::NotifyPaused, Locale::En) => "Access paused, for you too\nClick “Resume” in the AFKLink window or tray",
+            (Self::NotifyPausedEntry, Locale::Ru) => "{user} подключается, пока ПК на паузе\n{device}",
+            (Self::NotifyPausedEntry, Locale::En) => "{user} is connecting while the PC is paused\n{device}",
+            (Self::NotifyPausedEntryUnnamed, Locale::Ru) => "{user} подключается, пока ПК на паузе",
+            (Self::NotifyPausedEntryUnnamed, Locale::En) => "{user} is connecting while the PC is paused",
+            (Self::NotifyPausedOwner, Locale::Ru) => "Доступ приостановлен\nПодключиться можно только с твоего подтверждённого устройства",
+            (Self::NotifyPausedOwner, Locale::En) => "Access paused\nYou can only connect from a confirmed device of yours",
             (Self::NotifySessionEnded, Locale::Ru) => "{user} отключается",
             (Self::NotifySessionEnded, Locale::En) => "{user} disconnected",
-            (Self::NotifySessionStarted, Locale::Ru) => "{user} управляет ПК",
-            (Self::NotifySessionStarted, Locale::En) => "{user} is controlling this PC",
+            (Self::NotifySessionStarted, Locale::Ru) => "{user} подключается",
+            (Self::NotifySessionStarted, Locale::En) => "{user} connected",
             (Self::NotifyTitle, Locale::Ru) => "AFKLink",
             (Self::NotifyTitle, Locale::En) => "AFKLink",
             (Self::NotifyUpdateRolledBack, Locale::Ru) => "Не удалось обновить до {version}",
@@ -249,6 +272,8 @@ impl NativeText {
             (Self::TrayStatusOffline, Locale::En) => "Offline",
             (Self::TrayStatusPaused, Locale::Ru) => "На паузе",
             (Self::TrayStatusPaused, Locale::En) => "Paused",
+            (Self::TrayStatusUnavailable, Locale::Ru) => "Подключение недоступно",
+            (Self::TrayStatusUnavailable, Locale::En) => "Connection unavailable",
             (Self::TrayTooltip, Locale::Ru) => "AFKLink",
             (Self::TrayTooltip, Locale::En) => "AFKLink",
         }
@@ -257,13 +282,14 @@ impl NativeText {
 
 /// Every native string, for tests that walk the set.
 #[rustfmt::skip]
-pub const ALL_NATIVE_TEXT: [NativeText; 45] = [
+pub const ALL_NATIVE_TEXT: [NativeText; 50] = [
     NativeText::DialogGameLaunchFilter,
     NativeText::DialogGameLaunchTitle,
     NativeText::DurationHours,
     NativeText::DurationMinutes,
     NativeText::DurationUnderMinute,
     NativeText::NotifyAlreadyPaused,
+    NativeText::NotifyClosedToTray,
     NativeText::NotifyDeviceBrowser,
     NativeText::NotifyDeviceBrowserAny,
     NativeText::NotifyDeviceDesktop,
@@ -284,6 +310,9 @@ pub const ALL_NATIVE_TEXT: [NativeText; 45] = [
     NativeText::NotifyPartyLeader,
     NativeText::NotifyPartyLeft,
     NativeText::NotifyPaused,
+    NativeText::NotifyPausedEntry,
+    NativeText::NotifyPausedEntryUnnamed,
+    NativeText::NotifyPausedOwner,
     NativeText::NotifySessionEnded,
     NativeText::NotifySessionStarted,
     NativeText::NotifyTitle,
@@ -302,6 +331,7 @@ pub const ALL_NATIVE_TEXT: [NativeText; 45] = [
     NativeText::TrayStatusLiveMany,
     NativeText::TrayStatusOffline,
     NativeText::TrayStatusPaused,
+    NativeText::TrayStatusUnavailable,
     NativeText::TrayTooltip,
 ];
 
@@ -313,6 +343,7 @@ pub const KEY_DURATION_HOURS: &str = "duration.hours.native";
 pub const KEY_DURATION_MINUTES: &str = "duration.minutes.native";
 pub const KEY_DURATION_UNDER_MINUTE: &str = "duration.underMinute.native";
 pub const KEY_NOTIFY_ALREADY_PAUSED: &str = "notify.alreadyPaused.native";
+pub const KEY_NOTIFY_CLOSED_TO_TRAY: &str = "notify.closedToTray.native";
 pub const KEY_NOTIFY_DEVICE_BROWSER: &str = "notify.deviceBrowser.native";
 pub const KEY_NOTIFY_DEVICE_BROWSER_ANY: &str = "notify.deviceBrowserAny.native";
 pub const KEY_NOTIFY_DEVICE_DESKTOP: &str = "notify.deviceDesktop.native";
@@ -333,6 +364,9 @@ pub const KEY_NOTIFY_PARTY_GUEST: &str = "notify.partyGuest.native";
 pub const KEY_NOTIFY_PARTY_LEADER: &str = "notify.partyLeader.native";
 pub const KEY_NOTIFY_PARTY_LEFT: &str = "notify.partyLeft.native";
 pub const KEY_NOTIFY_PAUSED: &str = "notify.paused.native";
+pub const KEY_NOTIFY_PAUSED_ENTRY: &str = "notify.pausedEntry.native";
+pub const KEY_NOTIFY_PAUSED_ENTRY_UNNAMED: &str = "notify.pausedEntryUnnamed.native";
+pub const KEY_NOTIFY_PAUSED_OWNER: &str = "notify.pausedOwner.native";
 pub const KEY_NOTIFY_SESSION_ENDED: &str = "notify.sessionEnded.native";
 pub const KEY_NOTIFY_SESSION_STARTED: &str = "notify.sessionStarted.native";
 pub const KEY_NOTIFY_TITLE: &str = "notify.title.native";
@@ -351,4 +385,5 @@ pub const KEY_TRAY_STATUS_LIVE: &str = "tray.statusLive.native";
 pub const KEY_TRAY_STATUS_LIVE_MANY: &str = "tray.statusLiveMany.native";
 pub const KEY_TRAY_STATUS_OFFLINE: &str = "tray.statusOffline.native";
 pub const KEY_TRAY_STATUS_PAUSED: &str = "tray.statusPaused.native";
+pub const KEY_TRAY_STATUS_UNAVAILABLE: &str = "tray.statusUnavailable.native";
 pub const KEY_TRAY_TOOLTIP: &str = "tray.tooltip.native";

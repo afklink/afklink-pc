@@ -132,6 +132,11 @@ pub struct GameHeartbeat {
     /// ignores it. Set only through [`Self::with_launching`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub launching: bool,
+    /// The PC's list of games is read and empty: there is no game to start. Only with `absent`; a
+    /// list that cannot be read does not say it. Absent (false) otherwise, and from older agents.
+    /// Set only through [`Self::with_no_game`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_game: bool,
 }
 
 impl GameHeartbeat {
@@ -143,6 +148,15 @@ impl GameHeartbeat {
             w: size.map(|(w, _)| w),
             h: size.map(|(_, h)| h),
             launching: false,
+            no_game: false,
+        }
+    }
+
+    /// `no_game` as the PC's settings say it, kept only while the window is `absent`.
+    pub fn with_no_game(self, no_game: bool) -> Self {
+        Self {
+            no_game: no_game && self.state == GameWindowState::Absent,
+            ..self
         }
     }
 
@@ -243,6 +257,10 @@ pub struct Heartbeat {
     /// id. Only with `pl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ps: Option<crate::places::PlaceStates>,
+    /// Why the PC gave up launching the active place's game (`hb.gave_up`): only while that place
+    /// is `failed` in `ps` under the rule `launch`, and only with `pl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gave_up: Option<crate::places::PlaceGaveUp>,
     /// Why the active window gets no input (`hb.input_held`): this agent sends `behind` only, with
     /// `pl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,7 +339,26 @@ mod tests {
             secure_desktop: None,
             pl: None,
             ps: None,
+            gave_up: None,
             input_held: None,
+        }
+    }
+
+    /// «No game» is said only of a window that is `absent`, and is not on the wire otherwise.
+    #[test]
+    fn no_game_is_kept_only_while_the_window_is_absent() {
+        for state in [
+            GameWindowState::Absent,
+            GameWindowState::Starting,
+            GameWindowState::Minimized,
+            GameWindowState::Shown,
+        ] {
+            let absent = state == GameWindowState::Absent;
+            let beat = |no_game| GameHeartbeat::new(state, None).with_no_game(no_game);
+            assert_eq!(beat(true).no_game, absent, "{state:?}");
+            assert!(!beat(false).no_game);
+            let json = serde_json::to_string(&beat(true)).unwrap();
+            assert_eq!(json.contains("no_game"), absent, "{json}");
         }
     }
 

@@ -72,9 +72,9 @@
 //! read from the config (its own mutex) before it is taken. The current kind is published on a
 //! `tokio::sync::watch` channel, which the heartbeat tasks and the encode thread read without
 //! touching the mutex. A Windows call that never returns stops only the watcher: the last published
-//! kind stands, and nothing else waits for it — but [`ordinary`], which a still asks, refuses once
-//! the watcher's last look is older than [`ANSWERS_WITHIN`]. That look has a leaf mutex of its own,
-//! held to copy it.
+//! kind stands, and nothing else waits for it — but [`ordinary`], which a still and the display ask,
+//! refuses once the watcher's last look is older than its caller allows ([`ANSWERS_WITHIN`] for a
+//! still). That look has a leaf mutex of its own, held to copy it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -101,7 +101,8 @@ pub const RECLASSIFY_EVERY: Duration = Duration::from_secs(2);
 /// [`SECURE_DESKTOP_ONGOING_AFTER_MS`] as a duration.
 pub const ONGOING_AFTER: Duration = Duration::from_millis(SECURE_DESKTOP_ONGOING_AFTER_MS);
 
-/// A watcher whose last look is older than this (four looks) does not answer ([`ordinary`]).
+/// For a still, a watcher whose last look is older than this (four looks) does not answer
+/// ([`ordinary`]). A longer time between two looks is said in the log.
 pub const ANSWERS_WITHIN: Duration = Duration::from_secs(1);
 
 /* --- the pure part ---------------------------------------------------------------------------- */
@@ -525,14 +526,18 @@ pub fn view() -> View {
 
 /// Whether the PC's input is on the ordinary desktop at `now`, by a watcher that answers; else why
 /// not. Unlike [`view`], it does not take silence for the ordinary desktop: no watcher, one that
-/// has not looked yet, and one whose last look is older than [`ANSWERS_WITHIN`] are refusals.
-pub fn ordinary(state: Option<&Arc<SecureDesktop>>, now: Instant) -> Result<(), &'static str> {
+/// has not looked yet, and one whose last look is older than `within` are refusals.
+pub fn ordinary(
+    state: Option<&Arc<SecureDesktop>>,
+    now: Instant,
+    within: Duration,
+) -> Result<(), &'static str> {
     let Some(state) = state else {
         return Err("no secure-desktop watcher runs");
     };
     match *lock(&state.looked) {
         None => Err("the secure-desktop watcher has not looked yet"),
-        Some((at, _)) if now.saturating_duration_since(at) > ANSWERS_WITHIN => {
+        Some((at, _)) if now.saturating_duration_since(at) > within => {
             Err("the secure-desktop watcher does not answer")
         }
         Some((_, false)) => Err("the input is on a secure desktop"),
@@ -636,6 +641,7 @@ fn watch_loop(state: &SecureDesktop, mut probe: Box<dyn Probe>, every: Duration)
     // The last kind told from the processes, when, and what decided it.
     let mut told: Option<(Instant, SecureDesktopKind, String)> = None;
     let mut warned: Vec<&'static str> = Vec::new();
+    let mut looked: Option<Instant> = None;
     while !state.stop.load(Ordering::SeqCst) {
         let began = Instant::now();
         let look = probe.desktop();
@@ -683,7 +689,13 @@ fn watch_loop(state: &SecureDesktop, mut probe: Box<dyn Probe>, every: Duration)
             );
             last = Some(seen.clone());
         }
-        state.observe(Instant::now(), crate::agent_events::now_ms(), seen.0);
+        let now = Instant::now();
+        let gap = looked.replace(now).map(|at| now.duration_since(at));
+        if let Some(gap) = gap.filter(|gap| *gap > ANSWERS_WITHIN) {
+            let gap_ms = ms(gap);
+            tracing::debug!(gap_ms, "secure desktop watch: no look for a while");
+        }
+        state.observe(now, crate::agent_events::now_ms(), seen.0);
         std::thread::sleep(every);
     }
     tracing::debug!("secure desktop watch stopped");
@@ -755,18 +767,30 @@ mod tests {
     #[test]
     fn the_ordinary_desktop_is_only_a_live_watchers_word() {
         let c = Clock::new();
-        assert!(ordinary(None, c.at(0)).is_err(), "no watcher");
+        assert!(
+            ordinary(None, c.at(0), ANSWERS_WITHIN).is_err(),
+            "no watcher"
+        );
         let state = SecureDesktop::new(|| false);
-        assert!(ordinary(Some(&state), c.at(0)).is_err(), "no look yet");
+        assert!(
+            ordinary(Some(&state), c.at(0), ANSWERS_WITHIN).is_err(),
+            "no look yet"
+        );
         state.observe(c.at(0), T0_MS, None);
-        assert_eq!(ordinary(Some(&state), c.at(1_000)), Ok(()));
-        assert!(ordinary(Some(&state), c.at(1_001)).is_err(), "silent");
+        assert_eq!(ordinary(Some(&state), c.at(1_000), ANSWERS_WITHIN), Ok(()));
+        assert!(
+            ordinary(Some(&state), c.at(1_001), ANSWERS_WITHIN).is_err(),
+            "silent"
+        );
         for kind in [Uac, Lock, Other] {
             state.observe(c.at(2_000), T0_MS + 2_000, Some(kind));
-            assert!(ordinary(Some(&state), c.at(2_000)).is_err(), "{kind:?}");
+            assert!(
+                ordinary(Some(&state), c.at(2_000), ANSWERS_WITHIN).is_err(),
+                "{kind:?}"
+            );
         }
         state.observe(c.at(2_250), T0_MS + 2_250, None);
-        assert_eq!(ordinary(Some(&state), c.at(2_250)), Ok(()));
+        assert_eq!(ordinary(Some(&state), c.at(2_250), ANSWERS_WITHIN), Ok(()));
     }
 
     /// The processes are looked at on leaving the ordinary desktop and every two seconds while it

@@ -11,8 +11,10 @@ import {
   type Asking,
   commandFor,
   failurePlan,
+  leaveNamed,
   partyName,
   questionHold,
+  removePersonNote,
   sourceText,
   untrustLines,
 } from "../src/components/TrustedDevices";
@@ -23,11 +25,15 @@ import {
   cardsOf,
   delegationLine,
   devicesParty,
+  journalRevokeKey,
+  leaveNotes,
   leaveOffered,
+  onlyPartyHolds,
   partyCards,
   partyQuestionGone,
+  revokeKey,
   revokeNotes,
-  revokeStaysLine,
+  revokeStays,
   waitsForLeader,
 } from "../src/lib/party";
 import type {
@@ -62,6 +68,7 @@ function device(key: string, partyId: string | null): TrustedDeviceDto {
     role: "guest",
     source: partyId ? "party" : "pairing",
     party_id: partyId,
+    through_party: partyId !== null,
     by: null,
     by_key_id: null,
     unconfirmed: false,
@@ -232,52 +239,101 @@ describe("the party cards", () => {
   });
 });
 
-describe("«Отвязать?» of a person a party also holds here", () => {
-  const cards = partyCards(list(), bindings()).map((c) => c.party);
+describe("«Убрать доступ?» of a guest a party also holds here", () => {
+  const user = "Петя";
+  const one = ru("app.revokePartyStaysOne", { user, party: "Орлы" });
+  /** The list with the devices of 9 as given. */
+  const with9 = (devices: TrustedDeviceDto[], over: Partial<TrustedDto> = {}) =>
+    list({ people: [person(9, devices)], ...over });
+  const paired = device("petya2", null);
+  const eagles = device("petya1", EAGLES);
+  const stays = (t: TrustedDto | null, over: Partial<BindingDto> = { parties: [EAGLES] }) =>
+    revokeStays(ru, t, binding(9, over), user);
 
-  test("one party: the One line with the person and the party", () => {
-    expect(revokeStaysLine(ru, cards, [EAGLES], "Петя")).toBe(
-      "Петя останется гостем через пати «Орлы». Убрать человека из пати может её лидер",
-    );
-    expect(revokeStaysLine(en, cards, [NIGHT], "Petya")).toBe(
-      en("app.revokePartyStaysOne", { user: "Petya", party: "Ночные" }),
-    );
+  test("what stays: the one party by its name, several by their count", () => {
+    expect(one).toBe("Петя потеряет личный доступ, но останется гостем через пати «Орлы»");
+    expect(stays(with9([]))).toEqual([one]);
+    expect(stays(with9([]), { parties: [EAGLES, NIGHT] })).toEqual([
+      "Петя потеряет личный доступ, но останется гостем через 2\u00a0пати",
+    ]);
   });
 
-  test("two parties: the Many line with the person", () => {
-    expect(revokeStaysLine(ru, cards, [EAGLES, NIGHT], "Петя")).toBe(
-      "Петя останется гостем через пати. Убрать человека из пати могут их лидеры",
-    );
+  test("one party the list does not name: the line without a name", () => {
+    const line = "Петя потеряет личный доступ, но останется гостем через пати";
+    const unnamed = with9([paired], { parties: [] });
+    // No leader of a party this PC is not in lets a device in here.
+    expect(stays(unnamed)).toEqual([
+      line,
+      "Устройства, которые добавили не через пати, удалятся из списка. Вернуть их сможешь только ты",
+    ]);
+    expect(stays(null)).toEqual([line]);
   });
 
-  test("no parties, or only ones without a card here: no line", () => {
-    expect(revokeStaysLine(ru, cards, undefined, "Петя")).toBe(null);
-    expect(revokeStaysLine(ru, cards, [], "Петя")).toBe(null);
-    const stale = `${"C".repeat(21)}A`;
-    expect(revokeStaysLine(ru, cards, [stale], "Петя")).toBe(null);
-    // A stale mark beside a real one counts the real one alone.
-    expect(revokeStaysLine(ru, cards, [stale, EAGLES], "Петя")).toBe(
-      ru("app.revokePartyStaysOne", { user: "Петя", party: "Орлы" }),
-    );
+  test("one of several parties here is enough for its leader to bring a device back", () => {
+    const night = with9([paired], { parties: [party(NIGHT, "Ночные", 8)] });
+    const many = ru("app.revokePartyStaysMany", { user, count: 2 });
+    expect(stays(night, { parties: [EAGLES, NIGHT] })).toEqual([many, ru("app.revokeDevicesNote")]);
+    const none = with9([paired], { parties: [] });
+    expect(stays(none, { parties: [EAGLES, NIGHT] })).toEqual([
+      many,
+      ru("app.revokeDevicesNoteAgain"),
+    ]);
   });
 
-  test("«Журнал»: the same line from the list's parties and the entry's binding", () => {
-    // What JournalScreen passes: `TrustedDto.parties`, the binding's parties, the entry's name.
-    const here = list().parties ?? [];
-    const konst = binding(9, { parties: [EAGLES] });
-    expect(revokeStaysLine(ru, here, konst.parties, "Константин")).toBe(
-      "Константин останется гостем через пати «Орлы». Убрать человека из пати может её лидер",
-    );
-    // An agent whose list says no parties (an older one, a damaged list): no line.
-    expect(revokeStaysLine(ru, [], konst.parties, "Константин")).toBe(null);
+  test("nobody else has lines: no party, the owner, a role not known", () => {
+    expect(stays(with9([paired]), {})).toEqual([]);
+    // A device a leader once let in goes with the access too: nothing here says one stays.
+    expect(stays(with9([eagles, paired]), {})).toEqual([]);
+    expect(stays(with9([paired]), { parties: [] })).toEqual([]);
+    expect(stays(with9([paired]), { role: "owner", parties: [EAGLES] })).toEqual([]);
+    expect(stays(with9([paired]), { role: null, parties: [EAGLES] })).toEqual([]);
+    expect(revokeStays(ru, list(), null, user)).toEqual([]);
   });
 
-  test("the lines over the buttons: the owner's note as before, the party line after it", () => {
-    expect(revokeNotes(ru, true, null)).toEqual(["Владельцу придёт запрос в Telegram"]);
-    expect(revokeNotes(ru, false, null)).toEqual([]);
-    const stays = revokeStaysLine(ru, cards, [EAGLES], "Петя");
-    expect(revokeNotes(ru, false, stays)).toEqual([stays]);
-    expect(revokeNotes(ru, true, stays)).toEqual([ru("app.unbindOwnerNote"), stays]);
+  test("the devices that go: only ones not through a party, in both modes", () => {
+    const note = ru("app.revokeDevicesNote");
+    expect(stays(with9([eagles, paired]))).toEqual([one, note]);
+    expect(stays(with9([eagles]))).toEqual([one]);
+    // A device a party's device brought in is a party's too.
+    expect(stays(with9([eagles, { ...paired, through_party: true }]))).toEqual([one]);
+    expect(stays(with9([eagles, paired], { trusted_mode: false }))).toEqual([one, note]);
+    // An older agent does not say.
+    const { through_party: _unsaid, ...older } = paired;
+    expect(stays(with9([older]))).toEqual([one]);
+  });
+
+  test("the session ends only from a device that goes; with the mode off they may come back", () => {
+    const live = { ...paired, in_session: true };
+    const note = ru("app.revokeDevicesNote");
+    expect(stays(with9([live]))).toEqual([one, note, "Сеанс прервётся сразу"]);
+    expect(stays(with9([live], { trusted_mode: false }))).toEqual([
+      one,
+      note,
+      "Сеанс прервётся, но подключиться снова можно будет сразу",
+    ]);
+    expect(stays(with9([{ ...eagles, in_session: true }, paired]))).toEqual([one, note]);
+  });
+
+  test("the button: «Убрать доступ» on every guest, «Отвязать» on the owner and an unknown role", () => {
+    const words = (over: Partial<BindingDto>) => ru(revokeKey(binding(9, over)));
+    expect(words({ role: "guest", parties: [] })).toBe("Убрать доступ");
+    expect(words({ role: "guest", parties: [EAGLES] })).toBe("Убрать доступ");
+    expect(words({ role: "owner", parties: [] })).toBe("Отвязать");
+    // A server older than roles.
+    expect(words({ role: null })).toBe("Отвязать");
+  });
+
+  test("«Журнал»: no button on a guest only through a party", () => {
+    expect(journalRevokeKey(binding(7, { via: "party", parties: [EAGLES] }))).toBe(null);
+    expect(journalRevokeKey(binding(9, { parties: [EAGLES] }))).toBe("app.removeAccess");
+    expect(journalRevokeKey(binding(1, { role: "owner" }))).toBe("app.revokeAccess");
+  });
+
+  test("the lines over the buttons: the owner's note, then what stays", () => {
+    expect(revokeNotes(ru, true, [])).toEqual(["Владельцу придёт запрос в Telegram"]);
+    expect(revokeNotes(ru, false, [])).toEqual([]);
+    expect(revokeNotes(ru, false, [one])).toEqual([one]);
+    expect(revokeNotes(ru, true, [one])).toEqual([ru("app.unbindOwnerNote"), one]);
   });
 });
 
@@ -298,6 +354,22 @@ describe("«Убрать ПК из пати»: an organ of trust", () => {
     expect(questionHold(asking, list())).toBe(null);
   });
 
+  test("the note on devices: someone with personal access has one that goes, the mode on", () => {
+    const base = ru("app.partyLeaveNote");
+    const both = [base, ru("app.partyLeaveDevicesNote")];
+    // 9 has a personal reason and a device of «Орлы»; nobody with one has a device of «Ночные».
+    expect(leaveNotes(ru, list(), bindings(), EAGLES)).toEqual(both);
+    expect(leaveNotes(ru, list(), bindings(), NIGHT)).toEqual([base]);
+    expect(leaveNotes(ru, list({ trusted_mode: false }), bindings(), EAGLES)).toEqual([base]);
+    // The device of «Орлы» brought in his other one; the first is gone from the list or not.
+    const first = device("petya1", EAGLES);
+    const second = { ...device("petya2", null), through_party: true, by_key_id: first.key_id };
+    const devices = (d: TrustedDeviceDto[]) => list({ people: [person(9, d)] });
+    expect(leaveNotes(ru, devices([first, second]), bindings(), NIGHT)).toEqual([base]);
+    expect(leaveNotes(ru, devices([second]), bindings(), EAGLES)).toEqual(both);
+    expect(leaveNotes(ru, devices([device("petya3", null)]), bindings(), EAGLES)).toEqual([base]);
+  });
+
   test("the question closes once its party is gone from the list", () => {
     expect(partyQuestionGone(list(), EAGLES)).toBe(false);
     expect(partyQuestionGone(list({ parties: [party(NIGHT, "Ночные", 8)] }), EAGLES)).toBe(true);
@@ -313,7 +385,7 @@ describe("«Убрать ПК из пати»: an organ of trust", () => {
     expect(failurePlan("not_found").question).toBe("close");
     expect(failurePlan("damaged").question).toBe("close");
     expect(ru("app.trustedBusySession")).toBe(
-      "Сейчас идёт сеанс. Попробуй ещё раз, когда он закончится",
+      "Сейчас идёт сеанс. Дождись конца или вернись и нажми «Прервать сеанс»",
     );
   });
 });
@@ -332,7 +404,7 @@ describe("a party's device and the journal", () => {
     const lekha = t.people.find((p) => p.telegram_user_id === 7)?.devices ?? [];
     const [d] = lekha;
     if (d === undefined) throw new Error("a device");
-    const who = { userId: 7, user: "Лёха", unbind: false };
+    const who = { userId: 7, user: "Лёха", unbind: null };
     expect(untrustLines(ru, "ru", t, who, d).lines).toEqual([
       ru("app.trustedUntrustNoteParty", {
         user: "Лёха",
@@ -341,22 +413,68 @@ describe("a party's device and the journal", () => {
       }),
     ]);
     expect(untrustLines(ru, "ru", t, who, d).lines[0]).toContain('«Убрать ПК из пати "Орлы"»');
+    // One party: its card's button carries no name, and the note quotes it so.
+    const one = list({ parties: [party(EAGLES, "Орлы", 7)] });
+    expect([leaveNamed(t), leaveNamed(one), leaveNamed(null)]).toEqual([true, false, false]);
+    expect(untrustLines(ru, "ru", one, who, d).lines[0]).toContain(`«${ru("app.partyLeave")}»`);
+    expect(untrustLines(en, "en", one, who, d).lines[0]).toContain(`“${en("app.partyLeave")}”`);
     // A device of his own: the guest's note, as before.
     const own = t.people.find((p) => p.telegram_user_id === 9)?.devices[1];
     if (own === undefined) throw new Error("his own device");
-    expect(untrustLines(ru, "ru", t, { userId: 9, user: "Петя", unbind: true }, own).lines).toEqual(
-      [
-        ru("app.trustedUntrustNote", { user: "Петя", device: "Telegram на iPhone" }),
-        ru("app.trustedUntrustCutOff"),
-      ],
+    expect(
+      untrustLines(ru, "ru", t, { userId: 9, user: "Петя", unbind: "app.revokeAccess" }, own).lines,
+    ).toEqual([
+      ru("app.trustedUntrustNote", { user: "Петя", device: "Telegram на iPhone" }),
+      ru("app.trustedUntrustCutOff"),
+    ]);
+    // «Удалить все устройства»: the party their devices came by, or that holds them; or none.
+    expect(devicesParty(t, lekha, null)?.party).toBe("Орлы");
+    expect(devicesParty(t, [own], binding(9, { parties: [NIGHT] }))?.party).toBe("Ночные");
+    expect(devicesParty(t, [own], binding(9))).toBe(null);
+  });
+
+  test("«Убрать ПК из пати» is named only when that party is all that lets them in", () => {
+    const alone = binding(7, { via: "party", parties: [EAGLES] });
+    expect(onlyPartyHolds(alone, EAGLES)).toBe(true);
+    expect(onlyPartyHolds(null, EAGLES)).toBe(true);
+    const two = binding(7, { via: "party", parties: [EAGLES, NIGHT] });
+    const personal = binding(7, { parties: [EAGLES] });
+    expect(onlyPartyHolds(two, EAGLES)).toBe(false);
+    expect(onlyPartyHolds(personal, EAGLES)).toBe(false);
+
+    const d = device("lekha1", EAGLES);
+    const said = (b: BindingDto) =>
+      untrustLines(ru, "ru", list(), { userId: 7, user: "Лёха", unbind: null, binding: b }, d)
+        .lines;
+    expect(said(alone)[0]).toContain("Убрать ПК из пати");
+    for (const b of [two, personal]) {
+      expect(said(b)).toEqual([
+        "Лёха больше не подключится с «Telegram на iPhone», даже через пати",
+      ]);
+    }
+  });
+
+  test("«Удалить все устройства?» by the mode and by what else lets them in", () => {
+    const ask = (name: string | null, partyOnly: boolean, mode: boolean, named = true) =>
+      removePersonNote(
+        ru,
+        { kind: "person", userId: 7, user: "Лёха", count: 2, party: name, partyOnly },
+        mode,
+        named,
+      );
+    const values = { user: "Лёха", party: "Орлы" };
+    // One party: the button without its name, as the card draws it.
+    for (const mode of [true, false]) {
+      expect(ask("Орлы", true, mode, false)).toContain(`«${ru("app.partyLeave")}»`);
+    }
+    expect(ask("Орлы", true, true)).toBe(ru("app.trustedRemovePersonNoteParty", values));
+    expect(ask("Орлы", false, true)).toBe(ru("app.trustedRemovePersonNotePartyShort", values));
+    expect(ask("Орлы", true, false)).toBe(ru("app.trustedRemovePersonNotePartyObserve", values));
+    expect(ask("Орлы", false, false)).toBe(
+      ru("app.trustedRemovePersonNotePartyObserveShort", values),
     );
-    // «Удалить все устройства»: the party their devices came by, or none.
-    expect(devicesParty(t, lekha)).toBe("Орлы");
-    expect(devicesParty(t, t.people.find((p) => p.telegram_user_id === 1)?.devices ?? [])).toBe(
-      null,
-    );
-    expect(ru("app.trustedRemovePersonNoteParty", { user: "Лёха", party: "Орлы" })).toContain(
-      "через пати они не вернутся",
+    expect(ask(null, false, true)).toBe(
+      ru("app.trustedRemovePersonNote", { user: "Лёха", count: 2 }),
     );
   });
 

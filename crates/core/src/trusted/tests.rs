@@ -711,16 +711,21 @@ async fn a_reset_empties_a_corrupt_list() {
     assert!(!view.trusted_mode, "the switch stays off");
 }
 
-/// A guest unbound at the PC loses their keys (origin pc, journaled); a person whose keys
-/// include an owner's keeps them; unknown people and no list change nothing.
+/// A guest unbound at the PC loses their keys (origin server, journaled); an owner's keys stay; a
+/// person with no key here still gets the grant token replaced; no list changes nothing.
 #[tokio::test]
 async fn untrusting_a_guest_removes_their_keys_but_never_an_owners() {
     let (dir, owner, guest, _) = seeded();
     let mut l = Loop::open(dir);
-    l.trusted.untrust_guest(1, 0);
-    assert!(!l.trusted.busy(), "the owner's keys stay");
+    let token = current(l.trusted.store().unwrap());
     l.trusted.untrust_guest(42, 0);
-    assert!(!l.trusted.busy(), "nobody's keys");
+    l.settle().await;
+    assert_ne!(
+        current(&TrustStore::open_in(&l.dir.0)),
+        token,
+        "nobody's keys: the token all the same"
+    );
+    assert!(l.kinds().is_empty());
     l.trusted.untrust_guest(5, 0);
     assert!(matches!(
         l.trusted.store().unwrap().lookup(guest.key_id()),
@@ -729,7 +734,7 @@ async fn untrusting_a_guest_removes_their_keys_but_never_an_owners() {
     l.settle().await;
     let store = l.trusted.store().unwrap();
     match store.lookup(guest.key_id()) {
-        Lookup::Removed(t) => assert_eq!(t.origin.as_str(), "pc"),
+        Lookup::Removed(t) => assert_eq!(t.origin.as_str(), "server"),
         other => panic!("not removed: {other:?}"),
     }
     assert!(matches!(store.lookup(owner.key_id()), Lookup::Active(_)));
@@ -1283,8 +1288,8 @@ async fn settle_never_active(l: &mut Loop, k: &ViewerKey) {
 }
 
 /// `binding_removed` builds the whole removal in memory — the person's guest keys denied, the
-/// token replaced — and writes it once: one write in all; journaled once. «Удалить» of the
-/// person at the PC (`pc`) the same.
+/// token replaced — and writes it once: one write in all; journaled once. «Убрать доступ» at the
+/// PC (`pc`) the same, with the same origin.
 #[tokio::test]
 async fn a_binding_removed_writes_the_keys_and_the_token_in_one_snapshot() {
     for (by, name) in [(Removal::Server, "server"), (Removal::Pc, "pc")] {
@@ -1304,7 +1309,7 @@ async fn a_binding_removed_writes_the_keys_and_the_token_in_one_snapshot() {
         }
         assert_eq!(writes, 1, "{name}: one snapshot");
         let disk = TrustStore::open_in(&l.dir.0);
-        assert_eq!(origin_of(&disk, &guest), name);
+        assert_eq!(origin_of(&disk, &guest), "server", "{name}");
         assert_ne!(current(&disk), token, "{name}: the token replaced");
         assert_eq!(l.kinds(), [Kind::DeviceUntrusted], "{name}");
     }
@@ -1312,8 +1317,7 @@ async fn a_binding_removed_writes_the_keys_and_the_token_in_one_snapshot() {
 
 /// Item 5: a flood of `BindingRemoved` while an admission's write is in flight keeps the queue
 /// bounded: people with no key queue nothing; the same guest again joins the removal already
-/// waiting, and the PC's unbind makes it the PC's in the store's carry (only «Разрешить» lifts
-/// it); the waiting op needs no origin of its own.
+/// waiting, the PC's unbind too; the waiting op needs no origin of its own.
 #[tokio::test]
 async fn a_flood_of_unbinds_during_a_write_keeps_the_queue_bounded() {
     use crate::admission::{AdmitOp, StoreOp};
@@ -1338,17 +1342,13 @@ async fn a_flood_of_unbinds_during_a_write_keeps_the_queue_bounded() {
     ));
     assert_eq!(
         l.trusted.store().unwrap().removal_decided(guest.key_id()),
-        Some("pc"),
-        "the carry is the PC's"
+        Some("server"),
+        "a leader's fresh grant may return it"
     );
     l.release();
     l.release();
     l.settle().await;
-    assert_eq!(
-        origin_of(l.trusted.store().unwrap(), &guest),
-        "pc",
-        "the PC's origin"
-    );
+    assert_eq!(origin_of(l.trusted.store().unwrap(), &guest), "server");
 }
 
 /// Item 4, on the list (§10.2): another device's attempt is the list's — a fresh process (a
@@ -2184,11 +2184,11 @@ fn current(store: &TrustStore) -> GrantToken {
 }
 
 /// «Удалить человека» for guest 5 (an active key G, a key G2 the server removed): the press
-/// decides at once — G denied, the token replaced; G2 stays `server` (a walk changes no
-/// tombstone) — while its write FAILS (injected)
+/// decides at once — G denied, G2 `pc` from now on, the token replaced — while its write FAILS
+/// (injected)
 /// and parks: nothing of it is on disk. The next write that lands — an unrelated mode switch —
 /// carries the keys; the parked retry then finds nothing left and writes and journals nothing
-/// (G journaled once, with the write that took it). A fresh process reads G `pc`, G2 `server`; a later
+/// (G journaled once, with the write that took it). A fresh process reads both `pc`; a later
 /// grant for 5 over the current token passes, one over the old token is `grant_stale`; an
 /// unconfirmed add of G is refused, a confirmed pairing at the PC brings G back.
 #[tokio::test]
@@ -2214,7 +2214,7 @@ async fn a_person_removed_at_the_pc_is_carried_by_the_next_write() {
             store.lookup(guest.key_id()),
             Lookup::PendingRemoval(_)
         ));
-        assert_eq!(origin_of(store, &g2), "server");
+        assert_eq!(origin_of(store, &g2), "pc", "theirs: the PC's at the press");
     }
     l.settle().await;
     assert_eq!(answered(&mut remove), Some(Err(TrustedError::WriteFailed)));
@@ -2229,7 +2229,7 @@ async fn a_person_removed_at_the_pc_is_carried_by_the_next_write() {
             store.lookup(guest.key_id()),
             Lookup::PendingRemoval(_)
         ));
-        assert_eq!(origin_of(store, &g2), "server");
+        assert_eq!(origin_of(store, &g2), "pc");
     }
     assert!(
         l.kinds().is_empty(),
@@ -2249,7 +2249,7 @@ async fn a_person_removed_at_the_pc_is_carried_by_the_next_write() {
     {
         let carried = TrustStore::open_in(&l.dir.0);
         assert_eq!(origin_of(&carried, &guest), "pc");
-        assert_eq!(origin_of(&carried, &g2), "server");
+        assert_eq!(origin_of(&carried, &g2), "pc");
     }
     l.settle().await;
     assert!(l.trusted.parked.is_empty(), "the parked retry ran");
@@ -2263,7 +2263,7 @@ async fn a_person_removed_at_the_pc_is_carried_by_the_next_write() {
     );
     let fresh = TrustStore::open_in(&l.dir.0);
     assert_eq!(origin_of(&fresh, &guest), "pc");
-    assert_eq!(origin_of(&fresh, &g2), "server");
+    assert_eq!(origin_of(&fresh, &g2), "pc");
     assert!(fresh.switches().unwrap().trusted_devices_mode);
 
     // A later grant for 5 by the confirmed owner: it passes over the current token; one signed
@@ -2442,7 +2442,7 @@ async fn a_parked_guest_untrust_is_carried_by_the_next_write() {
     // Only the mode switch's write: the parked untrust is queued after it lands.
     assert_eq!(l.step().await, "trusted_written");
     assert_eq!(answered(&mut on), Some(Ok(0)));
-    assert_eq!(origin_of(&TrustStore::open_in(&l.dir.0), &guest), "pc");
+    assert_eq!(origin_of(&TrustStore::open_in(&l.dir.0), &guest), "server");
     l.settle().await;
     assert!(l.trusted.parked.is_empty());
     assert_eq!(
@@ -2598,7 +2598,7 @@ async fn an_owner_by_bindings_without_keys_gets_an_owner_key_and_the_switch() {
     let (dir, _) = list_of(&[]);
     let mut l = Loop::open(dir);
     l.trusted.set_bound_owners([1]);
-    assert_eq!(l.view().owner_device, OwnerDevice::Missing);
+    assert_eq!(l.view().owner_device, OwnerDevice::Missing.into());
     let now = crate::journal::now_ms();
     let phone = key();
     tried(&mut l, 1, &phone, now);
@@ -2625,7 +2625,7 @@ async fn an_owner_by_bindings_without_keys_gets_an_owner_key_and_the_switch() {
     l.settle().await;
     assert_eq!(answered(&mut rx), Some(Ok(0)));
     assert_eq!(on_disk(&l, &phone), Some((BindingRole::Owner, false)));
-    assert_eq!(l.view().owner_device, OwnerDevice::Ready);
+    assert_eq!(l.view().owner_device, OwnerDevice::Ready.into());
     assert!(
         matches!(mode_on(&mut l).await, Some(Ok(_))),
         "the switch goes on now"
@@ -2690,7 +2690,7 @@ async fn the_owner_on_this_pc_is_one_reading() {
     ]);
     let mut l = Loop::open(dir);
     assert!(l.trusted.owner_on_pc(1), "an unconfirmed owner key works");
-    assert_eq!(l.view().owner_device, OwnerDevice::Unconfirmed);
+    assert_eq!(l.view().owner_device, OwnerDevice::Unconfirmed.into());
     assert!(!l.trusted.owner_on_pc(2) && !l.trusted.owner_on_pc(3));
     assert_eq!(l.trusted.pair_role(1), Some(BindingRole::Owner));
     assert_eq!(l.trusted.pair_role(3), Some(BindingRole::Guest));
@@ -3024,9 +3024,9 @@ async fn a_removal_after_a_confirm_press_wins() {
 /// The server removes guest 5 and its write of B (the guest's key) is in
 /// flight when «Удалить» B is pressed at the PC: B is still active in the list, so the press
 /// carries `pc` for it and replaces the grant token. The server's write lands B as a `server`
-/// tombstone, which stays as written (a press changes no tombstone); the PC's own write then
-/// fails and parks. The next write that lands — a snapshot of the notes — carries the press's
-/// token: after a restart right then the file has it, B removed `server`.
+/// tombstone, and the press makes it `pc` at once; the PC's own write then fails and parks. The
+/// next write that lands — a snapshot of the notes — carries the press's token and origin: after a
+/// restart right then the file has both.
 #[tokio::test]
 async fn a_press_during_a_server_removal_write_lands_its_token_by_the_next_snapshot() {
     use crate::admission::{AdmitOp, StoreOp};
@@ -3049,6 +3049,8 @@ async fn a_press_during_a_server_removal_write_lands_its_token_by_the_next_snaps
     // The server's write lands: B is a `server` tombstone in the list now.
     l.release();
     assert_eq!(l.step().await, "trusted_written");
+    assert_eq!(origin_of(l.trusted.store().unwrap(), &guest), "pc");
+    assert_eq!(origin_of(&TrustStore::open_in(&l.dir.0), &guest), "server");
     // The PC's write fails until it parks.
     let jammed = jam(&l.dir);
     while l.trusted.parked.is_empty() && (l.trusted.busy() || !l.trusted.queue.is_empty()) {
@@ -3070,10 +3072,10 @@ async fn a_press_during_a_server_removal_write_lands_its_token_by_the_next_snaps
     assert_eq!(current(&reopened), pressed, "the press's token on disk");
     assert_eq!(
         origin_of(&reopened, &guest),
-        "server",
-        "as the server's write wrote it"
+        "pc",
+        "the press's origin on disk"
     );
-    assert_eq!(origin_of(l.trusted.store().unwrap(), &guest), "server");
+    assert_eq!(origin_of(l.trusted.store().unwrap(), &guest), "pc");
 }
 
 /// The device tries again: its attempt noted anew in memory only (no write of its own: the queue
@@ -4697,7 +4699,11 @@ async fn strict_mode_is_refused_without_a_confirmed_owner_device() {
     ] {
         let (dir, _) = list_of(&grounds);
         let mut l = Loop::open(dir);
-        assert_eq!(l.view().owner_device, says, "{what}: the view says why");
+        assert_eq!(
+            l.view().owner_device,
+            says.into(),
+            "{what}: the view says why"
+        );
         assert_eq!(
             mode_on(&mut l).await,
             Some(Err(TrustedError::NoOwnerDevice)),
@@ -4717,7 +4723,7 @@ async fn strict_mode_is_refused_without_a_confirmed_owner_device() {
 async fn a_leaving_owner_key_does_not_let_strict_mode_on() {
     let (dir, keys) = list_of(&[(1, BindingRole::Owner, false)]);
     let mut l = Loop::open(dir);
-    assert_eq!(l.view().owner_device, OwnerDevice::Ready);
+    assert_eq!(l.view().owner_device, OwnerDevice::Ready.into());
     l.trusted
         .store_mut()
         .unwrap()
@@ -4737,7 +4743,7 @@ async fn one_confirmed_owner_key_among_unconfirmed_ones_is_ready() {
         (1, BindingRole::Owner, false),
     ]);
     let l = Loop::open(dir);
-    assert_eq!(l.view().owner_device, OwnerDevice::Ready);
+    assert_eq!(l.view().owner_device, OwnerDevice::Ready.into());
 }
 
 /// One working, confirmed owner key: the mode goes on; off always goes, with or without one.
@@ -4748,7 +4754,7 @@ async fn strict_mode_goes_on_over_a_confirmed_owner_device_and_off_always() {
         (5, BindingRole::Guest, true),
     ]);
     let mut l = Loop::open(dir);
-    assert_eq!(l.view().owner_device, OwnerDevice::Ready);
+    assert_eq!(l.view().owner_device, OwnerDevice::Ready.into());
     assert!(matches!(mode_on(&mut l).await, Some(Ok(_))));
     assert!(l.view().trusted_mode);
 
@@ -4802,4 +4808,258 @@ async fn strict_mode_is_refused_at_its_stage_once_the_owner_device_is_leaving() 
     assert!(matches!(answered(&mut confirm), Some(Ok(_))));
     assert_eq!(answered(&mut on), Some(Err(TrustedError::NoOwnerDevice)));
     assert!(!l.view().trusted_mode);
+}
+
+/// The day the tests of the owner's undecided devices run on, by the PC's clock.
+fn on_day(l: &mut Loop, day: i64) -> i64 {
+    let now = NOW + day * 86_400_000;
+    l.trusted.store_for_notes().unwrap().set_wall_now(now);
+    l.trusted.publish("test: the day");
+    now
+}
+
+/// A confirmed owner key and an own attempt: «Включить» is refused at the press (a direct ask, no
+/// window), nothing is written, and the view says the same reading. A guest's attempt holds
+/// nothing. «Разрешить» without the second step decides nothing; with it the mode goes on.
+#[tokio::test]
+async fn an_own_attempt_holds_strict_mode_until_it_is_allowed() {
+    let (dir, _) = list_of(&[(1, BindingRole::Owner, false)]);
+    let mut l = Loop::open(dir);
+    let now = on_day(&mut l, 1);
+    tried(&mut l, 9, &key(), now);
+    assert_eq!(
+        l.view().owner_device,
+        OwnerDevice::Ready.into(),
+        "a guest's"
+    );
+    let phone = key();
+    tried(&mut l, 1, &phone, now);
+    assert_eq!(l.view().owner_device, OwnerReading::NeedsDecision);
+    assert_eq!(l.view().owner_device.as_str(), "needs_decision");
+    let undecided = Some(Err(TrustedError::OwnDeviceUndecided));
+    assert_eq!(mode_on(&mut l).await, undecided);
+    let disk = TrustStore::open_in(&l.dir.0);
+    assert!(!disk.switches().unwrap().trusted_devices_mode);
+
+    let token = l.view().token;
+    let mut rx = l.ask(allow_as(&phone, 1, token, false, BindingRole::Owner));
+    assert_eq!(answered(&mut rx), Some(Err(TrustedError::SecondStep)));
+    assert_eq!(mode_on(&mut l).await, undecided, "no step: still held");
+    let mut rx = l.ask(allow_step_as(&phone, 1, token, BindingRole::Owner));
+    l.settle().await;
+    assert_eq!(answered(&mut rx), Some(Ok(0)));
+    assert_eq!(l.view().owner_device, OwnerDevice::Ready.into());
+    assert!(matches!(mode_on(&mut l).await, Some(Ok(_))));
+}
+
+/// «Скрыть» on the last undecided one lets the mode on; the same device trying again is listed
+/// again and holds nothing, while another own device does.
+#[tokio::test]
+async fn a_hidden_own_device_that_tries_again_does_not_hold_strict_mode() {
+    let (dir, _) = list_of(&[(1, BindingRole::Owner, false)]);
+    let mut l = Loop::open(dir);
+    let now = on_day(&mut l, 1);
+    let phone = key();
+    tried(&mut l, 1, &phone, now);
+    let mut rx = l.ask(TrustedAsk::AttemptHide {
+        telegram_user_id: 1,
+        key_id: phone.key_id().clone(),
+        token: l.view().token,
+    });
+    l.settle().await;
+    assert_eq!(answered(&mut rx), Some(Ok(0)));
+    assert_eq!(l.view().owner_device, OwnerDevice::Ready.into());
+    tried(&mut l, 1, &phone, now + 1);
+    assert_eq!(l.trusted.attempts_of(1).len(), 1, "listed again");
+    assert_eq!(l.view().owner_device, OwnerDevice::Ready.into());
+    let other = key();
+    tried(&mut l, 1, &other, now + 1);
+    assert_eq!(
+        mode_on(&mut l).await,
+        Some(Err(TrustedError::OwnDeviceUndecided)),
+        "another device is another question"
+    );
+    let store = l.trusted.store_for_notes().unwrap();
+    assert!(store.drop_attempt(1, other.key_id()));
+    assert!(matches!(mode_on(&mut l).await, Some(Ok(_))));
+}
+
+/// An own working key without «Подтвердить» holds for 30 days since its last use (since it was
+/// added, when never used), also one stored with a guest's role for the owner by the bindings. A
+/// guest's does not. The view lets go on the tick, with nothing else happening.
+#[tokio::test]
+async fn an_own_unconfirmed_key_holds_strict_mode_for_thirty_days() {
+    for (used, last_held) in [(None, 30), (Some(5), 35)] {
+        let (dir, keys) = list_of(&[
+            (1, BindingRole::Owner, false),
+            (3, BindingRole::Guest, true),
+        ]);
+        if let Some(day) = used {
+            let mut store = TrustStore::open_in(&dir.0);
+            store
+                .touch(keys[1].key_id(), NOW + day * 86_400_000)
+                .unwrap();
+        }
+        let mut l = Loop::open(dir);
+        on_day(&mut l, last_held - 1);
+        assert_eq!(
+            l.view().owner_device,
+            OwnerDevice::Ready.into(),
+            "a guest's"
+        );
+        l.trusted.set_bound_owners([3]);
+        assert_eq!(l.view().owner_device, OwnerReading::NeedsDecision);
+        assert_eq!(
+            mode_on(&mut l).await,
+            Some(Err(TrustedError::OwnDeviceUndecided)),
+            "used {used:?}"
+        );
+        let past = NOW + last_held * 86_400_000 + 1;
+        l.trusted.store_for_notes().unwrap().set_wall_now(past);
+        l.trusted.tick(Instant::now());
+        assert_eq!(l.view().owner_device, OwnerDevice::Ready.into());
+        assert!(matches!(mode_on(&mut l).await, Some(Ok(_))));
+    }
+}
+
+/// An own unconfirmed key is decided by «Подтвердить» or by «Удалить».
+#[tokio::test]
+async fn confirming_or_removing_an_own_key_decides_on_it() {
+    for confirm in [true, false] {
+        let (dir, keys) = list_of(&[
+            (1, BindingRole::Owner, false),
+            (1, BindingRole::Owner, true),
+        ]);
+        let mut l = Loop::open(dir);
+        on_day(&mut l, 1);
+        assert_eq!(l.view().owner_device, OwnerReading::NeedsDecision);
+        let key_id = keys[1].key_id().clone();
+        let token = l.view().token;
+        let mut rx = l.ask(if confirm {
+            TrustedAsk::Confirm { key_id, token }
+        } else {
+            TrustedAsk::Remove { key_id }
+        });
+        l.settle().await;
+        assert!(matches!(answered(&mut rx), Some(Ok(_))));
+        assert_eq!(l.view().owner_device, OwnerDevice::Ready.into());
+        assert!(matches!(mode_on(&mut l).await, Some(Ok(_))));
+    }
+}
+
+/// «Удалить» decides at the press: the reading is ready at once, with the removal's write not
+/// landed yet and the key still in the list.
+#[tokio::test]
+async fn an_own_key_being_removed_does_not_hold_before_its_write_lands() {
+    let (dir, keys) = list_of(&[
+        (1, BindingRole::Owner, false),
+        (1, BindingRole::Owner, true),
+    ]);
+    let mut l = Loop::open(dir).gated();
+    let now = on_day(&mut l, 1);
+    assert_eq!(l.trusted.owner_reading(now), OwnerReading::NeedsDecision);
+    let mut rx = l.ask(TrustedAsk::Remove {
+        key_id: keys[1].key_id().clone(),
+    });
+    assert!(answered(&mut rx).is_none(), "its write has not landed");
+    let view = l.view();
+    assert_eq!(view.people[0].devices.len(), 2, "still listed");
+    assert_eq!(l.trusted.owner_reading(now), OwnerDevice::Ready.into());
+    let mut on = l.ask(TrustedAsk::SetMode {
+        on: true,
+        token: Some(view.token),
+    });
+    assert!(answered(&mut on).is_none(), "passed at the press, queued");
+    for _ in 0..4 {
+        l.release();
+    }
+    l.settle().await;
+    assert!(matches!(answered(&mut rx), Some(Ok(_))));
+    assert!(matches!(answered(&mut on), Some(Ok(_))));
+}
+
+/// An own device that tries between the press and the write: the stage refuses the switch.
+#[tokio::test]
+async fn strict_mode_is_refused_at_its_stage_once_an_own_device_tried() {
+    let (dir, keys) = list_of(&[
+        (1, BindingRole::Owner, false),
+        (5, BindingRole::Guest, true),
+    ]);
+    let mut l = Loop::open(dir).gated();
+    let now = on_day(&mut l, 1);
+    let token = l.view().token;
+    let mut confirm = l.ask(TrustedAsk::Confirm {
+        key_id: keys[1].key_id().clone(),
+        token,
+    });
+    let mut on = l.ask(TrustedAsk::SetMode {
+        on: true,
+        token: Some(token),
+    });
+    assert!(answered(&mut on).is_none(), "passed at the press, queued");
+    tried_again(&mut l, 1, &key(), now);
+    for _ in 0..4 {
+        l.release();
+    }
+    l.settle().await;
+    assert!(matches!(answered(&mut confirm), Some(Ok(_))));
+    assert_eq!(
+        answered(&mut on),
+        Some(Err(TrustedError::OwnDeviceUndecided))
+    );
+    assert!(!l.view().trusted_mode);
+}
+
+/// Before `agent_ready` the stored last list names the owner, and his attempt holds; the
+/// connection's own list, once here, is the one that counts.
+#[tokio::test]
+async fn an_owner_known_from_the_stored_list_alone_holds_strict_mode() {
+    let (dir, _) = list_of(&[(1, BindingRole::Owner, false)]);
+    let mut l = Loop::open(dir);
+    let now = on_day(&mut l, 1);
+    assert!(l
+        .trusted
+        .store_for_notes()
+        .unwrap()
+        .note_last_bindings([KnownBinding {
+            telegram_user_id: 3,
+            role: BindingRole::Owner,
+        }]));
+    tried(&mut l, 3, &key(), now);
+    assert_eq!(l.view().owner_device, OwnerReading::NeedsDecision);
+    assert_eq!(
+        mode_on(&mut l).await,
+        Some(Err(TrustedError::OwnDeviceUndecided))
+    );
+    l.trusted
+        .agent_ready([(1, BindingRole::Owner), (3, BindingRole::Guest)]);
+    assert!(matches!(mode_on(&mut l).await, Some(Ok(_))));
+}
+
+/// Turning the mode off is never held by an undecided device; a session that is on answers first;
+/// a damaged list stays `damaged`.
+#[tokio::test]
+async fn an_undecided_own_device_changes_no_other_answer() {
+    let (dir, _) = list_of(&[(1, BindingRole::Owner, false)]);
+    let mut l = Loop::open(dir);
+    let now = on_day(&mut l, 1);
+    tried(&mut l, 1, &key(), now);
+    l.live = 1;
+    assert_eq!(mode_on(&mut l).await, Some(Err(TrustedError::Session)));
+    l.live = 0;
+    l.trusted.sync_live(0);
+    let store = l.trusted.store_mut().unwrap();
+    assert_eq!(store.set_trusted_devices_mode(true), Ok(()));
+    let mut off = l.ask(TrustedAsk::SetMode {
+        on: false,
+        token: None,
+    });
+    l.settle().await;
+    assert!(matches!(answered(&mut off), Some(Ok(_))));
+    assert!(!l.view().trusted_mode);
+
+    let dir = Scratch::new();
+    std::fs::write(dir.0.join(FILE_NAME), "{").unwrap();
+    let mut l = Loop::open(dir);
+    assert_eq!(mode_on(&mut l).await, Some(Err(TrustedError::Damaged)));
 }

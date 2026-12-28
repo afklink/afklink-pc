@@ -11,7 +11,7 @@ const DISC =
 const LIME = "bg-accent-dim text-accent";
 const LIME_DISC = cn(DISC, LIME);
 
-/** A neutral disc: a step that comes later, or a process stopped without a fault. */
+/** A neutral disc: a step that comes later or was never reached, or a stop without a fault. */
 const QUIET = "bg-white/8 text-muted";
 
 /**
@@ -79,8 +79,8 @@ export function StepDisc({
  * lime, the ones after them neutral — and nothing moves (no blinking step). On the main view only
  * the first is lime («Начать привязку», the button under the card, `StepsCard`) — until a request
  * waits, when 1 and 2 are ticked and 3 is the one now; in the pairing dialog (this list) the two
- * done on the phone are, and the third (press «Разрешить» here) waits its turn — the request it
- * leads to carries the «3» itself. None is ticked here: nothing tells the window a phone step is
+ * done on the phone are — the second once there is a code — and the third (press «Разрешить» in the
+ * request's window) waits its turn: the request it leads to carries the «3» itself. None is ticked here: nothing tells the window a phone step is
  * done until the code is entered, and that closes the dialog. No step is marked current for a
  * screen reader either (`aria-current`): two are the person's at once, and the list is read in its
  * order.
@@ -94,7 +94,8 @@ export function Steps({ items, className }: { items: Step[]; className?: string 
           className={cn("flex items-start gap-2.5 text-body", TONES[step.tone].text)}
         >
           <StepDisc n={i + 1} size="list" tone={step.tone} />
-          <span className="min-w-0">{step.text}</span>
+          {/* Balanced: two lines split at the middle, not before a last lone word. */}
+          <span className="min-w-0 text-balance">{step.text}</span>
         </li>
       ))}
     </ol>
@@ -140,7 +141,7 @@ export function StepsCard({ items, className }: { items: CardStep[]; className?:
         const inside = (
           <>
             <StepDisc n={i + 1} size="card" tone={step.tone} />
-            <span className="min-w-0 flex-1">{step.text}</span>
+            <span className="min-w-0 flex-1 text-balance">{step.text}</span>
             <step.icon
               className={cn("size-4 shrink-0", TONES[step.tone].icon)}
               aria-hidden="true"
@@ -195,7 +196,7 @@ export interface ProgressStep {
  * list before it starts (all numbered: what will happen) and while it runs (where it is now). A
  * number until the step is reached, a spinner while it runs, ✓ when done, ✕ where the process
  * stopped: in Cut when it failed (`stopTone="danger"`), neutral when it was cancelled or is waiting
- * for something.
+ * for something. Once it has stopped, the steps it did not reach are neutral: nothing will do them now.
  */
 export function ProgressSteps({
   items,
@@ -206,6 +207,7 @@ export function ProgressSteps({
   stopTone?: "neutral" | "danger";
   className?: string;
 }) {
+  const over = items.some((step) => step.state === "stopped");
   return (
     <ol className={cn("flex w-full flex-col gap-3 text-left", className)}>
       {items.map((step, i) => (
@@ -214,7 +216,7 @@ export function ProgressSteps({
           aria-current={step.state === "active" ? "step" : undefined}
           className="flex items-start gap-2.5"
         >
-          <StepMark n={i + 1} state={step.state} stopTone={stopTone} />
+          <StepMark n={i + 1} state={step.state} stopTone={stopTone} over={over} />
           <div className="min-w-0">
             <p className="text-body text-ink">{step.title}</p>
             {/* Balanced: a two-line hint splits at its middle, not before a last lone word. */}
@@ -230,15 +232,17 @@ function StepMark({
   n,
   state,
   stopTone,
+  over,
 }: {
   n: number;
   state: StepState;
   stopTone: "neutral" | "danger";
+  over: boolean;
 }) {
   switch (state) {
     case "pending":
       return (
-        <span aria-hidden="true" className={LIME_DISC}>
+        <span aria-hidden="true" className={over ? cn(DISC, QUIET) : LIME_DISC}>
           {n}
         </span>
       );

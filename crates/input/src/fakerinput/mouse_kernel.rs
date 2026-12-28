@@ -46,7 +46,8 @@ impl MouseKernel {
     }
 
     /// A write that fails may have reached the device. Keep the last confirmed state;
-    /// the caller retains its dirty flag and requires a completed neutral report.
+    /// the caller retains its dirty flag and requires a completed neutral report (and takes a press
+    /// for held till then).
     pub(super) fn write_buttons(
         &mut self,
         next: u8,
@@ -57,7 +58,8 @@ impl MouseKernel {
         Ok(())
     }
 
-    fn confirm_buttons(&mut self, next: u8) {
+    /// The buttons are taken to be `next`, without a report that says so.
+    pub(super) fn confirm_buttons(&mut self, next: u8) {
         self.buttons = next;
     }
 

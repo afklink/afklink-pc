@@ -13,6 +13,7 @@ pub mod build_info;
 pub mod clipboard;
 pub mod config;
 pub mod cursor_report;
+pub mod display_power;
 pub mod entry;
 pub mod frame_dropper;
 pub mod game;
@@ -32,7 +33,9 @@ mod own_windows;
 pub mod owner_hotkeys;
 pub mod owner_request;
 pub mod pairing;
+pub mod pairing_view;
 pub mod paths;
+pub mod person_at_pc;
 pub mod person_name;
 pub mod pipeline;
 pub mod places;
@@ -56,9 +59,15 @@ pub mod types;
 pub mod viewer_keys;
 pub mod viewer_report;
 
+/// The guard on AFKLink's own windows, for the input crate's tests.
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    pub use crate::own_windows::{for_process, TrustWindows};
+}
+
 pub use agent::{
-    Agent, AgentCommand, AgentControl, AgentEvent, AgentState, Backends, ExitEnding, HwReader,
-    ListCheck, PauseKept, SessionInfo, EXIT_END_BUDGET, START_STEP_BUDGET,
+    AccessReset, Agent, AgentCommand, AgentControl, AgentEvent, AgentState, Backends, ExitEnding,
+    HwReader, ListCheck, PauseKept, SessionInfo, EXIT_END_BUDGET, START_STEP_BUDGET,
 };
 pub use config::Config;
 pub use goodbye::{GoodbyeOutcome, GoodbyeReason, GOODBYE_BUDGET};
@@ -88,4 +97,5 @@ pub use afklink_protocol::{InputMessage, Mods, WheelMode};
 
 // The roles' vocabulary, for the window and the CLI: the role on each
 // binding, and what a request to the owner is.
+pub use afklink_protocol::metrics::PauseSource;
 pub use afklink_protocol::{BindingRole, OwnerRequestKind, OwnerStateKind};

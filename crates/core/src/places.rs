@@ -84,10 +84,11 @@ use std::time::{Duration, Instant};
 
 use afklink_protocol::{
     is_place_text, AgentDataMessage, GameHeartbeat, GamePlace, GameRule, GameWindowState,
-    InputMessage, MonitorPlace, Place, PlaceGame, PlaceInputHold, PlaceList, PlaceRefusal,
-    PlaceState, PlaceStates, WindowList, WindowListEntry, WindowListRefusal, WindowPlace, APP_MAX,
-    MONITORS_MAX, MONITOR_NUMBER_MAX, MONITOR_PIXELS_MAX, NAME_MAX, ORIGIN_MAX,
-    PLACES_MESSAGE_BYTES, TITLE_MAX, WINDOW_LIST_MAX, WINDOW_PIXELS_MAX, WINDOW_PLACES_MAX,
+    InputMessage, MonitorPlace, Place, PlaceGame, PlaceGaveUp, PlaceInputHold, PlaceList,
+    PlaceRefusal, PlaceState, PlaceStates, WindowList, WindowListEntry, WindowListRefusal,
+    WindowPlace, APP_MAX, MONITORS_MAX, MONITOR_NUMBER_MAX, MONITOR_PIXELS_MAX, NAME_MAX,
+    ORIGIN_MAX, PLACES_MESSAGE_BYTES, TITLE_MAX, WINDOW_LIST_MAX, WINDOW_PIXELS_MAX,
+    WINDOW_PLACES_MAX,
 };
 use afklink_transport::PeerControl;
 use tokio::sync::{mpsc, Notify};
@@ -252,7 +253,31 @@ pub type PlacesLister = Arc<dyn Fn() -> anyhow::Result<Listed> + Send + Sync>;
 pub struct GamesSource {
     pub table: Arc<WindowTable>,
     pub policy: Arc<dyn Fn() -> Vec<ListedGame> + Send + Sync>,
+    /// The policy's list is read and empty (`crate::game_access::GamePolicy::no_game`).
+    pub no_game: Arc<dyn Fn() -> bool + Send + Sync>,
     pub launch: Arc<HelperLaunch>,
+}
+
+/// One read of a session's offered game places ([`PlacesCell::states`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotStates {
+    /// The heartbeat's `ps`: the state of each offered game place that is not open.
+    pub ps: PlaceStates,
+    /// The active place is a slot whose game's launch is under way (the legacy `game.launching`).
+    pub launching: bool,
+    /// Why the PC gave the active place's launch up, with the place ([`gave_up_of`]); a launcher
+    /// that does not open has no reason.
+    pub gave_up: Option<(String, PlaceGaveUp)>,
+}
+
+/// `hb.gave_up`: the reason [`PlacesCell::states`] read, only while the place it was read for is
+/// still `active` in the revision sent with it ([`PlacesCell::placed`]).
+pub(crate) fn gave_up_of(
+    read: Option<(String, PlaceGaveUp)>,
+    active: Option<&str>,
+) -> Option<PlaceGaveUp> {
+    read.filter(|(slot, _)| Some(slot.as_str()) == active)
+        .map(|(_, why)| why)
 }
 
 /// An armed session's place when it is a game slot ([`PlacesCell::armed_slot`]). Its game is
@@ -1147,6 +1172,11 @@ impl PlacesCell {
     /// woken by its change, and by a switch's end): a change of a game's `rule` raises the revision
     /// and sends the list. During a switch every `pl` keeps the rules its revision stands for.
     pub fn heartbeat(&self) -> Option<u32> {
+        self.placed().map(|(rev, _)| rev)
+    }
+
+    /// [`Self::heartbeat`], with the slot active in that revision (`None`: on no game place).
+    pub(crate) fn placed(&self) -> Option<(u32, Option<String>)> {
         if !self.enabled {
             return None;
         }
@@ -1159,7 +1189,7 @@ impl PlacesCell {
         if taken && st.capable && st.switch.is_none() && self.announce(&mut st) {
             self.send_state(&mut st, None, None);
         }
-        st.capable.then_some(st.rev)
+        st.capable.then(|| (st.rev, Self::slot_of(&st)))
     }
 
     /// The active monitor's rectangle `(x, y, w, h)` on the virtual desktop when it is not the
@@ -1766,11 +1796,28 @@ impl PlacesCell {
         self.take_list(&mut st, listed, started);
     }
 
-    /// The heartbeat's `ps` (rule 6): the table's state of each offered game place that is not
-    /// open, by value from [`WindowTable::state`] with each game's launch `launches`; and whether
-    /// the active place is a slot whose game's launch is under way (the legacy `game.launching`).
-    /// `None` with places off or no game source.
-    pub fn states(&self, launches: &[GameLaunch]) -> Option<(PlaceStates, bool)> {
+    /// The PC's list of games is read and empty, for the heartbeat's `game.no_game`. Called with
+    /// none of this cell's locks held: it reads the policy.
+    pub fn no_game(&self) -> bool {
+        self.enabled && self.games.as_ref().is_some_and(|g| (g.no_game)())
+    }
+
+    /// The slot the session is on: the active place, not the one a select under way goes to.
+    pub(crate) fn active_slot(&self) -> Option<String> {
+        Self::slot_of(&self.st())
+    }
+
+    fn slot_of(st: &State) -> Option<String> {
+        match &st.choice {
+            Target::Slot(id) if st.capable => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    /// What the heartbeat says of the offered game places (rule 6), by value from
+    /// [`WindowTable::state`] with each game's launch `launches`. `None` with places off or no game
+    /// source.
+    pub fn states(&self, launches: &[GameLaunch]) -> Option<SlotStates> {
         let table = self.games.as_ref().filter(|_| self.enabled)?.table.clone();
         let st = self.st();
         let slots: Vec<String> = st
@@ -1784,6 +1831,7 @@ impl PlacesCell {
             _ => None,
         };
         drop(st);
+        let mut gave_up = None;
         let ps: PlaceStates = slots
             .into_iter()
             .filter_map(|id| {
@@ -1792,7 +1840,12 @@ impl PlacesCell {
                     Some(SlotState::Minimized) => PlaceState::Minimized,
                     Some(SlotState::Starting) => PlaceState::Starting,
                     Some(SlotState::Launching) => PlaceState::Launching,
-                    Some(SlotState::Failed) => PlaceState::Failed,
+                    Some(SlotState::Failed(why)) => {
+                        if active.as_ref() == Some(&id) {
+                            gave_up = why.map(|why| (id.clone(), why));
+                        }
+                        PlaceState::Failed
+                    }
                     Some(SlotState::Launcher) => PlaceState::Launcher,
                     Some(SlotState::Closed) | None => PlaceState::Closed,
                 };
@@ -1800,7 +1853,11 @@ impl PlacesCell {
             })
             .collect();
         let launching = active.is_some_and(|id| ps.get(&id) == Some(&PlaceState::Launching));
-        Some((ps, launching))
+        Some(SlotStates {
+            ps,
+            launching,
+            gave_up,
+        })
     }
 
     /// `hb.input_held` (rule 6): `behind` while the active place is a window — a slot or a pick, in

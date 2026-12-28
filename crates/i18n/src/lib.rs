@@ -196,7 +196,7 @@ impl NativeText {
 /// A Windows toast's text ([`NativeText::toast`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastLines {
-    /// The first line: what happened, the bold one — «Вера управляет ПК».
+    /// The first line: what happened, the bold one — «Вера подключается».
     pub event: String,
     /// The line under it, when the string has a second one.
     pub detail: Option<String>,
@@ -424,12 +424,13 @@ mod tests {
         let ru = |text: NativeText| text.with_user(Locale::Ru, "Вера");
         let en = |text: NativeText| text.with_user(Locale::En, "Vera");
 
-        // «ПК», as everywhere else in the window. No full stop: the line stands alone.
-        assert_eq!(ru(NotifySessionStarted), "Вера управляет ПК");
+        // The event, not the state («управляет» is the window's and the tray's). No full stop: the
+        // line stands alone.
+        assert_eq!(ru(NotifySessionStarted), "Вера подключается");
         assert_eq!(ru(NotifySessionEnded), "Вера отключается");
         // The pairing request's toast says what the request window's heading says.
         assert_eq!(ru(NotifyPairRequestBody), "Вера просит доступ к компьютеру");
-        assert_eq!(en(NotifySessionStarted), "Vera is controlling this PC");
+        assert_eq!(en(NotifySessionStarted), "Vera connected");
         assert_eq!(en(NotifySessionEnded), "Vera disconnected");
         assert_eq!(
             en(NotifyPairRequestBody),
@@ -441,7 +442,7 @@ mod tests {
         );
         // No «AFKLink» title over them: each is the toast's bold line itself, alone.
         for (text, line) in [
-            (NotifySessionStarted, "Вера управляет ПК"),
+            (NotifySessionStarted, "Вера подключается"),
             (NotifySessionEnded, "Вера отключается"),
         ] {
             let toast = text.toast(Locale::Ru, &[("user", "Вера")]);
@@ -484,9 +485,9 @@ mod tests {
         // Cut before the name goes in: a full stop in a name, or a line break, moves nothing.
         let started =
             NativeText::NotifySessionStarted.toast(Locale::En, &[("user", "J. R. R. Tolkien")]);
-        assert_eq!(started.event, "J. R. R. Tolkien is controlling this PC");
+        assert_eq!(started.event, "J. R. R. Tolkien connected");
         assert_eq!(started.detail, None);
-        assert_eq!(started.event_template, "{user} is controlling this PC");
+        assert_eq!(started.event_template, "{user} connected");
         let ended = NativeText::NotifySessionEnded.toast(Locale::Ru, &[("user", "Вера\nМама")]);
         assert_eq!(ended.event, "Вера\nМама отключается");
         assert_eq!(ended.detail, None);
@@ -593,9 +594,7 @@ mod tests {
     #[test]
     fn toast_bodies_are_short() {
         // Minimal on-screen text: the name plus two or three words. A body that grows past this
-        // is what got cut off in the first place. English gets two more, for the auxiliary, the
-        // article and the infinitive's "to" Russian does without («управляет ПК» / "is
-        // controlling this PC").
+        // is what got cut off in the first place.
         //
         // The pairing request's body is the one exception: it repeats the request window's
         // heading, so it may run to five words in Russian and six in English. It stands under the
@@ -625,8 +624,7 @@ mod tests {
                 let max = match (text, locale) {
                     (NativeText::NotifyPairRequestBody, Locale::Ru) => 5,
                     (NativeText::NotifyPairRequestBody, Locale::En) => 6,
-                    (_, Locale::Ru) => 3,
-                    (_, Locale::En) => 5,
+                    _ => 3,
                 };
                 assert!(
                     (1..=max).contains(&words),

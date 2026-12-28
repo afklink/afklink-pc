@@ -546,6 +546,12 @@ pub(crate) use win::presence;
 #[cfg(windows)]
 pub use win::{start, windows_build, Resolved};
 
+/// Elsewhere than Windows there is no build to read.
+#[cfg(not(windows))]
+pub fn windows_build() -> Result<u32, String> {
+    Err("not Windows".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::SessionOption::{Cursor, NoBorder, NoSecondaryWindows};

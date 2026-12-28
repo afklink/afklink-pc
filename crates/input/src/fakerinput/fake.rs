@@ -12,17 +12,25 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use afklink_core::traits::WindowOwner;
 use afklink_protocol::InputMessage;
 use anyhow::{bail, Result};
 
 use super::button_watch::ButtonProbe;
-use super::typing::{Hkl, KeyState, Keyboard, LanguageHotkey, Produced, LALT, LCTRL, LSHIFT, RALT};
+use super::follow::{Follow, Person};
+use super::typing::{
+    scan_to_usage, Hkl, KeyState, Keyboard, LanguageHotkey, Produced, LALT, LCTRL, LSHIFT, RALT,
+};
 use super::{Driver, HidRuntime, Host, Report, SendInputPath, State, Target, TargetEval};
 use crate::cursor_sync::sim::SimCursor;
+use crate::cursor_sync::ForegroundInfo;
 use crate::cursor_sync::{
     target_pixel, CursorLook, CursorSync, CursorWorld, Elevation, Placement, Plan, RelEvent,
     RelPath, WheelTally,
 };
+use crate::game_guard::{GuardHost, GuiThread, WindowAt};
+use crate::keymap::{code_to_vk, vk_to_scan};
+use crate::landing::{Desk, Motion, SENDINPUT_SETTLES};
 
 /// A game that hides the cursor while one of its buttons is held — Lineage 2 turning its camera with
 /// the right button — as the device's button reports tell it, [`Self::react`] later; and that does
@@ -102,14 +110,33 @@ pub(crate) const US: Hkl = Hkl(0x0409_0409);
 pub(crate) const RU: Hkl = Hkl(0x0419_0419);
 pub(crate) const DE: Hkl = Hkl(0x0407_0407);
 pub(crate) const FR: Hkl = Hkl(0x040C_040C);
+/// A top-level window of a process.
+pub(crate) fn window(hwnd: usize, pid: u32) -> WindowAt {
+    WindowAt {
+        hwnd,
+        pid,
+        root: hwnd,
+        root_pid: pid,
+    }
+}
+
+/// The driver's usage for Numpad6.
+const NUMPAD6: u8 = 0x5e;
+/// AFKLink's own window, when it is in front.
+pub(crate) const OWN_WINDOW: usize = 0xAF;
+/// The process of AFKLink's windows, and of everybody else's.
+pub(crate) const OURS: u32 = 4242;
+pub(crate) const OTHERS: u32 = 7;
 /// Another layout of the same language as [`US`] (its language id is 0409 too).
 pub(crate) const US_INTL: Hkl = Hkl(0xF001_0409);
 
 /// Something that happened, in order.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Out {
-    /// A report went to the device (recorded even when the write then failed: it may have landed).
+    /// A report went to the device and was taken.
     Report(Report),
+    /// The device refused a report: it did nothing.
+    Refused(Report),
     /// SendInput was asked to inject this.
     SendInput(InputMessage),
     /// SendInput released everything it held.
@@ -189,6 +216,18 @@ impl FakeLayout {
             O::D(_) => Produced::Dead,
             O::N => Produced::Other,
         }
+    }
+
+    /// Another letter on the key at `scan`.
+    pub(crate) fn set_letter(&mut self, scan: u16, c: char) {
+        let key = self.key_mut(scan);
+        key.normal = O::C(c);
+        key.shift = O::C(c.to_uppercase().next().unwrap());
+    }
+
+    /// Another character on Shift of the key at `scan`.
+    pub(crate) fn set_shifted(&mut self, scan: u16, c: char) {
+        self.key_mut(scan).shift = O::C(c);
     }
 
     fn key_mut(&mut self, scan: u16) -> &mut FakeKey {
@@ -432,6 +471,10 @@ pub(crate) struct World {
     /// Modifiers SendInput holds (HID bits) and keys it holds (DOM codes).
     pub(crate) sendinput_mods: u8,
     pub(crate) sendinput_keys: Vec<String>,
+    /// The keys that went down by SendInput and not up (`sendinput_keys` is the tests' to set).
+    pub(crate) sendinput_down: std::collections::BTreeSet<String>,
+    /// The mouse buttons SendInput holds.
+    pub(crate) sendinput_buttons: std::collections::BTreeSet<u8>,
     /// `other_key_pressed` calls that stopped the emulated repeat.
     pub(crate) repeat_stops: u32,
     /// Installed layouts, in Windows' order.
@@ -477,15 +520,193 @@ pub(crate) struct World {
     pub(crate) game: Option<FakeGame>,
     /// The buttons of the last relative-mouse report: what Windows' async key state says.
     pub(crate) device_buttons: u8,
+    /// Windows' own state of the mouse buttons (HID bits), whoever changed them; and `SendInput`'s
+    /// ups lost on the way (an administrator's window, the secure desktop), its book none the wiser.
+    pub(crate) windows_buttons: u8,
+    pub(crate) sendinput_ups_lost: bool,
+    /// The device's button reports Windows shows later, as it does the cursor: when, up, down.
+    pub(crate) button_reports: Vec<(Instant, u8, u8)>,
     /// Where the simulated cursor was when a button went down on the device (with a planner).
     pub(crate) press_positions: Vec<(i32, i32)>,
     /// The button watch's probes: `(ms, game window, detail)`.
     pub(crate) probes: Vec<(u64, usize, bool)>,
     /// What the router told the planner of its buttons: `(held, change)`.
     pub(crate) hid_buttons: Vec<(u8, Option<(u8, bool)>)>,
+    /// The window in front at each keyboard report and at each request for a layout.
+    pub(crate) reported: Vec<(usize, u8, Vec<u8>)>,
+    pub(crate) requested: Vec<usize>,
+    /// AFKLink's window takes the front right after this many more keyboard reports.
+    pub(crate) own_after: Option<usize>,
+    /// The window does not say its layout.
+    pub(crate) layout_unreadable: bool,
+    /// Somebody holds the watch for a person at the PC, and what it answers then.
+    pub(crate) person_watched: bool,
+    pub(crate) person_absent: Duration,
+    /// What each key that went down made: the window in front, and the character on the layout the
+    /// key met there (a request posted before it is read before it).
+    pub(crate) typed: Vec<(usize, char)>,
+    /// When the cursor has shown our last motion: the router's and SendInput's one book.
+    pub(crate) motion: Motion,
+    /// The primary screen, which a camera's counts are a share of.
+    pub(crate) screen: (i32, i32),
+    /// AFKLink's windows on the desktop, in front or not: left, top, right, bottom.
+    pub(crate) ours_at: Vec<(i32, i32, i32, i32)>,
+    /// Other programs' windows, the topmost first (game-only mode's tests): left, top, right, bottom.
+    pub(crate) windows: Vec<((i32, i32, i32, i32), WindowAt)>,
+    /// The top-level window of each press, release, wheel or Mouse Keys' click.
+    pub(crate) landed_on: Vec<(&'static str, usize)>,
+    /// What landed, and in whose window: presses and the wheel where the cursor was when Windows
+    /// took them, keys and text in the window in front.
+    pub(crate) landed: Vec<(&'static str, u32)>,
+    /// The window under every pixel never takes the front (the on-screen keyboard).
+    pub(crate) no_activate: bool,
+    pub(crate) mouse_keys: bool,
+    /// The counts Mouse Keys moves the cursor by at Numpad6 going down, and before its release is
+    /// seen: Windows' own motion, which nothing of ours sent.
+    pub(crate) mouse_key_steps: (i32, i32),
+    /// The windows cannot be read.
+    pub(crate) windows_unreadable: bool,
+    /// Looks at the windows so far.
+    pub(crate) window_looks: usize,
 }
 
 impl World {
+    /// The window at a pixel.
+    pub(crate) fn window_at(&self, (x, y): (i32, i32)) -> WindowAt {
+        let there = |&(l, t, r, b): &(i32, i32, i32, i32)| x >= l && x < r && y >= t && y < b;
+        if self.ours_at.iter().any(there) {
+            window(OWN_WINDOW, OURS)
+        } else if let Some((_, at)) = self.windows.iter().find(|(place, _)| there(place)) {
+            *at
+        } else {
+            window(0x10, OTHERS)
+        }
+    }
+
+    fn pid_in_front(&self) -> u32 {
+        if self.foreground == OWN_WINDOW {
+            OURS
+        } else {
+            OTHERS
+        }
+    }
+
+    /// `what` landed where the cursor is once every motion sent before it has shown: Windows takes
+    /// them in order.
+    fn land_at_cursor(&mut self, what: &'static str) {
+        let now = self.now;
+        let Some(cursor) = self.cursor.as_mut() else {
+            return;
+        };
+        cursor.sim.now = cursor.sim.now.max(now);
+        let at = cursor.sim.position_after_sent();
+        let at = self.window_at(at);
+        // A release is no press: the tests of who lost what do not count it.
+        if what != "release" {
+            self.landed.push((what, at.root_pid));
+        }
+        self.landed_on.push((what, at.root));
+    }
+
+    /// The buttons down as Windows shows them at `at`.
+    pub(crate) fn buttons_at(&self, at: Instant) -> u8 {
+        let shown = self.button_reports.iter().filter(|r| r.0 <= at);
+        shown.fold(self.windows_buttons, |held, &(_, up, down)| {
+            held & !up | down
+        })
+    }
+
+    /// ... and once everything sent has shown.
+    pub(crate) fn buttons_in_the_end(&self) -> u8 {
+        self.buttons_at(self.now + Duration::from_secs(1))
+    }
+
+    /// `SendInput`'s button shows at once.
+    fn show_button(&mut self, up: u8, down: u8) {
+        let now = self.now;
+        self.windows_buttons = self.buttons_at(now) & !up | down;
+        self.button_reports.retain(|r| r.0 > now);
+    }
+
+    /// A button's up by `SendInput`, if it gets through.
+    fn sendinput_up(&mut self, b: u8) {
+        if !self.sendinput_ups_lost {
+            // The device's too: its next neutral report is no second release here.
+            self.show_button(super::button_bit(b).unwrap(), 0);
+            self.device_buttons &= !super::button_bit(b).unwrap();
+            self.land_at_cursor("release");
+        }
+    }
+
+    /// A key lands in the window in front; under Mouse Keys it is a click where the cursor is.
+    fn land_key(&mut self) {
+        if self.mouse_keys {
+            self.land_at_cursor("key");
+        } else {
+            let pid = self.pid_in_front();
+            self.landed.push(("key", pid));
+        }
+    }
+
+    /// The step Mouse Keys makes as Numpad6 goes from `was` down to `is` down.
+    fn mouse_key_step(&self, was: bool, is: bool) -> i32 {
+        match (was, is) {
+            _ if !self.mouse_keys => 0,
+            (false, true) => self.mouse_key_steps.0,
+            (true, false) => self.mouse_key_steps.1,
+            _ => 0,
+        }
+    }
+
+    fn step_cursor(&mut self, step: impl FnOnce(&mut SimCursor)) {
+        let now = self.now;
+        if let Some(cursor) = self.cursor.as_mut() {
+            cursor.sim.now = cursor.sim.now.max(now);
+            step(&mut cursor.sim);
+        }
+    }
+
+    /// A move by `SendInput`, planned as the real path plans it, moves the simulated cursor.
+    fn move_by_sendinput(&mut self, event: &InputMessage) {
+        let now = self.now;
+        let held = !self.sendinput_buttons.is_empty();
+        self.motion.sent(now, SENDINPUT_SETTLES);
+        let Some(Cursor { sync, sim }) = self.cursor.as_mut() else {
+            return;
+        };
+        sim.now = sim.now.max(now);
+        let plan = match *event {
+            InputMessage::Rel { dx, dy, s, x, y } => {
+                let event = RelEvent { dx, dy, x, y, s };
+                match sync.plan(event, held, RelPath::SendInput, sim, now) {
+                    Plan::Camera => {
+                        let counts = |d: f64, size: i32| (d * f64::from(size)).round() as i32;
+                        let picture = sync.monitor().map(|m| (m.width, m.height));
+                        let (w, h) = picture.unwrap_or((sim.width, sim.height));
+                        sim.sendinput_counts(counts(dx, w), counts(dy, h));
+                        return;
+                    }
+                    plan => Some(plan),
+                }
+            }
+            InputMessage::Move { x, y } => sync.absolute_plan((x, y), RelPath::SendInput, sim, now),
+            _ => None,
+        };
+        match plan {
+            Some(Plan::Relative { cx, cy }) => sim.sendinput_counts(cx, cy),
+            Some(Plan::Absolute { px, py, .. } | Plan::Desktop { px, py }) => {
+                sim.sendinput_pixel(px, py);
+            }
+            _ => {}
+        }
+    }
+
+    /// What landed in AFKLink's windows, and what elsewhere.
+    pub(crate) fn landed_in(&self, pid: u32) -> Vec<&'static str> {
+        let there = self.landed.iter().filter(|l| l.1 == pid);
+        there.map(|l| l.0).collect()
+    }
+
     fn record(&mut self, out: Out) {
         let at = self.now.saturating_duration_since(self.t0);
         self.log.push((at, out));
@@ -514,6 +735,43 @@ impl World {
 
     fn layout(&self, hkl: Hkl) -> Option<&FakeLayout> {
         self.layouts.iter().find(|l| l.hkl == hkl)
+    }
+
+    fn note_typed(&mut self, scan: u16, shift: bool) {
+        let hkl = self.pending.map_or(self.focused, |(hkl, _)| hkl);
+        let made = self.layout(hkl).and_then(|l| {
+            let vk = l.keys.iter().find(|k| k.scan == scan)?.vk;
+            let state = KeyState {
+                shift,
+                altgr: false,
+                caps: false,
+            };
+            match l.produces(vk, scan, state) {
+                Produced::Char(unit) => char::from_u32(u32::from(unit)),
+                _ => None,
+            }
+        });
+        if let Some(c) = made {
+            self.typed.push((self.foreground, c));
+        }
+    }
+
+    /// The characters of the keys that went down in the driver's report.
+    fn watch_typed(&mut self, report: &Report) {
+        let Some((mods, keys)) = keyboard(report) else {
+            return;
+        };
+        for usage in keys {
+            let scan = (0x02..=0x56).find(|&s| scan_to_usage(s) == Some(usage));
+            if let (false, Some(scan)) = (self.last_keys.contains(&usage), scan) {
+                self.note_typed(scan, mods & LSHIFT != 0);
+            }
+        }
+    }
+
+    /// Everything typed, whatever the window.
+    pub(crate) fn typed_text(&self) -> String {
+        self.typed.iter().map(|&(_, c)| c).collect()
     }
 
     /// A Caps Lock key going down toggles the focused window's Caps Lock, if it reads it at once.
@@ -706,19 +964,48 @@ fn world(shared: &Shared) -> MutexGuard<'_, World> {
 pub(crate) struct FakeDevice(Shared);
 
 impl Driver for FakeDevice {
+    fn now(&self) -> Instant {
+        world(&self.0).now
+    }
+
     fn write(&mut self, report: &Report) -> Result<()> {
         let mut w = world(&self.0);
-        w.record(Out::Report(*report));
-        w.watch_hotkey(report);
-        w.watch_caps(report);
         if w.failures.pop_front().unwrap_or(false) {
+            w.record(Out::Refused(*report));
             bail!("simulated driver refusal");
+        }
+        w.record(Out::Report(*report));
+        if let Some((mods, keys)) = keyboard(report) {
+            let window = w.foreground;
+            if keys.iter().any(|k| !w.last_keys.contains(k)) {
+                w.land_key();
+            }
+            w.reported.push((window, mods, keys));
+            w.own_after = w.own_after.map(|left| left.saturating_sub(1));
+        }
+        if let Some((_, keys)) = keyboard(report) {
+            let (was, is) = (w.last_keys.contains(&NUMPAD6), keys.contains(&NUMPAD6));
+            let step = w.mouse_key_step(was, is);
+            w.step_cursor(|sim| sim.send_counts(step, 0));
+        }
+        w.watch_hotkey(report);
+        w.watch_typed(report);
+        w.watch_caps(report);
+        if w.own_after == Some(0) {
+            w.own_after = None;
+            w.foreground = OWN_WINDOW;
         }
         let now = w.now;
         if report[2] == 3 {
             let before = std::mem::replace(&mut w.device_buttons, report[3]);
+            let delay = w.cursor.as_ref().map_or(Duration::ZERO, |c| c.sim.delay);
+            w.button_reports
+                .push((now + delay, before & !report[3], report[3]));
             if let Some(game) = w.game.as_mut() {
                 game.report(before, report[3], now);
+            }
+            for _ in 0..(before & !report[3]).count_ones() {
+                w.land_at_cursor("release");
             }
             if report[3] & !before != 0 {
                 // The device applies its reports in order: the press lands after every move
@@ -728,9 +1015,13 @@ impl Driver for FakeDevice {
                     cursor.sim.position_after_sent()
                 });
                 if let Some(at) = at {
+                    w.land_at_cursor("press");
                     w.press_positions.push(at);
                 }
             }
+        }
+        if report[2] == 3 && report[8] != 0 {
+            w.land_at_cursor("wheel");
         }
         if let Some(cursor) = w.cursor.as_mut() {
             // The report reaches the simulated Windows, which shows it a moment later.
@@ -753,11 +1044,51 @@ impl Driver for FakeDevice {
 
 pub(crate) struct FakeSendInput(Shared);
 
+impl FakeSendInput {
+    pub(crate) fn of(h: &Harness) -> Self {
+        Self(h.shared.clone())
+    }
+}
+
 impl SendInputPath for FakeSendInput {
     /// Recorded; a wheel is counted as the real path counts its own.
     fn inject(&self, event: &InputMessage) -> Result<()> {
         let mut w = world(&self.0);
         w.record(Out::SendInput(event.clone()));
+        let front = w.pid_in_front();
+        match event {
+            InputMessage::Down { b } => {
+                w.sendinput_buttons.insert(*b);
+                w.show_button(0, super::button_bit(*b).unwrap());
+                w.land_at_cursor("press");
+            }
+            InputMessage::Up { b } => {
+                w.sendinput_buttons.remove(b);
+                w.sendinput_up(*b);
+            }
+            InputMessage::Wheel { .. } => w.land_at_cursor("wheel"),
+            InputMessage::Move { .. } | InputMessage::Rel { .. } => w.move_by_sendinput(event),
+            InputMessage::Key { d: 1, .. } => w.land_key(),
+            InputMessage::Text { .. } => w.landed.push(("text", front)),
+            _ => {}
+        }
+        if let InputMessage::Key { d, code, .. } = event {
+            if *d == 0 {
+                w.sendinput_down.remove(code);
+            } else {
+                w.sendinput_down.insert(code.clone());
+            }
+            if code == "Numpad6" {
+                let step = w.mouse_key_step(*d == 0, *d != 0);
+                w.step_cursor(|sim| sim.sendinput_counts(step, 0));
+            }
+        }
+        if let InputMessage::Key { d: 1, code, .. } = event {
+            let shift = w.sendinput_mods & LSHIFT != 0;
+            if let Some(scan) = code_to_vk(code).and_then(|(vk, _)| vk_to_scan(vk)) {
+                w.note_typed(scan, shift);
+            }
+        }
         if matches!(event, InputMessage::Wheel { .. }) {
             let one = WheelTally {
                 sendinput: 1,
@@ -776,6 +1107,10 @@ impl SendInputPath for FakeSendInput {
         let mut w = world(&self.0);
         w.sendinput_mods = 0;
         w.sendinput_keys.clear();
+        w.sendinput_down.clear();
+        for b in std::mem::take(&mut w.sendinput_buttons) {
+            w.sendinput_up(b);
+        }
         w.record(Out::SendInputRelease);
     }
 
@@ -783,8 +1118,19 @@ impl SendInputPath for FakeSendInput {
         world(&self.0).sendinput_keys.iter().any(|k| k == code)
     }
 
-    fn holds_button(&self, _: u8) -> bool {
-        false
+    fn holds_button(&self, b: u8) -> bool {
+        world(&self.0).sendinput_buttons.contains(&b)
+    }
+
+    fn let_up(&self, b: u8) {
+        let mut w = world(&self.0);
+        w.record(Out::SendInput(InputMessage::Up { b }));
+        w.sendinput_up(b);
+    }
+
+    fn holds_any(&self) -> bool {
+        let w = world(&self.0);
+        w.sendinput_mods != 0 || !w.sendinput_keys.is_empty()
     }
 
     fn other_key_pressed(&self, modifier: bool, was_held: bool) {
@@ -900,11 +1246,20 @@ impl Keyboard for FakeKeyboard {
     fn focused_layout(&mut self) -> Option<Hkl> {
         let mut w = world(&self.0);
         w.settle();
-        Some(w.focused)
+        (!w.layout_unreadable).then_some(w.focused)
     }
 
     fn focus(&mut self) -> Option<usize> {
         Some(world(&self.0).focus_window)
+    }
+
+    fn top_level(&mut self) -> Option<usize> {
+        let window = world(&self.0).foreground;
+        (window != 0).then_some(window)
+    }
+
+    fn own_window(&mut self) -> bool {
+        world(&self.0).foreground == OWN_WINDOW
     }
 
     fn installed_layouts(&mut self) -> Vec<Hkl> {
@@ -919,6 +1274,12 @@ impl Keyboard for FakeKeyboard {
         world(&self.0).layout(hkl).map_or(0, |l| l.scan_for_vk(vk))
     }
 
+    fn vk_for_scan(&mut self, scan: u16, hkl: Hkl) -> u8 {
+        world(&self.0).layout(hkl).map_or(0, |l| {
+            l.keys.iter().find(|k| k.scan == scan).map_or(0, |k| k.vk)
+        })
+    }
+
     fn produces(&mut self, vk: u8, scan: u16, state: KeyState, hkl: Hkl) -> Produced {
         world(&self.0)
             .layout(hkl)
@@ -929,12 +1290,14 @@ impl Keyboard for FakeKeyboard {
         world(&self.0).caps
     }
 
-    fn request_layout(&mut self, hkl: Hkl) -> Result<(), &'static str> {
+    fn request_layout(&mut self, hkl: Hkl) -> std::result::Result<(), String> {
         let mut w = world(&self.0);
         if w.request_refused {
-            return Err("refused");
+            return Err("refused".to_owned());
         }
         w.record(Out::Request(hkl));
+        let window = w.foreground;
+        w.requested.push(window);
         if w.takes_request {
             let at = w.now + w.request_delay;
             w.pending = Some((hkl, at));
@@ -942,13 +1305,176 @@ impl Keyboard for FakeKeyboard {
         Ok(())
     }
 
-    fn language_hotkey(&mut self) -> LanguageHotkey {
-        world(&self.0).hotkey
+    fn language_hotkey(&mut self) -> Result<LanguageHotkey, u32> {
+        Ok(world(&self.0).hotkey)
+    }
+}
+
+/// The watch for a person at the PC: like the real one, it answers «here» while nobody holds it.
+struct FakePerson(Shared);
+
+impl Person for FakePerson {
+    fn watch(&mut self) {
+        world(&self.0).person_watched = true;
+    }
+
+    fn absent_for(&self, _: Instant) -> Duration {
+        let w = world(&self.0);
+        if w.person_watched {
+            w.person_absent
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn let_go(&mut self) {
+        world(&self.0).person_watched = false;
+    }
+}
+
+/// Whose windows are where: AFKLink's top-level windows are their own handles, [`OWN_WINDOW`] the
+/// one in front.
+pub(crate) struct FakeDesk(Shared);
+
+impl FakeDesk {
+    pub(crate) fn of(h: &Harness) -> Self {
+        Self(h.shared.clone())
+    }
+}
+
+impl Desk for FakeDesk {
+    fn owner_in_front(&mut self) -> Option<WindowOwner> {
+        let mut w = world(&self.0);
+        let pid = w.pid_in_front();
+        w.window_looks += 1;
+        (!w.windows_unreadable).then_some(WindowOwner {
+            pid,
+            no_activate: false,
+            hwnd: if pid == OURS { OWN_WINDOW } else { 0x10 },
+        })
+    }
+
+    fn window_at(&mut self, pixel: (i32, i32)) -> Option<WindowAt> {
+        let mut w = world(&self.0);
+        w.window_looks += 1;
+        (!w.windows_unreadable).then(|| w.window_at(pixel))
+    }
+
+    fn never_activates(&mut self, _: usize) -> bool {
+        world(&self.0).no_activate
+    }
+
+    fn cursor(&mut self) -> Option<(i32, i32)> {
+        let mut w = world(&self.0);
+        let now = w.now;
+        let cursor = w.cursor.as_mut()?;
+        cursor.sim.now = cursor.sim.now.max(now);
+        cursor.sim.look().ok().map(|look| (look.x, look.y))
+    }
+
+    fn sent_onto(&mut self) -> Option<(i32, i32)> {
+        let w = world(&self.0);
+        w.cursor.as_ref()?.sync.sent_onto(w.now)
+    }
+
+    fn headed_to(&mut self) -> Option<(i32, i32)> {
+        let mut w = world(&self.0);
+        let now = w.now;
+        let cursor = w.cursor.as_mut()?;
+        cursor.sim.now = cursor.sim.now.max(now);
+        cursor.sync.press_target(&mut cursor.sim, now)
+    }
+
+    fn motion(&mut self) -> Motion {
+        world(&self.0).motion.clone()
+    }
+
+    fn now(&mut self) -> Instant {
+        world(&self.0).now
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        world(&self.0).now += duration;
+    }
+
+    fn mouse_keys_on(&mut self) -> Option<bool> {
+        Some(world(&self.0).mouse_keys)
+    }
+
+    fn button_down(&mut self, b: u8) -> bool {
+        let w = world(&self.0);
+        w.buttons_at(w.now) & super::button_bit(b).unwrap() != 0
+    }
+}
+
+/// The PC as the game guard reads it on arrival. It refuses the game the front.
+pub(crate) struct FakeGuard(Shared);
+
+impl FakeGuard {
+    pub(crate) fn of(h: &Harness) -> Self {
+        Self(h.shared.clone())
+    }
+}
+
+impl GuardHost for FakeGuard {
+    fn foreground(&mut self) -> usize {
+        world(&self.0).foreground
+    }
+    fn window_pid(&mut self, window: usize) -> u32 {
+        let w = world(&self.0);
+        let of = w.windows.iter().find(|(_, at)| at.hwnd == window);
+        of.map_or(OTHERS, |(_, at)| at.pid)
+    }
+    fn describe(&mut self, _: usize) -> ForegroundInfo {
+        ForegroundInfo {
+            pid: OTHERS,
+            exe: Ok("notepad.exe".into()),
+            elevated: Ok(false),
+            agent_elevated: Ok(false),
+        }
+    }
+    fn set_foreground(&mut self, _: usize) -> std::result::Result<bool, String> {
+        Ok(false)
+    }
+    fn unassigned_key(&mut self) -> std::result::Result<bool, String> {
+        Ok(false)
+    }
+    fn raise(&mut self, _: usize) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    fn screen(&mut self) -> (i32, i32) {
+        world(&self.0).screen
+    }
+    fn window_at(&mut self, px: i32, py: i32) -> std::result::Result<WindowAt, String> {
+        let w = world(&self.0);
+        if w.windows_unreadable {
+            return Err("no window there".into());
+        }
+        Ok(w.window_at((px, py)))
+    }
+    fn press_target(&mut self) -> Option<(i32, i32)> {
+        FakeDesk(self.0.clone()).headed_to()
+    }
+    fn foreground_elevation(&mut self) -> Option<Elevation> {
+        world(&self.0).elevation.clone()
+    }
+    fn driver_open(&self) -> bool {
+        true
+    }
+    fn held_buttons(&mut self) -> u32 {
+        world(&self.0).device_buttons.count_ones()
+    }
+    fn gui_thread(&mut self, window: usize) -> std::result::Result<GuiThread, String> {
+        Ok(GuiThread {
+            mode: None,
+            focus_root: window,
+        })
     }
 }
 
 pub(crate) struct FakeHost {
     world: Shared,
+    desk: FakeDesk,
     sendinput: FakeSendInput,
     keyboard: FakeKeyboard,
 }
@@ -969,7 +1495,7 @@ impl Host for FakeHost {
     }
 
     fn screen_size(&mut self) -> (i32, i32) {
-        (1000, 1000)
+        world(&self.world).screen
     }
 
     /// The simulated cursor, as `GetCursorPos` would say at the world's time; without one, nothing
@@ -996,6 +1522,10 @@ impl Host for FakeHost {
 
     fn sendinput(&self) -> &dyn SendInputPath {
         &self.sendinput
+    }
+
+    fn desk(&mut self) -> &mut dyn Desk {
+        &mut self.desk
     }
 
     fn keyboard(&mut self) -> &mut dyn Keyboard {
@@ -1071,6 +1601,8 @@ impl Harness {
             target: Target::Allowed,
             sendinput_mods: 0,
             sendinput_keys: Vec::new(),
+            sendinput_down: std::collections::BTreeSet::new(),
+            sendinput_buttons: std::collections::BTreeSet::new(),
             repeat_stops: 0,
             layouts,
             focused,
@@ -1099,17 +1631,45 @@ impl Harness {
             queued_moves: Vec::new(),
             game: None,
             device_buttons: 0,
+            windows_buttons: 0,
+            button_reports: Vec::new(),
+            sendinput_ups_lost: false,
             press_positions: Vec::new(),
             probes: Vec::new(),
             hid_buttons: Vec::new(),
+            reported: Vec::new(),
+            requested: Vec::new(),
+            own_after: None,
+            layout_unreadable: false,
+            person_watched: false,
+            person_absent: Duration::MAX,
+            typed: Vec::new(),
+            motion: Motion::default(),
+            screen: (1000, 1000),
+            ours_at: Vec::new(),
+            windows: Vec::new(),
+            landed_on: Vec::new(),
+            landed: Vec::new(),
+            no_activate: false,
+            mouse_keys: false,
+            mouse_key_steps: (0, 0),
+            windows_unreadable: false,
+            window_looks: 0,
         }));
         let host = FakeHost {
             world: shared.clone(),
+            desk: FakeDesk(shared.clone()),
             sendinput: FakeSendInput(shared.clone()),
             keyboard: FakeKeyboard(shared.clone()),
         };
+        let mut state = State::new(FakeDevice(shared.clone()));
+        state.motion = shared.lock().unwrap().motion.clone();
+        let mut rt = HidRuntime::new(state, host);
+        let mut follow = Follow::with(Box::new(FakePerson(shared.clone())));
+        follow.begin(&mut FakeKeyboard(shared.clone()));
+        rt.typist.follow = Arc::new(Mutex::new(follow));
         Self {
-            rt: HidRuntime::new(State::new(FakeDevice(shared.clone())), host),
+            rt,
             shared,
             now: t0,
             t0,
@@ -1200,7 +1760,9 @@ impl Harness {
     }
 
     fn sync(&self) {
-        self.world().now = self.now;
+        let mut w = self.world();
+        w.now = self.now;
+        w.settle();
     }
 
     /// Move the clock to `ms` after the start, working the queue on the way.

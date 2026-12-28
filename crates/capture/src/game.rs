@@ -977,13 +977,12 @@ const UNTITLED_MIN_AREA: u64 = 320 * 240;
 
 /// The windows the desktop app's picker offers: visible, on this desktop, not owned by another
 /// window, not a tool window, not the shell's, not this app's own — each with its exe's full path
-/// (a window whose path cannot be read cannot be bound, and is left out). By program and title.
+/// (a window whose path cannot be read cannot be bound, and is left out).
+///
+/// Front to back, as Windows walks them: the window used last is first (after any always on top),
+/// and minimized ones stand at the end, so the game or launcher just opened needs no looking for.
 pub fn list_windows() -> Result<Vec<WindowChoice>, String> {
-    let (mut out, unreadable) = picker_walk(true, top_level_windows()?)?;
-    out.sort_by(|a, b| {
-        (a.exe_name.to_lowercase(), a.title.to_lowercase())
-            .cmp(&(b.exe_name.to_lowercase(), b.title.to_lowercase()))
-    });
+    let (out, unreadable) = picker_walk(true, top_level_windows()?)?;
     tracing::debug!(
         listed = out.len(),
         left_out_unreadable = unreadable,

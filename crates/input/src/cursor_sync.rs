@@ -1624,8 +1624,11 @@ impl CursorSync {
     /// ours is still on its way (sent under [`REFLECT_TIMEOUT`] ago), where it is taking the cursor
     /// — exact mode's aim, the last absolute move's pixel (a tap is `m`, `d`, `u` back to back, and
     /// the `d` must be judged where the `m` puts it, not where the cursor still is), else where the
-    /// sends not shown yet land at the gain they were made for (a HID placement's step, a camera
-    /// move) — else where the cursor is. `None` when the cursor cannot be read. A press waiting for
+    /// sends not shown yet land at the gain they were made for (a HID placement's step) — else where
+    /// the cursor is. A prediction, and one the viewer can lead: a camera move is not in the books at
+    /// all, and the aim is the pointer's own word, while the cursor goes by the hand's motion. What
+    /// must not be fooled looks where the cursor is once it has shown (`crate::landing`). `None` when
+    /// the cursor cannot be read. A press waiting for
     /// a HID placement onto another monitor lands on its pixel or not at all: the router, which owns
     /// the placement, answers for that press.
     pub(crate) fn press_target(
@@ -1663,6 +1666,14 @@ impl CursorSync {
             (f64::from(at.0) + rest.0).round() as i32,
             (f64::from(at.1) + rest.1).round() as i32,
         ))
+    }
+
+    /// The pixel an absolute move (`m`, a point move) sent under [`REFLECT_TIMEOUT`] ago named, when
+    /// no other motion came after it.
+    pub(crate) fn sent_onto(&self, now: Instant) -> Option<(i32, i32)> {
+        let fresh = |s: &Sent| now.saturating_duration_since(s.at) < REFLECT_TIMEOUT;
+        self.point_target
+            .filter(|_| self.aim.is_none() && self.pending.iter().any(fresh))
     }
 
     /// The foreground window's elevation, looked at afresh (not from the 200 ms cache: a text is

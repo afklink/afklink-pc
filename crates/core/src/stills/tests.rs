@@ -16,7 +16,7 @@ use crate::game::{
 };
 use crate::game_access::{GameShown, ListedGame};
 use crate::places::{GamesSource, Listed, MonitorFacts, Selected};
-use crate::secure_desktop::{ordinary, SecureDesktop};
+use crate::secure_desktop::{ordinary, SecureDesktop, ANSWERS_WITHIN};
 
 const PRIMARY: &str = "1a90f3e5aa00aa00aa00aa00aa00aa00";
 const LEFT: &str = "7d31c0a2bb00bb00bb00bb00bb00bb00";
@@ -773,14 +773,14 @@ fn a_protected_screen_is_never_captured() {
     locked.observe(now, 0, Some(afklink_protocol::SecureDesktopKind::Lock));
     let source = windowed();
     for state in [None, Some(&silent), Some(&locked)] {
-        *lock(&source.desktop) = ordinary(state, now);
+        *lock(&source.desktop) = ordinary(state, now, ANSWERS_WITHIN);
         for target in [WINDOW, StillTarget::Monitor(PRIMARY.into())] {
             assert_eq!(miss(&source, &target), StillMiss::No("protected"));
         }
     }
     assert!(source.captures().is_empty());
     locked.observe(now, 1, None);
-    *lock(&source.desktop) = ordinary(Some(&locked), now);
+    *lock(&source.desktop) = ordinary(Some(&locked), now, ANSWERS_WITHIN);
     assert!(shot(&source, &WINDOW, &Arc::new(AtomicBool::new(false))).is_ok());
 }
 
@@ -987,6 +987,7 @@ fn served_games(mode: CaptureMode) -> (Arc<PlacesCell>, Arc<CaptureModeCell>, Po
         .with_games(GamesSource {
             table: Arc::new(WindowTable::new()),
             policy: Arc::new(move || lock(&now).clone()),
+            no_game: Arc::new(|| false),
             launch: Arc::new(HelperLaunch::new()),
         })
         .with_stills();
@@ -1311,6 +1312,7 @@ fn a_lost_answer_with_nine_places_closes_nothing() {
         .with_games(GamesSource {
             table: Arc::new(WindowTable::new()),
             policy: Arc::new(move || policy.clone()),
+            no_game: Arc::new(|| false),
             launch: Arc::new(HelperLaunch::new()),
         })
         .with_stills();

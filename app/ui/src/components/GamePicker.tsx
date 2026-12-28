@@ -35,6 +35,27 @@ function keyed(windows: GameWindowDto[]): { key: string; w: GameWindowDto }[] {
 }
 
 /**
+ * Whether `path` is the game's own program: `GameBinding::exe_matches` in Rust, rule for rule (its
+ * `trim` is Unicode White_Space, which JS's is not).
+ */
+export function isGameExe(gameExe: string, path: string): boolean {
+  const normalized = (p: string) =>
+    p
+      .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
+      .replaceAll("/", "\\")
+      .toLowerCase();
+  return normalized(gameExe) === normalized(path);
+}
+
+/**
+ * The windows offered as the launcher of the game at `gameExe`: titled ones (a launcher is told by
+ * its title), and not the game's own, which Rust refuses (`launcher_pick`).
+ */
+export function launcherWindows(windows: GameWindowDto[], gameExe: string): GameWindowDto[] {
+  return windows.filter((w) => w.title.trim() !== "" && !isGameExe(gameExe, w.exe_path));
+}
+
+/**
  * «Окно игры»: the open windows of other apps, each by its app's exe and its title; one press binds
  * it. Opened by Settings' «Выбрать» (`GameOnlySettings`) and by the main view's «Выбрать игру»
  * (`HomeCard`), whose choice turns «Только игра» on as well. Read when the dialog opens and on
@@ -63,7 +84,7 @@ export function WindowPicker({
   hint,
   refusal = null,
   note,
-  titled = false,
+  launcherOf,
 }: {
   onPick: (w: GameWindowDto) => void;
   onClose: () => void;
@@ -75,8 +96,8 @@ export function WindowPicker({
   refusal?: string | null;
   /** What to know before the choice, over the list (the launcher's warning). */
   note?: ReactNode;
-  /** Only windows with a title: a launcher is told by its title. */
-  titled?: boolean;
+  /** The exe of the game whose launcher is picked: only `launcherWindows` are listed. */
+  launcherOf?: string;
 }) {
   const t = useT();
   const [listing, setListing] = useState<Listing>({ kind: "loading" });
@@ -123,13 +144,16 @@ export function WindowPicker({
     return () => window.clearTimeout(stopTimer.current);
   }, [load]);
 
-  // A launcher is told by its title: untitled windows are not offered for it.
-  const windows =
-    listing.kind === "ready" && titled
-      ? listing.windows.filter((w) => w.title.trim() !== "")
-      : listing.kind === "ready"
-        ? listing.windows
-        : [];
+  const listed = listing.kind === "ready" ? listing.windows : [];
+  const windows = launcherOf === undefined ? listed : launcherWindows(listed, launcherOf);
+  const left = listed.length - windows.length;
+  useEffect(() => {
+    if (listing.kind !== "ready" || left === 0) return;
+    // biome-ignore lint/suspicious/noConsole: once per read, a count only
+    console.debug(
+      `[games] launcher picker: ${left} of ${listing.windows.length} windows not offered (untitled, or the game's own)`,
+    );
+  }, [listing, left]);
   // What a re-read leaves on screen, dimmed only past 150 ms; back at once with the answer.
   const dim = cn(
     "transition-opacity",

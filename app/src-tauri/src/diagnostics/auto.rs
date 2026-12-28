@@ -10,8 +10,10 @@
 //! - `offline`: the link came back after [`limits::AGENT_AUTO_OUTAGE_MS`] or more of awake time
 //!   down ([`Outage`]; not the first connection, not sleep, not a refusal by the server).
 //! - `session_failed`: a session ended on the agent's side with an error reason
-//!   ([`FAILED_REASONS`]), with no sleep of the PC in it ([`Auto::session_ended`]); its own file's
-//!   tail goes in, its id first in `session_ids`.
+//!   ([`FAILED_REASONS`]), or the agent told a failure its end's reason does not say
+//!   ([`TOLD_FAILURES`]: an offer refused at the device key check, a session without a picture);
+//!   with no sleep of the PC in it ([`Auto::failed`]); its own file's tail goes in, its id first in
+//!   `session_ids`.
 //! - `stall`: the stall watch logged an error (`stall_watch`); it only posts a note
 //!   ([`stall_seen`], never waits). One report per hang: its repeats are counted
 //!   ([`Auto::stall_noted`]).
@@ -107,10 +109,26 @@ pub(crate) const FAILED_REASONS: [&str; 7] = [
     end_reason::INTERNAL_ERROR,
 ];
 
-/// The failures a sleep in the session explains ([`Auto::session_ended`]): its link's. The server
+/// The details of [`AgentEvent::SessionFailed`] that make a session `session_failed`: the device key
+/// check's refusals of an offer, and an end without a picture. Not `nonce_stale` (the viewer tries
+/// again with a fresh number) nor `key_revoked` (somebody's decision). An end's own reason is never
+/// looked up here: turning «Доверенные устройства» on ends sessions with `key_required` too.
+pub(crate) const TOLD_FAILURES: [&str; 8] = [
+    "key_required",
+    "key_unknown",
+    "key_unconfirmed",
+    "admit_refused",
+    "proof_invalid",
+    "fingerprint_changed",
+    "key_list_damaged",
+    AgentEvent::NO_FRAME,
+];
+
+/// The failures a sleep in the session explains ([`Auto::failed`]): its link's. The server
 /// ended the session at the sleep, and the link the agent kept times out after the wake. A capture,
 /// encoder or internal failure after a sleep is still the agent's own.
-pub(crate) const SLEEP_EXPLAINS: [&str; 3] = [
+pub(crate) const SLEEP_EXPLAINS: [&str; 4] = [
+    AgentEvent::NO_FRAME,
     end_reason::ICE_TIMEOUT,
     end_reason::ICE_RESTART_FAILED,
     end_reason::PEER_ERROR,
@@ -926,9 +944,63 @@ impl Auto {
         );
     }
 
-    /// A session ended with `reason` at `at`. A link failure ([`SLEEP_EXPLAINS`]) after the PC slept
-    /// during the session is not reported: Windows' sleep said goodbye to the server, which ended
-    /// the session then, and what the agent ends after the wake is that session's remains.
+    /// What the agent said, at `at`: the link's and the sessions' events; the others are not ours.
+    pub(crate) fn agent_event(&mut self, event: AgentEvent, at: Clocks, now: u64, log_on: bool) {
+        match event {
+            AgentEvent::SignalingConnected { .. } => {
+                self.connected(at, now, log_on);
+            }
+            AgentEvent::SignalingDisconnected => {
+                self.disconnected(at);
+                tracing::debug!(
+                    pending = self.pending_len(),
+                    "diagnostics: auto: the link to the server is down; reports wait, the outage \
+                     is timed"
+                );
+            }
+            AgentEvent::SignalingRefused(_) => {
+                self.refused(at);
+                tracing::debug!(
+                    pending = self.pending_len(),
+                    "diagnostics: auto: the server refused the agent; reports wait, and this \
+                     outage is not reported as offline"
+                );
+            }
+            AgentEvent::SessionStarted { session_id, .. } => self.session_started(&session_id, at),
+            AgentEvent::SessionFailed { session_id, detail } => {
+                self.session_told(&session_id, detail, at, now, log_on);
+            }
+            AgentEvent::SessionEnded { session_id, reason } => {
+                self.session_ended(&session_id, &reason, at, now, log_on);
+            }
+            _ => {}
+        }
+    }
+
+    /// The agent told a failure of a session about to end, or just ended by its viewer's goodbye
+    /// ([`AgentEvent::SessionFailed`]).
+    pub(crate) fn session_told(
+        &mut self,
+        session_id: &str,
+        detail: &str,
+        at: Clocks,
+        now: u64,
+        log_on: bool,
+    ) -> Option<Fire> {
+        if !TOLD_FAILURES.contains(&detail) {
+            tracing::debug!(
+                session = session_id,
+                detail,
+                "diagnostics: auto: a refusal that is no failure to report"
+            );
+            return None;
+        }
+        let started = self.sessions.iter().find(|(id, _)| id == session_id);
+        let started = started.map(|(_, start)| *start);
+        self.failed(session_id, detail, started, at, now, log_on)
+    }
+
+    /// A session ended with `reason` at `at`.
     pub(crate) fn session_ended(
         &mut self,
         session_id: &str,
@@ -951,6 +1023,22 @@ impl Auto {
             );
             return None;
         }
+        self.failed(session_id, reason, started, at, now, log_on)
+    }
+
+    /// A session that `started` then failed with `reason` at `at`. A link failure
+    /// ([`SLEEP_EXPLAINS`]) after the PC slept during the session is not reported: Windows' sleep
+    /// said goodbye to the server, which ended the session then, and what the agent ends after the
+    /// wake is that session's remains.
+    fn failed(
+        &mut self,
+        session_id: &str,
+        reason: &str,
+        started: Option<Clocks>,
+        at: Clocks,
+        now: u64,
+        log_on: bool,
+    ) -> Option<Fire> {
         match started {
             Some(start) => {
                 let ms = at.tick_ms.saturating_sub(start.tick_ms);
@@ -979,11 +1067,19 @@ impl Auto {
                      not a link failure); a failure on this side"
                 );
             }
+            None if TOLD_FAILURES.contains(&reason) && reason != AgentEvent::NO_FRAME => {
+                tracing::debug!(
+                    session = session_id,
+                    reason,
+                    "diagnostics: auto: an offer refused at the device key check; no session ran, \
+                     so no sleep to judge it by"
+                );
+            }
             None => tracing::debug!(
                 session = session_id,
                 reason,
-                "diagnostics: auto: a session failed whose start was not seen (events missed, or \
-                 too many timed); judged without its sleep"
+                "diagnostics: auto: a session failed whose start is not known (told after its \
+                 end, events missed, or too many timed); judged without its sleep"
             ),
         }
         let fired = Fired::new(
@@ -1765,38 +1861,7 @@ async fn run(
             Duration::from_millis(auto.next_wake(clocks().tick_ms, upload::now_ms()).max(10));
         tokio::select! {
             event = events.recv() => match event {
-                Ok(AgentEvent::SignalingConnected { .. }) => {
-                    auto.connected(clocks(), upload::now_ms(), log_on(&app));
-                }
-                Ok(AgentEvent::SignalingDisconnected) => {
-                    auto.disconnected(clocks());
-                    tracing::debug!(
-                        pending = auto.pending_len(),
-                        "diagnostics: auto: the link to the server is down; reports wait, the outage \
-                         is timed"
-                    );
-                }
-                Ok(AgentEvent::SignalingRefused(_)) => {
-                    auto.refused(clocks());
-                    tracing::debug!(
-                        pending = auto.pending_len(),
-                        "diagnostics: auto: the server refused the agent; reports wait, and this \
-                         outage is not reported as offline"
-                    );
-                }
-                Ok(AgentEvent::SessionStarted { session_id, .. }) => {
-                    auto.session_started(&session_id, clocks());
-                }
-                Ok(AgentEvent::SessionEnded { session_id, reason }) => {
-                    auto.session_ended(
-                        &session_id,
-                        &reason,
-                        clocks(),
-                        upload::now_ms(),
-                        log_on(&app),
-                    );
-                }
-                Ok(_) => {}
+                Ok(event) => auto.agent_event(event, clocks(), upload::now_ms(), log_on(&app)),
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
                     auto.lagged();
                     tracing::debug!(

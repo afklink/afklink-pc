@@ -38,15 +38,21 @@
 //! - **A press lands only on the game.** The window under the pixel a button press will land on
 //!   (`WindowFromPoint` at the planner's target), or its top-level window, must belong to the game's
 //!   process — compared by process id, no process opened. An always-on-top window swallows no click.
+//!   This guard asks on arrival, by the planner's prediction, which sets the covered mark below. For a
+//!   guest (and an owner no confirmed key signed for) the same rule is asked once more at the instant
+//!   the press goes, of where the cursor then really is (`crate::landing`): the prediction can be led
+//!   astray, and the press may have waited. One dropped there marks nothing.
 //! - **A covered game is not taken as in front.** The game can have the front and still lie under
 //!   another program's window (one always on top, or one the game fell below after a relaunch).
 //!   A press dropped by the press rule while the game has the front marks the game covered: from
 //!   then the focus watch ([`GameGuard::watch`]) reports it unfocused, so the viewer sees that the
 //!   game is not in focus instead of presses vanishing. A press that lands on the game, or any
 //!   change of the look (the game loses the front, is not shown, its window changes), clears the
-//!   mark. The guard does nothing about such a cover: it asks and raises only while another window
-//!   has the front. Raising a game that has it — made always on top over a window that is — is the
-//!   game helper's, which can do it for an elevated game too (the agent cannot).
+//!   mark. For [`RETURN_SETTLES`] after the front came to the game from another window, such a press
+//!   is dropped but marks nothing: that window may still be on top for a moment. The guard does
+//!   nothing about such a cover: it asks and raises only while another window has the front.
+//!   Raising a game that has it — made always on top over a window that is — is the game helper's,
+//!   which can do it for an elevated game too (the agent cannot).
 //! - **No escape keys.** Win (alone or in any combination), Alt+Tab, Alt+Esc, Ctrl+Esc and
 //!   Ctrl+Shift+Esc are dropped before injection, whichever key comes second, as is every `combo`
 //!   (`ctrl_alt_del`). A dropped key-down's release is dropped with it, and a release of a key that
@@ -79,10 +85,11 @@
 //! second while anything was dropped
 //! or blocked (`covered` says the mark). The covered mark's setting (with the window over the
 //! game: its exe and elevation), a change of that window, and its clearing (and why) are each a
-//! line. The arming says the refused attempt; the line of another window in front says
-//! `armed`; each press taken while armed says what was decided — the click at `P` and the window
-//! under it, or why not; the game's return after a spell says whether an activation click came
-//! first. `trace`: every event held back. The guard also feeds
+//! line; a press that marks nothing because the game has only just come back has its own. The arming
+//! says the refused attempt; the line of another window in front says `armed`; each press
+//! taken while armed says what was decided — the click at `P` and the window under it, or why not;
+//! the game's return after a spell says whether an activation click came first. `trace`: every
+//! event held back. The guard also feeds
 //! the key log (`crate::key_log`), which names only the viewer's own keys (`k.src`) or the
 //! combination a line is about.
 
@@ -105,6 +112,12 @@ mod tests;
 /// The game is asked back to the front at most this often, and only on the viewer's input: each
 /// refused attempt flashes the game's taskbar button.
 pub(crate) const FOCUS_ATTEMPT_EVERY: Duration = Duration::from_secs(2);
+
+/// How long after the front came to the game from another window a press over another program's
+/// window does not mark the game covered: Windows gives the front first and reorders the windows a
+/// moment later, so the viewer's press right behind the move that brought the game back (measured:
+/// 0.25 ms) still finds the other window on top. A cover that stays marks at the first press after.
+pub(crate) const RETURN_SETTLES: Duration = Duration::from_millis(300);
 
 /// The aggregate line: one per this long while anything happens.
 const STATS_EVERY: Duration = Duration::from_secs(1);
@@ -161,7 +174,7 @@ fn on_game(at: &WindowAt, game_pid: u32) -> bool {
 /// Where a press (or the wheel) may land in `window`: by the press rule ([`on_game`]); a launcher's
 /// window only inside itself — its top-level window is the launcher's, of its process — never
 /// another top-level window of its process (a dropdown, a dialog).
-fn lands_in(at: &WindowAt, window: &GameInputWindow) -> bool {
+pub(crate) fn lands_in(at: &WindowAt, window: &GameInputWindow) -> bool {
     if window.launcher {
         at.root == window.hwnd && at.root_pid == window.pid
     } else {
@@ -613,6 +626,9 @@ pub(crate) struct GameGuard {
     /// it at the press point: that top-level window and its process. While set, the focus watch
     /// reports the game unfocused; cleared when a press lands on the game, or the look changes.
     covered: Option<(usize, u32)>,
+    /// When the front came to the game from another window; `None` when the look now came about
+    /// otherwise. For [`RETURN_SETTLES`] from then nothing marks the game covered.
+    returned_at: Option<Instant>,
 }
 
 impl GameGuard {
@@ -751,6 +767,11 @@ impl GameGuard {
         if before == Some(next) {
             return (next, false);
         }
+        self.returned_at = matches!(
+            (before, next),
+            (Some(Look::Away { .. }), Look::Focused { .. })
+        )
+        .then_some(now);
         // A cover found under a press belongs to the look it was found in.
         if let Some((root, pid)) = self.covered.take() {
             tracing::debug!(
@@ -1448,6 +1469,34 @@ impl GameGuard {
                         );
                     } else {
                         tracing::trace!(button, "game input: press dropped (still covered)");
+                    }
+                    return None;
+                }
+                // The game has only just come back: the window it came from may still be on top.
+                if let Some(since) = self
+                    .returned_at
+                    .map(|at| now.saturating_duration_since(at))
+                    .filter(|since| *since < RETURN_SETTLES)
+                {
+                    if self.lines.admit(now, "press dropped") {
+                        tracing::debug!(
+                            button,
+                            px,
+                            py,
+                            window = %format!("{:#x}", at.hwnd),
+                            top_level = %format!("{:#x}", at.root),
+                            pid = at.root_pid,
+                            game_pid = window.pid,
+                            since_return_us = since.as_micros() as u64,
+                            "game input: press dropped: another program's window is over the game \
+                             there, but the game has only just come back to the front: not taken \
+                             as covered"
+                        );
+                    } else {
+                        tracing::trace!(
+                            button,
+                            "game input: press dropped (the game has only just come back)"
+                        );
                     }
                     return None;
                 }

@@ -19,13 +19,15 @@ export interface ToastSpec {
   /** A lucide icon, coloured by the caller for the toast's tone. */
   icon: ReactNode;
   text: string;
+  /** A small muted line under the text: what to do. It wraps and is never cut. */
+  hint?: string | undefined;
   /** At most one button (Retry). */
   action?: ReactNode;
 }
 
 /**
  * Where a toast appears. The caller places it (`className`): on the main view it floats in the
- * status hero's top air, full width, so it takes no row of its own and covers nothing. This element
+ * status hero's top air, full width, so it takes no row of its own. This element
  * is the live region and stays mounted while its view is, so a toast appearing in it is announced.
  * Clicks pass through it everywhere but the toast itself.
  */
@@ -72,7 +74,10 @@ export function Toast({ toast }: { toast: ToastSpec | null }) {
       <span aria-hidden="true" className="flex shrink-0 [&_svg]:size-4">
         {view.icon}
       </span>
-      <p className="min-w-0 flex-1 truncate">{view.text}</p>
+      <div className="min-w-0 flex-1">
+        <p className="truncate">{view.text}</p>
+        {view.hint ? <p className="text-balance text-hint text-muted">{view.hint}</p> : null}
+      </div>
       {view.action ? <span className="flex shrink-0">{view.action}</span> : null}
     </div>
   );

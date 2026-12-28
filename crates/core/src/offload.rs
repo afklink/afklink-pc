@@ -32,28 +32,24 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, watch};
 
-/// How long a session's start waits for its blocking steps together — the encoder, the capture's
-/// start, the input's opening — before it gives the session up.
+/// How long a session's start waits for its blocking steps together — the encoder and the input's
+/// opening — before it gives the session up. (The capture starts later, on the session's encode
+/// thread, with a limit of its own: `crate::pipeline::CAPTURE_START_FATAL_AFTER`.)
 ///
-/// The steps are quick on a PC at rest: a WGC start takes 50–300 ms (`D3D11CreateDevice`,
-/// `CreateForMonitor`, `StartCapture` on the capture thread), and the first input session probes
-/// and opens the driver in well under a second. But all three can be slow for reasons that are not
-/// a fault: on a laptop with two GPUs `D3D11CreateDevice` wakes the discrete one from its power-down
-/// (one to several seconds); a game holding the GPU at 100% queues the capture's device and its
-/// first frame pool behind its own work; the first SetupDi enumeration of the input driver after a
-/// boot or a driver install walks the whole device tree; and the input driver's slot lock may be
-/// held a moment by the game-focus watch or a release in progress. Giving such a start up costs the
-/// viewer the session for nothing, so the bound is ten seconds: a few times the slowest of these
-/// together. Still short enough that a start that cannot come up ends with a reason the viewer is
-/// told (`capture_error`, `encoder_error`, `internal_error`) instead of leaving it waiting, and the
-/// orchestrator — which serves nothing else while it awaits the steps — is back within it. Each
-/// step's time is said at info when it passes [`SLOW_STEP_AFTER`], to learn the real spread in the
-/// beta and narrow this.
+/// The steps are quick on a PC at rest: the first input session probes and opens the driver in well
+/// under a second. But they can be slow for reasons that are not a fault: the first SetupDi
+/// enumeration of the input driver after a boot or a driver install walks the whole device tree, and
+/// the input driver's slot lock may be held a moment by the game-focus watch or a release in
+/// progress. Giving such a start up costs the viewer the session for nothing, so the bound is ten
+/// seconds. Still short enough that a start that cannot come up ends with a reason the viewer is
+/// told (`encoder_error`, `internal_error`) instead of leaving it waiting, and the orchestrator —
+/// which serves nothing else while it awaits the steps — is back within it. Each step's time is
+/// logged, at info when it passes [`SLOW_STEP_AFTER`].
 pub(crate) const START_LIMIT: Duration = Duration::from_secs(10);
 
 /// A start step with less than this left of the start's budget is not started: none of them comes
-/// up that fast with any certainty (a WGC start alone takes 50–300 ms), and a step started only to
-/// be given up must then be undone on its own thread.
+/// up that fast with any certainty, and a step started only to be given up must then be undone on
+/// its own thread.
 pub(crate) const STEP_MIN_TIME: Duration = Duration::from_millis(50);
 
 /// A start step that takes this long is said at info (its time), not only at debug.

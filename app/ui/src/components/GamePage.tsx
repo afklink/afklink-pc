@@ -1,7 +1,8 @@
 import type { TranslationKey } from "@afklink/i18n/pc";
 import { Plus, X } from "lucide-react";
-import { type ComponentProps, useId, useRef, useState } from "react";
+import { type ComponentProps, useEffect, useId, useRef, useState } from "react";
 import { useT } from "../i18n";
+import { turns } from "../lib/turns";
 import {
   applyFoundLaunch,
   chooseGameLaunch,
@@ -11,6 +12,7 @@ import {
   type GameOnlyDto,
   type GameRule,
   type GameWindowDto,
+  launcherHasManyWindows,
   pickGameLauncher,
   setGameRule,
   updateGameHelper,
@@ -83,6 +85,12 @@ const PICK_REFUSALS: Record<string, TranslationKey> = {
   launcher_system: "app.launcherPickSystem",
 };
 
+/** The words under «Убрать игру» for a removal that changed nothing (`editGame`). */
+const REMOVE_REFUSALS: Record<string, TranslationKey> = {
+  remove_declined: "app.gameRemoveDeclined",
+  remove_failed: "app.gameRemoveFailed",
+};
+
 /**
  * The lines under «Если окно закрыто», by the game's rule, and the red ones under them: the
  * helper's (`helperStatus`) with the launch exe's file line, or the launcher's and its warning;
@@ -95,6 +103,7 @@ function ruleLines(
   game: GameEntryDto,
   busy: boolean,
   error: HelperError,
+  manyLaunchers: boolean,
   actions: HelperActions,
 ): { lines: HelperLine[]; errors: string[]; note?: string } {
   const failure =
@@ -112,7 +121,11 @@ function ruleLines(
   }
   if (game.rule === "none") return { lines: [], errors: failed };
   const status = helperStatus(t, helperOf(dto.helper, game), true, actions, game.rule);
-  const errors = [...(status.gaveUp ? [t("app.gameHelperGaveUp")] : []), ...failed];
+  const errors = [
+    ...(status.gaveUp ? [t("app.gameHelperGaveUp")] : []),
+    ...(game.rule === "launcher" && manyLaunchers ? [t("app.launcherManyWindows")] : []),
+    ...failed,
+  ];
   return game.rule === "launcher"
     ? { lines: status.lines, errors, note: t("app.launcherWarning") }
     : { lines: status.lines, errors };
@@ -120,26 +133,26 @@ function ruleLines(
 
 /**
  * A game's page, behind Settings: its program («Выбрать», the window picker), its name, its windows
- * — each name edited in place, a remove control each, «Добавить окно» — then «Если окно закрыто»
- * (`RuleRow`) with this game's lines, and «Убрать игру» — the only game as well: the page closes
- * back to Settings, which then shows the list with no game. The game is the one at `open.at`: a
+ * — each name edited in place, a remove control each unless it is the only one, «Добавить окно» —
+ * then «Если окно закрыто» (`RuleRow`) with this game's lines, and «Убрать игру» — the only game
+ * as well: the page closes back to Settings, which then shows the list with no game. The game is the one at `open.at`: a
  * change of its program may give it a fresh id, never another position. Every command's answer
  * comes back as `onOpen` at this position (`settle`: a refusal reads the state again, and
  * `in_list:<id>` opens that game's page).
  *
- * The removal is a helper change too: when no other game needs the helper, it goes with the game,
- * behind Windows' prompt; declined, a game whose rule needs the helper stays listed and its page
- * open. While a helper change runs (the prompt may wait for minutes) its lines say «Ждём Windows…»,
- * and the page's buttons wait, the way back too (`onBusy`): its late answer is this page's; the
- * names stay editable. The page's edits and helper changes go one at a time, each once the edits
- * before it answered, so they reach the config in the owner's order.
+ * The removal is a helper change too, behind Windows' prompt; declined or failed, nothing changes,
+ * and why stands under «Убрать игру». While a helper change runs (the prompt may wait for minutes)
+ * its lines say «Ждём Windows…», and the page's buttons wait, the way back too (`onBusy`): its late
+ * answer is this page's; the names stay editable. The page's edits and helper changes go one at a
+ * time, each once the edits before it answered, so they reach the config in the owner's order.
  *
  * A rule that needs what the game lacks asks for it first: «Запускать игру» without a launch exe
  * opens the Open dialog, «Открывать лаунчер» without a launcher the window picker as «Окно
- * лаунчера» (titled windows only); the choice saves the rule, a cancel leaves the saved one. What a
- * guest can do in a launcher (`app.launcherWarning`) stands there before the choice; the game's own
- * window and Windows' own are refused there with why in the hint's place; a store's
- * client asks first («Показывать гостям магазин?»: «Отмена», then «Показывать»).
+ * лаунчера» (titled windows only, not the game's own); the choice saves the rule, a cancel leaves
+ * the saved one. What a guest can do in a launcher (`app.launcherWarning`) stands there before the
+ * choice; Windows' own windows, and the game's own should one still be picked, are refused there
+ * with why in the hint's place; a store's client asks first («Показывать гостям магазин?»:
+ * «Отмена», then «Показывать»).
  */
 export function GamePage({
   open,
@@ -160,11 +173,51 @@ export function GamePage({
   const [change, setChange] = useState<GameRule | null>(null);
   const [store, setStore] = useState<GameWindowDto | null>(null);
   const [error, setError] = useState<HelperError>(null);
+  const [notRemoved, setNotRemoved] = useState<TranslationKey | null>(null);
+  const removeLineId = useId();
+  const [manyLaunchers, setManyLaunchers] = useState(false);
   const edits = useRef<Promise<void>>(Promise.resolve());
   const { at, dto } = open;
   const games = dto.games ?? [];
   const game = games[at];
   const busy = change !== null;
+
+  // Read as the page opens and each time the owner comes back to this window, from closing one.
+  const gameId = game?.id;
+  const launcher = game?.rule === "launcher" ? game.launcher?.path : undefined;
+  useEffect(() => {
+    if (gameId === undefined || launcher === undefined) return;
+    const reads = turns();
+    const read = () => {
+      const latest = reads.next();
+      launcherHasManyWindows(gameId).then(
+        (many) => {
+          if (latest()) setManyLaunchers(many);
+        },
+        (e: unknown) => console.warn(`[ipc] launcher_has_many_windows failed: ${String(e)}`),
+      );
+    };
+    read();
+    window.addEventListener("focus", read);
+    return () => {
+      reads.next();
+      window.removeEventListener("focus", read);
+    };
+  }, [gameId, launcher]);
+
+  // A removed window's row takes the focus with it (its cross had it), and the last window left has
+  // no cross to give it to: «Добавить окно», which is always there, takes it.
+  const addWindowRef = useRef<HTMLButtonElement>(null);
+  const windowCount = game?.windows.length ?? 0;
+  const shownCount = useRef(windowCount);
+  useEffect(() => {
+    const removed = windowCount < shownCount.current;
+    shownCount.current = windowCount;
+    if (!removed || document.activeElement !== document.body) return;
+    // biome-ignore lint/suspicious/noConsole: once per removed window that left no focus
+    console.debug("[games] a window removed and nothing holds the focus: to «Добавить окно»");
+    addWindowRef.current?.focus({ preventScroll: true });
+  }, [windowCount]);
 
   if (game === undefined) return null;
 
@@ -189,6 +242,7 @@ export function GamePage({
   ) => {
     setChange(ruleTo);
     setError(null);
+    setNotRemoved(null);
     onBusy?.(true);
     // Behind the page's edits still in flight: a removal never overtakes a program change.
     const done = edits.current.then(call).catch((e: unknown) => {
@@ -240,7 +294,7 @@ export function GamePage({
     else if (asks === "the Open dialog") chooseLaunch();
     else runHelper(`set_game_rule(${next})`, () => setGameRule(next, game.id), next);
   };
-  const { lines, errors, note } = ruleLines(t, dto, game, busy, error, {
+  const { lines, errors, note } = ruleLines(t, dto, game, busy, error, manyLaunchers, {
     confirm: () =>
       runHelper(`set_game_rule(${game.rule})`, () => setGameRule(game.rule, game.id), game.rule),
     choose: game.rule === "launcher" ? pickLauncherWindow : chooseLaunch,
@@ -295,21 +349,24 @@ export function GamePage({
                 placeholder={shown}
                 onCommit={(name) => edit({ kind: "name_window", window: w.id, name })}
               />
-              <Button
-                variant="ghost"
-                size="icon"
-                aria-label={remove}
-                title={remove}
-                disabled={only || busy}
-                onClick={() => edit({ kind: "remove_window", window: w.id })}
-              >
-                <X aria-hidden="true" />
-              </Button>
+              {only ? null : (
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  aria-label={remove}
+                  title={remove}
+                  disabled={busy}
+                  onClick={() => edit({ kind: "remove_window", window: w.id })}
+                >
+                  <X aria-hidden="true" />
+                </Button>
+              )}
             </Row>
           );
         })}
         <Row density="option">
           <Button
+            ref={addWindowRef}
             variant="ghost"
             size="sm"
             disabled={cap !== null || busy}
@@ -329,25 +386,38 @@ export function GamePage({
           onChange={chooseRule}
         />
       </Card>
-      <Button
-        variant="destructive"
-        size="sm"
-        className="self-start"
-        disabled={busy}
-        onClick={() =>
-          runHelper(
-            "edit_game(remove)",
-            () =>
-              editGame(game.id, { kind: "remove" }).then((next) => {
-                if (!next.games?.some((g) => g.id === game.id)) onClose();
-                return next;
-              }),
-            game.rule,
-          )
-        }
-      >
-        {t("app.gameRemove")}
-      </Button>
+      <div>
+        <Button
+          variant="destructive"
+          size="sm"
+          disabled={busy}
+          onClick={() =>
+            runHelper(
+              "edit_game(remove)",
+              () =>
+                editGame(game.id, { kind: "remove" }).then((next) => {
+                  if (!next.games?.some((g) => g.id === game.id)) onClose();
+                  return next;
+                }),
+              game.rule,
+              (code) => {
+                const why = REMOVE_REFUSALS[code];
+                if (why === undefined) return false;
+                setNotRemoved(why);
+                return true;
+              },
+            )
+          }
+        >
+          {t("app.gameRemove")}
+        </Button>
+        <HelperLines
+          lines={[]}
+          errors={notRemoved === null ? [] : [t(notRemoved)]}
+          busy={busy}
+          lineId={removeLineId}
+        />
+      </div>
       {picking?.launcher === false ? (
         <WindowPicker
           onPick={(w) => {
@@ -363,13 +433,16 @@ export function GamePage({
           hint={t("app.launcherPickerHint")}
           refusal={picking.refusal === null ? null : t(picking.refusal)}
           note={<HelperNote text={t("app.launcherWarning")} />}
-          titled
+          launcherOf={game.exe_path}
           onPick={(w) => pickLauncher(w, false)}
           onClose={() => setPicking(null)}
         />
       ) : null}
       {store ? (
-        <StoreQuestion
+        <ShowQuestion
+          title={t("app.launcherStoreTitle")}
+          text={t("app.launcherStoreBody")}
+          confirm={t("app.launcherStoreConfirm")}
           onConfirm={() => pickLauncher(store, true)}
           onCancel={() => setStore(null)}
         />
@@ -384,9 +457,9 @@ function logDropped(rule: string) {
 }
 
 /**
- * «Если окно закрыто»: the label, the kit's select of the three rules under it, «Когда на него
- * переключаются» under that, then the lines of the rule shown (`ruleLines`). The select waits while
- * a change runs (its choice dropped, said in the log).
+ * «Если окно закрыто»: the label, the kit's select of the three rules under it, when the rule shown
+ * acts under that, then the lines of the rule shown (`ruleLines`). The select waits while a change
+ * runs (its choice dropped, said in the log).
  */
 export function RuleRow({
   rule,
@@ -427,22 +500,37 @@ export function RuleRow({
         // The kit's select has no disabled state: a choice while a change runs is dropped.
         onChange={(v) => (busy ? logDropped(v) : onChange(v as GameRule))}
       />
-      <p className="mt-1 text-balance text-hint text-muted">{t("app.gameRuleAbout")}</p>
+      <p className="mt-1 text-balance text-hint text-muted">
+        {t(rule === "launch" ? "app.gameHelperAbout" : "app.gameRuleAbout")}
+      </p>
       <HelperLines lines={lines} errors={errors} busy={busy} lineId={lineId} note={note} />
     </Row>
   );
 }
 
 /**
- * «Показывать гостям магазин?»: a store's client picked as the launcher. «Отмена» first, then
- * «Показывать» (ui-rules §6), the red one: the guest gets the owner's account there.
+ * A question before guests are shown more than the games: «Показывать гостям магазин?» (a store's
+ * client picked as the launcher), «Показывать весь экран?» (`WholeScreenPage`). «Отмена» first, then
+ * «Показывать» (ui-rules §6), the red one: the guest gets the owner's account, or the whole PC.
  */
-function StoreQuestion({ onConfirm, onCancel }: { onConfirm: () => void; onCancel: () => void }) {
+export function ShowQuestion({
+  title,
+  text,
+  confirm,
+  onConfirm,
+  onCancel,
+}: {
+  title: string;
+  text: string;
+  confirm: string;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
   const t = useT();
   const cancelRef = useRef<HTMLButtonElement>(null);
   return (
     <Dialog
-      title={t("app.launcherStoreTitle")}
+      title={title}
       titleWraps
       onClose={onCancel}
       initialFocus={cancelRef}
@@ -452,12 +540,12 @@ function StoreQuestion({ onConfirm, onCancel }: { onConfirm: () => void; onCance
             {t("common.cancel")}
           </Button>
           <Button variant="destructive" className="flex-1" onClick={onConfirm}>
-            {t("app.launcherStoreConfirm")}
+            {confirm}
           </Button>
         </div>
       }
     >
-      <p className="text-body text-muted">{t("app.launcherStoreBody")}</p>
+      <p className="text-body text-muted">{text}</p>
     </Dialog>
   );
 }

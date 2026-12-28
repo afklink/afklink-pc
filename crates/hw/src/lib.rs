@@ -36,6 +36,14 @@
 //! missing, one moved into another) encode alike. `parts` says how many went in; with none the
 //! hello has no `hw` at all.
 //!
+//! ## A hash per part
+//!
+//! `part_hashes` ([`part_hashes`]) carries, for each part read, the same [`hash_of`] with the other two
+//! missing; a part not read has none. The whole hash changes with any part; one part's hash does not
+//! change with the others. The values themselves are never sent. A hash is not anonymous: whoever
+//! knows a part's value can compute it, so the server keeps only an HMAC of each with a secret of its
+//! own.
+//!
 //! ## Virtual machines
 //!
 //! [`VM_RULES`]: the SMBIOS system maker and product, the BIOS vendor and version, each against the
@@ -44,7 +52,7 @@
 //!
 //! ## Logs
 //!
-//! Never a value and never the hash, neither raw nor normalized (the tests hold it to that):
+//! Never a value and never a hash, neither raw nor normalized (the tests hold it to that):
 //!
 //!   debug `hw: <part> not read: <why>`  each missing part, why in words and error codes only
 //!   debug `hw: parts=<n> vm=<bool>`     the result, with `vm_by` (the family of the rule that
@@ -53,7 +61,7 @@
 
 use std::time::Instant;
 
-use afklink_protocol::AgentHw;
+use afklink_protocol::{AgentHw, AgentHwPartHashes};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
@@ -183,10 +191,16 @@ pub fn compose(sources: &dyn Sources) -> Option<AgentHw> {
         .parts
         .each_ref()
         .map(|p| p.as_ref().ok().map(String::as_str));
+    let [machine_guid, smbios_uuid, disk_serial] = part_hashes(values);
     let hw = AgentHw {
         hash: hash_of(values),
         vm,
         parts,
+        part_hashes: Some(AgentHwPartHashes {
+            machine_guid,
+            smbios_uuid,
+            disk_serial,
+        }),
     };
     match hw.check() {
         Ok(()) => Some(hw),
@@ -225,6 +239,16 @@ pub fn canonical(parts: [Option<&str>; 3]) -> Vec<u8> {
 /// SHA-256 of [`canonical`], base64url without padding: 43 characters.
 pub fn hash_of(parts: [Option<&str>; 3]) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(canonical(parts)))
+}
+
+/// Each part's own hash: [`hash_of`] with that part alone, the other two missing. `None` for a part
+/// that was not read.
+pub fn part_hashes([guid, uuid, disk]: [Option<&str>; 3]) -> [Option<String>; 3] {
+    [
+        guid.map(|v| hash_of([Some(v), None, None])),
+        uuid.map(|v| hash_of([None, Some(v), None])),
+        disk.map(|v| hash_of([None, None, Some(v)])),
+    ]
 }
 
 /// `MachineGuid`: trimmed, the braces some tools write taken off, lowercase.
@@ -391,15 +415,30 @@ mod tests {
         (out, text)
     }
 
-    /// Every value a log must not hold: raw, normalized, and the hash.
-    fn assert_no_values(log: &str, hash: Option<&str>) {
+    /// Every hash in `hw`: the whole one and each part's.
+    fn hashes(hw: &AgentHw) -> Vec<String> {
+        let parts = hw.part_hashes.clone().expect("a hash per part read");
+        [
+            Some(hw.hash.clone()),
+            parts.machine_guid,
+            parts.smbios_uuid,
+            parts.disk_serial,
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// Every value a log must not hold: raw, normalized, and every hash.
+    fn assert_no_values(log: &str, hw: Option<&AgentHw>) {
+        let hashes = hw.map(hashes).unwrap_or_default();
         let uuid_hex: String = smbios::tests::UUID
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
         for secret in [GUID, &GUID.to_uppercase(), SERIAL, &uuid_hex]
             .into_iter()
-            .chain(hash)
+            .chain(hashes.iter().map(String::as_str))
         {
             assert!(!log.contains(secret), "a value in the log: {log}");
         }
@@ -438,7 +477,9 @@ mod tests {
             ])
         );
         assert!(log.contains("hw: parts=3 vm=false"), "{log}");
-        assert_no_values(&log, Some(&hw.hash));
+        assert_eq!(hashes(&hw).len(), 4, "the whole hash and every part's");
+        assert_no_values(&format!("{hw:?}"), Some(&hw));
+        assert_no_values(&log, Some(&hw));
     }
 
     /// The encoding byte for byte, and its hash pinned: computed apart from this code (PowerShell,
@@ -518,7 +559,10 @@ mod tests {
             "{log}"
         );
         assert!(log.contains("hw: parts=2 vm=false"), "{log}");
-        assert_no_values(&log, Some(&hw.hash));
+        assert_eq!(hashes(&hw).len(), 3, "the whole hash and two parts'");
+        let parts = hw.part_hashes.as_ref().expect("hashes");
+        assert_eq!(parts.disk_serial, None);
+        assert_no_values(&log, Some(&hw));
 
         // Each one missing alone.
         for (i, broken) in [
@@ -542,6 +586,51 @@ mod tests {
             assert_eq!(reading.count(), 2, "part {i}");
             assert!(reading.parts[i].is_err(), "part {i}");
         }
+    }
+
+    /// Windows reinstalled on another disk: the board's hash is what it was, the others are not.
+    #[test]
+    fn the_board_is_known_whatever_windows_and_the_disk() {
+        let before = compose(&pc()).expect("a fingerprint");
+        let after = compose(&Fake {
+            guid: Ok("0b1d5c7e-2a4f-4c6d-9e8b-7f6a5d4c3b2a".into()),
+            disk: Ok("WD-WX12A3456789".into()),
+            ..pc()
+        })
+        .expect("a fingerprint");
+        assert_ne!(before.hash, after.hash);
+        let (a, b) = (
+            before.part_hashes.expect("hashes"),
+            after.part_hashes.expect("hashes"),
+        );
+        assert!(a.smbios_uuid.is_some());
+        assert_eq!(a.smbios_uuid, b.smbios_uuid);
+        assert_ne!(a.machine_guid, b.machine_guid);
+        assert_ne!(a.disk_serial, b.disk_serial);
+    }
+
+    #[test]
+    fn each_part_changes_only_its_own_hash() {
+        let base = part_hashes([Some("a"), Some("b"), Some("c")]);
+        for i in 0..3 {
+            let mut parts = [Some("a"), Some("b"), Some("c")];
+            parts[i] = Some("x");
+            let changed = part_hashes(parts);
+            parts[i] = None;
+            let missing = part_hashes(parts);
+            assert_eq!(missing[i], None, "a part not read has no hash");
+            for j in 0..3 {
+                assert_eq!(changed[j] == base[j], i != j, "part {i} changed, hash {j}");
+                assert_eq!(missing[j] == base[j], i != j, "part {i} missing, hash {j}");
+            }
+        }
+        // The same text in every part: the names keep the hashes apart.
+        let [guid, uuid, disk] = part_hashes([Some("a"); 3]);
+        assert!(guid != uuid && uuid != disk && guid != disk);
+        // No encoding of its own: the hash of that part alone.
+        assert_eq!(guid, Some(hash_of([Some("a"), None, None])));
+        assert_eq!(uuid, Some(hash_of([None, Some("a"), None])));
+        assert_eq!(disk, Some(hash_of([None, None, Some("a")])));
     }
 
     #[test]

@@ -88,6 +88,9 @@ pub const KEY_NAMES_TARGET: &str = "afklink_input::key_names";
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod reach;
 
+// The last look before viewer input goes to Windows: AFKLink's own windows take none of a guest's.
+mod landing;
+
 mod repeat;
 // Units shared by both wheel paths; off Windows only the tests use them.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -381,6 +384,12 @@ pub struct SendInputInjector {
     /// Emulated auto-repeat of the last key held down through `SendInput`; shared like the ledger,
     /// so a release through any clone stops it.
     repeat: Arc<repeat::Engine>,
+    /// What keeps the session whose key went down last from AFKLink's own windows: the emulated
+    /// repeat asks it before each press ([`LedgerSink`]).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    keys_own: Arc<Mutex<landing::Own>>,
+    /// When the cursor will have shown our last motion, by either path.
+    motion: landing::Motion,
     /// The cursor-sync planner (`cursor_sync`): what each `r` does to the cursor. Shared like the
     /// ledger — and with the FakerInput path, which plans its moves through this same one, so the
     /// aim, the moves in flight and the learned gain survive a switch between the paths.
@@ -394,12 +403,29 @@ impl Default for SendInputInjector {
         let timing: fn() -> repeat::RepeatTiming = repeat::system_timing;
         #[cfg(not(windows))]
         let timing: fn() -> repeat::RepeatTiming = repeat::RepeatTiming::windows_default;
-        let sink = Arc::new(LedgerSink { held: held.clone() });
+        let sync: Arc<Mutex<CursorSync>> = Arc::default();
+        let keys_own: Arc<Mutex<landing::Own>> = Arc::default();
+        let motion = landing::Motion::default();
+        #[cfg(windows)]
+        let desk = Some(Box::new(fakerinput::SystemDesk::new(sync.clone(), motion.clone())) as _);
+        #[cfg(not(windows))]
+        let desk = None;
+        let sink = Arc::new(LedgerSink {
+            held: held.clone(),
+            own: keys_own.clone(),
+            desk: Mutex::new(desk),
+            #[cfg(windows)]
+            press: Box::new(|key| imp::key(key.0, key.1, true)),
+            #[cfg(not(windows))]
+            press: Box::new(|_| {}),
+        });
         Self {
             held,
             rel: Arc::default(),
             repeat: Arc::new(repeat::Engine::new(sink, timing)),
-            sync: Arc::default(),
+            keys_own,
+            motion,
+            sync,
         }
     }
 }
@@ -407,19 +433,64 @@ impl Default for SendInputInjector {
 /// Where the repeat worker presses a key again: through this injector's ledger, so a repeat goes out
 /// only for a key still held, and under the ledger lock that every release takes before sending its
 /// key-up — a repeat can precede the release, never follow it (see `repeat`).
+///
+/// Each press is asked about first (`landing`), before the ledger is locked: a window of AFKLink's may
+/// have come forward while the key was held.
 struct LedgerSink {
     held: Arc<Mutex<Held>>,
+    own: Arc<Mutex<landing::Own>>,
+    /// The desktop to ask about; `None` off Windows.
+    desk: Mutex<Option<Box<dyn landing::Desk + Send>>>,
+    press: Box<dyn Fn(repeat::Vk) + Send + Sync>,
+}
+
+/// What a repeat that is due comes to.
+enum Turn {
+    /// Noted there: Mouse Keys may move the cursor by it.
+    Press(landing::Motion),
+    /// Under Mouse Keys it would click where the cursor is, and that is not known yet: not this time.
+    Skip,
+    Stop,
+}
+
+impl LedgerSink {
+    fn turn(&self) -> Turn {
+        let own = lock(&self.own).clone();
+        let mut desk = lock(&self.desk);
+        let (Some(desk), key) = (desk.as_deref_mut(), landing::a_key()) else {
+            return Turn::Press(landing::Motion::default());
+        };
+        if landing::settles_in(&own, &key, desk).is_some() {
+            tracing::trace!("key auto-repeat: a turn skipped, our last move has not shown yet");
+            Turn::Skip
+        } else if landing::may_land(&own, &key, desk, None).is_ok() {
+            Turn::Press(landing::moved_by_key(&own, &key, desk))
+        } else {
+            Turn::Stop
+        }
+    }
 }
 
 impl repeat::Sink for LedgerSink {
     fn repeat(&self, key: repeat::Vk) -> bool {
+        let moved = match self.turn() {
+            Turn::Stop => return false,
+            Turn::Skip => None,
+            Turn::Press(moved) => Some(moved),
+        };
         let held = lock(&self.held);
         if !held.keys.contains(&key) {
             return false;
         }
         // Pressed with the ledger still locked: that is the ordering guarantee.
-        #[cfg(windows)]
-        imp::key(key.0, key.1, true);
+        if let Some(motion) = moved {
+            motion.around(
+                landing::SENDINPUT_SETTLES,
+                &mut (),
+                |()| Instant::now(),
+                |()| (self.press)(key),
+            );
+        }
         drop(held);
         true
     }
@@ -453,6 +524,14 @@ impl SendInputInjector {
     /// asks so a repeat press routes to the path that pressed, and a release follows the holder.
     pub fn holds_button(&self, b: u8) -> bool {
         lock(&self.held).buttons.contains(&b)
+    }
+
+    /// Button `b` up, whoever holds it: the driver's, when the device refuses its reports.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn let_up(&self, b: u8) {
+        note_button(b, false, true, "the driver's, by SendInput");
+        #[cfg(windows)]
+        imp::mouse_button(b, false);
     }
 
     /// Whether this injector currently holds the key for `code` down — matched on the same
@@ -607,6 +686,24 @@ impl SendInputInjector {
         }
     }
 
+    /// The desktop as the last look before input goes reads it (`landing`).
+    #[cfg(windows)]
+    pub(crate) fn desk(&self) -> fakerinput::SystemDesk {
+        fakerinput::SystemDesk::new(self.sync.clone(), self.motion.clone())
+    }
+
+    /// Where either path notes its motions.
+    #[cfg(windows)]
+    pub(crate) fn motion(&self) -> landing::Motion {
+        self.motion.clone()
+    }
+
+    /// The keys pressed from now on are a session's that `own` keeps from AFKLink's own windows.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn keys_kept_by(&self, own: landing::Own) {
+        *lock(&self.keys_own) = own;
+    }
+
     /// An activation click of game-only mode (`game_guard::Activation`) by `SendInput`: the cursor
     /// onto the pixel, the button down and up, in one call — nothing can come between them
     /// ([`activation_sent`] for a call Windows took only part of). Not booked in the ledger.
@@ -619,7 +716,53 @@ impl SendInputInjector {
         screen: (i32, i32),
     ) -> Result<(), String> {
         self.note_input(Instant::now());
-        imp::activation_click(button, px, py, screen)
+        self.moving(|| imp::activation_click(button, px, py, screen))
+    }
+
+    /// What the ledger has booked, to Windows.
+    fn put(&self, event: &InputMessage) {
+        #[cfg(windows)]
+        {
+            let now = Instant::now();
+            self.note_input(now);
+            match event {
+                InputMessage::Rel { dx, dy, x, y, s } => self.relative(
+                    RelEvent {
+                        dx: *dx,
+                        dy: *dy,
+                        x: *x,
+                        y: *y,
+                        s: *s,
+                    },
+                    now,
+                ),
+                InputMessage::Move { x, y } => self.position(event, *x, *y, now),
+                InputMessage::Wheel { .. } => {
+                    // Every wheel that reaches SendInput, whoever routed it: the per-second line.
+                    self.count_wheel(
+                        WheelTally {
+                            sendinput: 1,
+                            ..WheelTally::default()
+                        },
+                        now,
+                    );
+                    imp::execute(event, &self.rel);
+                }
+                _ => imp::execute(event, &self.rel),
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (event, &self.rel);
+    }
+
+    /// A `send` that moves the cursor, noted in the one book of motions.
+    fn moving<T>(&self, send: impl FnOnce() -> T) -> T {
+        self.motion.around(
+            landing::SENDINPUT_SETTLES,
+            &mut (),
+            |()| Instant::now(),
+            |()| send(),
+        )
     }
 
     /// The foreground window's elevation, looked at afresh (`CursorSync::foreground_elevation`).
@@ -841,35 +984,13 @@ impl InputInjector for SendInputInjector {
             note_button(b, down, changed, "viewer");
         }
 
+        if matches!(event, InputMessage::Rel { .. } | InputMessage::Move { .. }) {
+            self.moving(|| self.put(event));
+        } else {
+            self.put(event);
+        }
         #[cfg(windows)]
         {
-            let now = Instant::now();
-            self.note_input(now);
-            match event {
-                InputMessage::Rel { dx, dy, x, y, s } => self.relative(
-                    RelEvent {
-                        dx: *dx,
-                        dy: *dy,
-                        x: *x,
-                        y: *y,
-                        s: *s,
-                    },
-                    now,
-                ),
-                InputMessage::Move { x, y } => self.position(event, *x, *y, now),
-                InputMessage::Wheel { .. } => {
-                    // Every wheel that reaches SendInput, whoever routed it: the per-second line.
-                    self.count_wheel(
-                        WheelTally {
-                            sendinput: 1,
-                            ..WheelTally::default()
-                        },
-                        now,
-                    );
-                    imp::execute(event, &self.rel);
-                }
-                _ => imp::execute(event, &self.rel),
-            }
             // After the key itself went out. A key-up's ledger entry is already gone, so the worker
             // cannot press it again whatever the order here; stopping just ends its timer.
             if let Some((vk, down, was_held)) = key {
@@ -883,7 +1004,7 @@ impl InputInjector for SendInputInjector {
         #[cfg(not(windows))]
         {
             // SendInput is Windows-only, and so is repeating what it did not press.
-            let _ = (event, &self.rel, key);
+            let _ = key;
         }
         Ok(())
     }
@@ -1099,6 +1220,7 @@ fn activation_sent(sent: usize, up_again: impl FnOnce() -> bool) -> Result<(), S
 
 #[cfg(windows)]
 mod imp {
+    use afklink_core::person_at_pc;
     use afklink_protocol::{InputMessage, WheelMode};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -1165,6 +1287,11 @@ mod imp {
     /// of a single `INPUT`. `SendInput` copies the data synchronously, so the slice
     /// does not need to outlive the call.
     unsafe fn send(inputs: &[INPUT]) -> bool {
+        let kind = match inputs.first() {
+            Some(i) if i.r#type == INPUT_KEYBOARD => person_at_pc::Kind::Keys,
+            _ => person_at_pc::Kind::Mouse,
+        };
+        let _ours = person_at_pc::sending(kind, None);
         // Explicit block rather than relying on the enclosing `unsafe fn`: it marks
         // exactly which call carries the obligation above, and it is what edition 2024
         // requires.
@@ -1546,6 +1673,7 @@ mod imp {
         let Some(inputs) = activation_inputs(b, px, py, width, height) else {
             return Err(format!("button {b} has no SendInput flag"));
         };
+        let _ours = person_at_pc::sending(person_at_pc::Kind::Mouse, None);
         // SAFETY: three live, fully initialised INPUTs of the size given.
         let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent as usize != inputs.len() {
@@ -1729,6 +1857,214 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key held through `SendInput` is pressed again by the real worker, through the real sink: not
+    /// once our window has the front, where the repeat stops; and under Mouse Keys not in the moment
+    /// after a move, nor over our window. Another window's, or a confirmed owner's, goes on.
+    #[test]
+    fn the_emulated_repeat_stops_at_our_window() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        use afklink_core::game_access::{RoleCell, ViewerRole};
+        use afklink_core::test_support::for_process;
+        use afklink_core::traits::WindowOwner;
+
+        #[derive(Clone, Copy)]
+        struct Now {
+            front: u32,
+            under: u32,
+            mouse_keys: bool,
+        }
+        struct Fake(Arc<Mutex<Now>>, landing::Motion);
+        impl landing::Desk for Fake {
+            fn owner_in_front(&mut self) -> Option<WindowOwner> {
+                let pid = lock(&self.0).front;
+                Some(WindowOwner {
+                    pid,
+                    no_activate: false,
+                    hwnd: 1,
+                })
+            }
+            fn window_at(&mut self, _: (i32, i32)) -> Option<game_guard::WindowAt> {
+                let pid = lock(&self.0).under;
+                Some(game_guard::WindowAt {
+                    hwnd: 2,
+                    pid,
+                    root: 2,
+                    root_pid: pid,
+                })
+            }
+            fn never_activates(&mut self, _: usize) -> bool {
+                false
+            }
+            fn cursor(&mut self) -> Option<(i32, i32)> {
+                Some((0, 0))
+            }
+            fn sent_onto(&mut self) -> Option<(i32, i32)> {
+                None
+            }
+            fn headed_to(&mut self) -> Option<(i32, i32)> {
+                None
+            }
+            fn motion(&mut self) -> landing::Motion {
+                self.1.clone()
+            }
+            fn now(&mut self) -> Instant {
+                Instant::now()
+            }
+            fn pause(&mut self, _: Duration) {
+                unreachable!("the repeat waits for nothing");
+            }
+            fn mouse_keys_on(&mut self) -> Option<bool> {
+                Some(lock(&self.0).mouse_keys)
+            }
+            fn button_down(&mut self, _: u8) -> bool {
+                false
+            }
+        }
+
+        const OURS: u32 = 4242;
+        const KEY: repeat::Vk = (0x65, false);
+        const LONG: Duration = Duration::from_secs(10);
+        let elsewhere = Now {
+            front: 7,
+            under: 7,
+            mouse_keys: false,
+        };
+        let keyed = Now {
+            mouse_keys: true,
+            ..elsewhere
+        };
+        let cases = [
+            (ViewerRole::Guest, elsewhere, false, true),
+            (
+                ViewerRole::Guest,
+                Now {
+                    front: OURS,
+                    ..elsewhere
+                },
+                false,
+                false,
+            ),
+            (
+                ViewerRole::Owner,
+                Now {
+                    front: OURS,
+                    ..elsewhere
+                },
+                false,
+                true,
+            ),
+            (
+                ViewerRole::Guest,
+                Now {
+                    under: OURS,
+                    ..elsewhere
+                },
+                true,
+                true,
+            ),
+            (ViewerRole::Guest, keyed, false, true),
+            (ViewerRole::Guest, keyed, true, false),
+            (ViewerRole::Owner, keyed, true, true),
+            (ViewerRole::Owner, keyed, false, true),
+            (
+                ViewerRole::Guest,
+                Now {
+                    under: OURS,
+                    ..keyed
+                },
+                false,
+                false,
+            ),
+        ];
+        for (n, (role, then, moved, goes_on)) in cases.into_iter().enumerate() {
+            let now = Arc::new(Mutex::new(elsewhere));
+            let motion = landing::Motion::default();
+            let presses = Arc::new(AtomicU64::new(0));
+            let held: Arc<Mutex<Held>> = Arc::default();
+            lock(&held).keys.insert(KEY);
+            let guest = role == ViewerRole::Guest;
+            let role = Arc::new(RoleCell::fixed_key(role, true));
+            let count = presses.clone();
+            let sink = LedgerSink {
+                held: held.clone(),
+                own: Arc::new(Mutex::new(landing::Own {
+                    guard: Some(for_process(OURS, role, Arc::default())),
+                    game: None,
+                })),
+                desk: Mutex::new(Some(Box::new(Fake(now.clone(), motion.clone())))),
+                press: Box::new(move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }),
+            };
+            let engine = Arc::new(repeat::Engine::new(Arc::new(sink), || {
+                repeat::RepeatTiming {
+                    delay: Duration::from_millis(1),
+                    interval: Duration::from_millis(1),
+                }
+            }));
+            let pressed = || presses.load(Ordering::SeqCst);
+            let until = |what: &str, done: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + LONG;
+                while !done() {
+                    assert!(Instant::now() < deadline, "case {n}: {what}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            engine.press(KEY, true, false);
+            until("it repeats", &|| pressed() >= 3);
+            if moved {
+                motion.sent(Instant::now(), LONG * 100);
+            }
+            *lock(&now) = then;
+            // The turn already due when it changed may have gone.
+            std::thread::sleep(Duration::from_millis(5));
+            let before = pressed();
+            if goes_on {
+                until("it goes on", &|| pressed() >= before + 3);
+            } else {
+                std::thread::sleep(Duration::from_millis(30));
+                assert_eq!(pressed(), before, "case {n}: nothing more");
+                // A skipped turn is not the end; a window of ours is.
+                assert_eq!(engine.worker_running(), moved, "case {n}");
+            }
+            // Its own press may move the cursor under Mouse Keys: noted, where anything is kept.
+            let noted = moved || (guest && then.mouse_keys && goes_on);
+            assert_eq!(motion.settled_at().is_some(), noted, "case {n}");
+            lock(&held).keys.clear();
+            until("the worker exits", &|| !engine.worker_running());
+        }
+    }
+
+    /// The real injector notes its moves in the book the router and the desk read. Off Windows, where
+    /// it sends nothing.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_move_by_sendinput_is_noted_as_our_motion() {
+        let rel = InputMessage::Rel {
+            dx: 0.1,
+            dy: 0.0,
+            s: None,
+            x: None,
+            y: None,
+        };
+        for (event, noted) in [
+            (rel, true),
+            (InputMessage::Move { x: 0.5, y: 0.5 }, true),
+            (InputMessage::Down { b: 0 }, false),
+        ] {
+            let injector = SendInputInjector::new();
+            let before = Instant::now();
+            injector.inject(&event).unwrap();
+            let settled = injector.motion.settled_at();
+            assert_eq!(
+                settled.is_some_and(|at| at >= before + landing::SENDINPUT_SETTLES),
+                noted
+            );
+        }
+    }
 
     // Why most of these are `#[ignore]`d: `inject` and `release_all` reach the real `SendInput`
     // on Windows, so a plain `cargo test` would click the left and right buttons wherever the

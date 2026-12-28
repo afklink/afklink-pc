@@ -9,26 +9,38 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { type ReactNode, type RefObject, useCallback, useEffect, useRef, useState } from "react";
+import { closeResetQuestion } from "./components/AccessReset";
 import { AccessScreen } from "./components/AccessScreen";
 import { AutostartCard } from "./components/AutostartCard";
-import { ConnectionNotice, REFUSAL_TEXT, refusalOffersRetry } from "./components/ConnectionNotice";
+import {
+  ConnectionNotice,
+  noticeHint,
+  REFUSAL_HINT,
+  REFUSAL_TEXT,
+  refusalAction,
+} from "./components/ConnectionNotice";
 import { EndSessionButton } from "./components/EndSessionButton";
 import { GamePage } from "./components/GamePage";
 import { GameName, type GamePageOpen } from "./components/GamesSettings";
 import { HomeCard, type HomeRow } from "./components/HomeCard";
 import { JournalScreen } from "./components/JournalScreen";
-import { KillBar } from "./components/KillBar";
+import { cutsOwnSession, KillBar } from "./components/KillBar";
 import { PairingDialog } from "./components/PairingDialog";
 import { type SettingsFocus, SettingsView } from "./components/SettingsView";
 import { StatusHero } from "./components/StatusHero";
 import { StepsCard } from "./components/Steps";
-import { useTrusted } from "./components/TrustedDevices";
+import { listShutsEveryone, useTrusted } from "./components/TrustedDevices";
 import { Button } from "./components/ui/button";
 import { Spinner } from "./components/ui/spinner";
+import { WholeScreenPage } from "./components/WholeScreenPage";
 import { useLanguage, useT } from "./i18n";
+import { turns } from "./lib/turns";
 import { cn } from "./lib/utils";
 import {
   cancelPairing,
+  getGameOnly,
+  inTauri,
+  onPairingWindowClosed,
   type PairingCloseReason,
   type Refusal,
   reportMainWindowRatio,
@@ -43,9 +55,9 @@ import { useAgentStatus } from "./useAgentStatus";
 
 /**
  * The window's views: the main one, and the screens behind it, each with a way back — a game's page
- * (list mode only) behind Settings.
+ * and «Кто видит весь экран» (list mode only) behind Settings.
  */
-type View = "main" | "settings" | "access" | "journal" | "game";
+type View = "main" | "settings" | "access" | "journal" | "game" | "wholeScreen";
 
 /** What opened a screen, so focus can go back to it on the way out. */
 type Opener = HomeRow | "gear";
@@ -67,8 +79,8 @@ type Opener = HomeRow | "gear";
  *
  * Behind the main view, each with an arrow back and a title in a top row of their own: «Доступ» (the
  * access list and «Начать привязку»), «Журнал» (the connection journal) and «Настройки» —
- * opened by the gear, or by the «Показывать только игру» and «Управление в играх» rows at their
- * section («Только игра» there). Each
+ * opened by the gear, by the «Показывать только игру» and «Управление в играх» rows at their
+ * section («Только игра» there), or at «Обновления» by «Обновить» beside «Версия устарела». Each
  * view has exactly one scrolling box — the content under the top row (or, on the main view, above
  * the footer) — and that box is the containing block of everything positioned in it (`relative`):
  * an absolutely positioned descendant without one (a screen reader's `sr-only` text) is placed
@@ -165,10 +177,39 @@ export function App() {
     if (status.pairing_panel === "open") setWantPairing(true);
   }, [status]);
 
+  // The main window closed to the tray takes the panel with it.
+  const wanted = useRef(wantPairing);
+  wanted.current = wantPairing;
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let unmounted = false;
+    onPairingWindowClosed(() => {
+      if (wanted.current) closePairing("window_closed");
+    })
+      .then((unlisten) => {
+        if (unmounted) unlisten();
+        else off = unlisten;
+      })
+      .catch((e: unknown) => {
+        if (inTauri) console.warn(`[ipc] the window's closing not followed: ${String(e)}`);
+      });
+    return () => {
+      unmounted = true;
+      off?.();
+    };
+  }, [closePairing]);
+
+  // A question the page before a reload left open in Rust: this one draws none yet.
+  useEffect(() => closeResetQuestion("the page loaded"), []);
+
   useAccessWaitLog(status);
   useReportPixelRatio();
 
+  // Every move of the owner's: a page still being read for an earlier press does not open over it.
+  const [navigation] = useState(turns);
+
   const go = (next: View, from: Opener, focus: SettingsFocus | null = null) => {
+    navigation.next();
     opener.current = from;
     setSettingsFocus(focus);
     // biome-ignore lint/suspicious/noConsole: the owner's navigation, once per press
@@ -192,8 +233,9 @@ export function App() {
   };
 
   const back = () => {
-    // A game's page goes back to the list in Settings; every other screen to the main view.
-    const to = view === "game" ? "settings" : "main";
+    navigation.next();
+    // The pages of «Только игра» go back to it in Settings; every other screen to the main view.
+    const to = view === "game" || view === "wholeScreen" ? "settings" : "main";
     // biome-ignore lint/suspicious/noConsole: the owner's navigation, once per press
     console.debug(`[view] ${view} → ${to} (back)`);
     if (to === "settings") setSettingsFocus("gameOnly");
@@ -201,10 +243,18 @@ export function App() {
   };
 
   const openGame = (open: GamePageOpen) => {
+    navigation.next();
     // biome-ignore lint/suspicious/noConsole: the owner's navigation, once per press
     console.debug(`[view] ${view} → game ${open.at + 1} of ${open.dto.games?.length ?? 0}`);
     setPage(open);
     setView("game");
+  };
+
+  const openWholeScreen = () => {
+    navigation.next();
+    // biome-ignore lint/suspicious/noConsole: the owner's navigation, once per press
+    console.debug(`[view] ${view} → who sees the whole screen`);
+    setView("wholeScreen");
   };
 
   // A view switch unmounts the button that was pressed, and focus would fall to <body>: it goes to
@@ -220,6 +270,21 @@ export function App() {
     const from = opener.current;
     if (from !== null) openers.current.get(from)?.focus();
   }, [view]);
+
+  // From the main view's line about a game: its page, or Settings at «Только игра» when the list
+  // has it no more. `null`: another of its lines was pressed.
+  const openGameById = async (id: string | null) => {
+    const still = navigation.next();
+    if (id === null) return;
+    const open = await readGamePage(id, still);
+    if (open === null) return;
+    if (open === "gone") {
+      openRow("game");
+      return;
+    }
+    opener.current = "game";
+    openGame(open);
+  };
 
   if (!ready || !loaded) {
     return <div className="h-full" aria-busy="true" />;
@@ -241,7 +306,10 @@ export function App() {
           onChanged={refresh}
           onShowCode={openPairing}
           onOpenRow={openRow}
+          onOpenGame={openGameById}
           onSettings={() => go("settings", "gear")}
+          // The way back leads to the gear: «Обновить» goes with its refusal.
+          onUpdate={() => go("settings", "gear", "updates")}
           gearRef={gearRef}
           rowRef={rowRef}
         />
@@ -274,6 +342,7 @@ export function App() {
               onTrustedChanged={reloadTrusted}
               onShowCode={openPairing}
               onOpenGame={openGame}
+              onOpenWholeScreen={openWholeScreen}
             />
           )}
         </Screen>
@@ -284,11 +353,33 @@ export function App() {
   );
 }
 
+/**
+ * The page of the game with this id, from the list read now; `"gone"`: not in it, or the list not
+ * read; null: by the answer the owner had moved on (`still`).
+ */
+export async function readGamePage(
+  id: string,
+  still: () => boolean,
+): Promise<GamePageOpen | "gone" | null> {
+  const dto = await getGameOnly().catch((e: unknown) => {
+    console.warn(`[ipc] get_game_only (a game's page from the main view) failed: ${String(e)}`);
+    return null;
+  });
+  if (!still()) {
+    // biome-ignore lint/suspicious/noConsole: once per answer that came too late
+    console.debug("[view] a game's page not opened: the owner moved on meanwhile");
+    return null;
+  }
+  const at = dto?.games?.findIndex((g) => g.id === id) ?? -1;
+  return dto === null || at < 0 ? "gone" : { at, dto };
+}
+
 /** Each screen's title in its top row. */
 const SCREEN_TITLE: Record<Exclude<View, "main" | "game">, TranslationKey> = {
   settings: "app.settings",
   access: "app.access",
   journal: "app.journal",
+  wholeScreen: "app.wholeScreenTitle",
 };
 
 /** What a screen behind the main view shows under its top row. */
@@ -301,6 +392,7 @@ function ScreenBody({
   onTrustedChanged,
   onShowCode,
   onOpenGame,
+  onOpenWholeScreen,
 }: {
   view: Exclude<View, "main" | "game">;
   status: StatusDto;
@@ -310,6 +402,7 @@ function ScreenBody({
   onTrustedChanged: () => void;
   onShowCode: () => void;
   onOpenGame: (open: GamePageOpen) => void;
+  onOpenWholeScreen: () => void;
 }) {
   switch (view) {
     case "settings":
@@ -319,8 +412,11 @@ function ScreenBody({
           onRefresh={onRefresh}
           focus={settingsFocus}
           onOpenGame={onOpenGame}
+          onOpenWholeScreen={onOpenWholeScreen}
         />
       );
+    case "wholeScreen":
+      return <WholeScreenPage bindings={status.bindings} />;
     case "access":
       return (
         <AccessScreen
@@ -329,6 +425,7 @@ function ScreenBody({
           heldPair={status.held_pair ?? null}
           ownerRequestBusy={status.owner_request_busy}
           trusted={trusted}
+          status={status}
           onTrustedChanged={onTrustedChanged}
           onChanged={onRefresh}
           onShowCode={onShowCode}
@@ -338,7 +435,7 @@ function ScreenBody({
       return (
         <JournalScreen
           bindings={status.bindings}
-          parties={trusted?.parties ?? []}
+          trusted={trusted}
           ownerRequestBusy={status.owner_request_busy}
           onChanged={onRefresh}
         />
@@ -398,7 +495,9 @@ function MainView({
   onChanged,
   onShowCode,
   onOpenRow,
+  onOpenGame,
   onSettings,
+  onUpdate,
   gearRef,
   rowRef,
 }: {
@@ -407,7 +506,10 @@ function MainView({
   onChanged: () => void;
   onShowCode: () => void;
   onOpenRow: (row: HomeRow) => void;
+  onOpenGame: (game: string | null) => Promise<void>;
   onSettings: () => void;
+  /** «Обновить» of the refusal `outdated`: Settings at «Обновления». */
+  onUpdate: () => void;
   gearRef: (el: HTMLButtonElement | null) => void;
   rowRef: (row: HomeRow, el: HTMLButtonElement | null) => void;
 }) {
@@ -419,21 +521,26 @@ function MainView({
         <StatusHero
           sessions={status.sessions}
           paused={status.paused}
+          pauseOpenToOwner={status.pause_open_to_owner}
           offline={status.offline}
           refusal={status.refusal}
+          listShut={listShutsEveryone(trusted)}
           deviceName={status.device_name}
           liveFor={status.live_for}
           action={
-            status.sessions.length > 0 && !status.paused ? (
+            status.sessions.length > 0 ? (
               <EndSessionButton onChanged={onChanged} focusAfter={killRef} />
             ) : null
           }
+          noticeHint={noticeHint(status, status.home.zone === "refused") !== undefined}
           notice={
             <ConnectionNotice
               offline={status.offline}
               refusal={status.refusal}
+              wayHint={status.way_hint ?? null}
               refusalInZone={status.home.zone === "refused"}
               onRetried={onChanged}
+              onUpdate={onUpdate}
               className="absolute inset-x-0 top-3"
             />
           }
@@ -444,12 +551,15 @@ function MainView({
           onChanged={onChanged}
           onShowCode={onShowCode}
           onOpenRow={onOpenRow}
+          onUpdate={onUpdate}
+          onOpenGame={onOpenGame}
           rowRef={rowRef}
         />
       </main>
       <footer className="shrink-0 border-t border-line px-5 py-3">
         <KillBar
           live={status.sessions.length > 0}
+          cutsOwnSession={cutsOwnSession(status.sessions, status.bindings)}
           paused={status.paused}
           onSettings={onSettings}
           onChanged={onChanged}
@@ -490,10 +600,11 @@ const RETRY_SPIN_MS = 2500;
  *              back by itself soon: after `replaced` not at all until asked, after another fatal code
  *              every 15 minutes. Why, and «Переподключиться» (the same `retry_connection` as the
  *              toast's «Повторить», which stands down meanwhile); after the press the loader turns
- *              again for `RETRY_SPIN_MS`. `outdated` (`protocol_unsupported`) gets the words alone: no
- *              retry brings back a build the server does not speak to, only an update. So does
- *              `blocked` (`device_blocked`, «ПК заблокирован»): only an admin lifting the block helps,
- *              and the agent's slow retry finds it lifted by itself.
+ *              again for `RETRY_SPIN_MS`. `outdated` (`protocol_unsupported`) gets «Обновить» instead,
+ *              which opens Settings at «Обновления»: no retry brings back a build the server does not
+ *              speak to, only an update. `blocked` (`device_blocked`, «ПК заблокирован») gets the words
+ *              alone: only an admin lifting the block helps, and the agent's slow retry finds it lifted
+ *              by itself.
  *
  * Every layer is stacked in one grid cell, only the current one visible: the cell is as tall as the
  * tallest of them (the card), whatever is shown, so the hero above (centred in what the zone leaves)
@@ -511,6 +622,8 @@ function BottomZone({
   onChanged,
   onShowCode,
   onOpenRow,
+  onUpdate,
+  onOpenGame,
   rowRef,
 }: {
   status: StatusDto;
@@ -518,6 +631,9 @@ function BottomZone({
   onChanged: () => void;
   onShowCode: () => void;
   onOpenRow: (row: HomeRow) => void;
+  /** «Обновить» under «Версия устарела». */
+  onUpdate: () => void;
+  onOpenGame: (game: string | null) => Promise<void>;
   rowRef: (row: HomeRow, el: HTMLButtonElement | null) => void;
 }) {
   const t = useT();
@@ -582,7 +698,7 @@ function BottomZone({
         </div>
       </div>
       <div {...layer("refused")}>
-        <RefusedOffer refusal={status.refusal} onReconnect={reconnect} />
+        <RefusedOffer refusal={status.refusal} onReconnect={reconnect} onUpdate={onUpdate} />
       </div>
       <div {...layer("steps")}>
         {/* The card takes the height the button leaves, so the layer fills the zone (see the doc). */}
@@ -626,6 +742,7 @@ function BottomZone({
           status={status}
           trusted={trusted}
           onOpen={onOpenRow}
+          onOpenGame={onOpenGame}
           onChanged={onChanged}
           rowRef={rowRef}
         />
@@ -635,32 +752,46 @@ function BottomZone({
 }
 
 /**
- * The zone's refusal: why, in the toast's words, over «Переподключиться» — the one action left, so
- * lime. `outdated` has no button: only an update helps; nor has `blocked` («ПК заблокирован»): only
- * an admin lifting the block helps, and the agent's slow retry sees it by itself.
+ * The zone's refusal: why, in the toast's words (`REFUSAL_HINT` under them), over the one action
+ * left, so lime (`refusalAction`) — «Переподключиться», or «Обновить» for `outdated`, which only an
+ * update helps. `blocked` («ПК заблокирован») has no button: only an admin lifting the block helps,
+ * and the agent's slow retry sees it by itself.
  */
 function RefusedOffer({
   refusal,
   onReconnect,
+  onUpdate,
 }: {
   refusal: Refusal | null;
   onReconnect: () => void;
+  onUpdate: () => void;
 }) {
   const t = useT();
   // Kept while the layer fades out after the refusal has cleared, so its text does not blank.
   const last = useRef<Refusal>("fatal");
   if (refusal !== null) last.current = refusal;
   const shown = last.current;
+  const action = refusalAction(shown);
+  const hint = REFUSAL_HINT[shown];
   return (
     <div className="flex flex-col gap-3">
-      <p className="flex items-center justify-center gap-2 text-center text-body text-muted">
-        <TriangleAlert className="size-4 shrink-0 text-danger" aria-hidden="true" />
-        {t(REFUSAL_TEXT[shown])}
-      </p>
-      {refusalOffersRetry(shown) ? (
+      <div className="text-center">
+        <p className="flex items-center justify-center gap-2 text-body text-muted">
+          <TriangleAlert className="size-4 shrink-0 text-danger" aria-hidden="true" />
+          {t(REFUSAL_TEXT[shown])}
+        </p>
+        {hint === undefined ? null : (
+          <p className="mt-0.5 text-balance text-hint text-muted">{t(hint)}</p>
+        )}
+      </div>
+      {action === "retry" ? (
         <Button variant="primary" size="block" onClick={onReconnect}>
           <RotateCw aria-hidden="true" />
           {t("app.reconnect")}
+        </Button>
+      ) : action === "update" ? (
+        <Button variant="primary" size="block" onClick={onUpdate}>
+          {t("app.outdatedUpdate")}
         </Button>
       ) : null}
     </div>
@@ -687,7 +818,7 @@ function useRefusedLog(phase: Zone, refusal: Refusal | null) {
     if (phase === "refused" && was !== "refused") {
       const offer =
         refusal === "outdated"
-          ? "update needed, no retry offered"
+          ? "update needed, offering «Обновить» (Settings at «Обновления»)"
           : refusal === "blocked"
             ? "the PC is blocked by an admin, no retry offered (the agent retries every 15 minutes)"
             : "offering «Переподключиться»";

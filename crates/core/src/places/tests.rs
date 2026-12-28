@@ -1200,9 +1200,10 @@ async fn the_places_task_reads_the_list_and_sends_the_pl() {
 
 // ── Game places ─────────────────────────────────────────────────────────────────────────────────
 
+use crate::config::GameMarkKind;
 use crate::game::fakes::{binding, game_window, ScriptedSource, Windows};
 use crate::game::{GameStatus, SessionCapture, WindowInfo};
-use crate::game_access::{GameAccess, GamePolicy, GameShown, HelperFront};
+use crate::game_access::{GameAccess, GameEnd, GameOutcome, GamePolicy, GameShown, HelperFront};
 
 const A1: &str = "a1-slot-0000aaaa";
 const A2: &str = "a2-slot-0000bbbb";
@@ -1269,6 +1270,7 @@ impl G {
                 let policy = policy.clone();
                 Arc::new(move || lock(&policy).clone())
             },
+            no_game: Arc::new(|| false),
             launch: launch.clone(),
         };
         Self {
@@ -1480,7 +1482,14 @@ fn an_unreadable_list_offers_a_game_session_nothing_and_a_screen_session_its_mon
     assert_eq!(g.cell.heartbeat(), None);
     assert!(g.out().is_empty(), "no pl");
     assert_eq!(g.target(), Target::Black);
-    assert_eq!(g.cell.states(&[]), Some((PlaceStates::new(), false)));
+    assert_eq!(
+        g.cell.states(&[]),
+        Some(SlotStates {
+            ps: PlaceStates::new(),
+            launching: false,
+            gave_up: None
+        })
+    );
     let later = Instant::now() + START_RULE_GRACE * 2;
     assert_eq!(g.cell.armed_slot(later), None, "no launch");
     let screen = G::new(CaptureMode::Monitor, vec![]);
@@ -1598,7 +1607,7 @@ fn rule_5c_a_switch_to_a_closed_slot_ends_on_a_black_frame() {
     assert_eq!(g.cell.select(B1, 1, g.at(10)), Selected::Accepted);
     g.carry_out(30);
     assert_eq!(said(&g.out()[0]), (Some(1), None, B1, 1));
-    let (ps, _) = g.cell.states(&[]).expect("served");
+    let SlotStates { ps, .. } = g.cell.states(&[]).expect("served");
     assert_eq!(ps.get(B1), Some(&PlaceState::Closed));
 }
 
@@ -1709,7 +1718,7 @@ fn rule_6_ps_names_only_offered_slots() {
         assert_eq!(g.table.state(A2, &[]), Some(SlotState::Minimized));
         g.cell.query(false);
         let pl = g.out().pop().expect("the list");
-        let (ps, launching) = g.cell.states(&[GameLaunch::None]).expect("served");
+        let SlotStates { ps, launching, .. } = g.cell.states(&[GameLaunch::None]).expect("served");
         assert_eq!(
             ps,
             PlaceStates::from([(B1.to_string(), PlaceState::Closed)])
@@ -1797,7 +1806,7 @@ fn rule_10_the_legacy_game_matches_legacy_game_state_for_every_state() {
         ),
         (
             vec![],
-            GameLaunch::Failed,
+            GameLaunch::Failed(PlaceGaveUp::Starts),
             false,
             true,
             Some(PlaceState::Failed),
@@ -1814,7 +1823,7 @@ fn rule_10_the_legacy_game_matches_legacy_game_state_for_every_state() {
         if ordered {
             order_slots(&g, &[A1]);
         }
-        let (ps, launching) = g.cell.states(&[launch]).expect("served");
+        let SlotStates { ps, launching, .. } = g.cell.states(&[launch]).expect("served");
         assert_eq!(ps.get(A1).copied(), want);
         let status = GameStatus::new();
         status.set_active(true);
@@ -1850,16 +1859,23 @@ fn each_slot_says_its_own_games_launch() {
     let ps = |g: &G| g.cell.states(&g.launch.launches()).expect("served");
     g.launch
         .set_at(1, GameLaunch::Pending, "test: game 2 launching");
-    let (states, launching) = ps(&g);
+    let SlotStates {
+        ps: states,
+        launching,
+        ..
+    } = ps(&g);
     assert_eq!(states.get(B1), Some(&PlaceState::Launching));
     assert_eq!(states.get(A1), Some(&PlaceState::Closed));
     assert!(
         !launching,
         "the session is on A1, whose game launches nothing"
     );
-    g.launch
-        .set_at(0, GameLaunch::Failed, "test: game 1 given up");
-    let (states, _) = ps(&g);
+    g.launch.set_at(
+        0,
+        GameLaunch::Failed(PlaceGaveUp::Starts),
+        "test: game 1 given up",
+    );
+    let SlotStates { ps: states, .. } = ps(&g);
     assert_eq!(
         (states.get(A1), states.get(A2), states.get(B1)),
         (
@@ -1870,7 +1886,7 @@ fn each_slot_says_its_own_games_launch() {
     );
     assert_eq!(g.cell.select(B1, 1, g.at(10)), Selected::Accepted);
     g.carry_out(20);
-    assert!(ps(&g).1, "on B1 the legacy `launching` is game 2's");
+    assert!(ps(&g).launching, "on B1 the legacy `launching` is game 2's");
     // The list reordered: game 2 is the first now, and position 0's launch is its own.
     let mut swapped = listed();
     swapped.swap(0, 1);
@@ -1879,13 +1895,15 @@ fn each_slot_says_its_own_games_launch() {
     order_slots(&g, &[B1]);
     let at_b1 = |launches: &[GameLaunch]| g.table.state(B1, launches);
     assert_eq!(
-        at_b1(&[GameLaunch::Pending, GameLaunch::Failed]),
+        at_b1(&[GameLaunch::Pending, GameLaunch::Failed(PlaceGaveUp::Starts)]),
         Some(SlotState::Launching)
     );
     assert_eq!(
-        g.table
-            .state(A1, &[GameLaunch::Pending, GameLaunch::Failed]),
-        Some(SlotState::Failed)
+        g.table.state(
+            A1,
+            &[GameLaunch::Pending, GameLaunch::Failed(PlaceGaveUp::Starts)]
+        ),
+        Some(SlotState::Failed(Some(PlaceGaveUp::Starts)))
     );
 }
 
@@ -1981,8 +1999,10 @@ fn a_slots_name_never_reaches_a_log_line() {
 /// The game access over the test list, game-only off.
 fn helper() -> GameAccess {
     GameAccess::new(GamePolicy {
+        no_game: false,
         game_only: false,
         for_guests: false,
+        whole_screen: Default::default(),
         games: listed(),
     })
 }
@@ -2161,8 +2181,10 @@ fn rule_7_the_only_window_is_asked_for_only_while_the_session_is_on_it() {
     one.truncate(1);
     g.games(one.clone());
     let access = GameAccess::new(GamePolicy {
+        no_game: false,
         game_only: false,
         for_guests: false,
+        whole_screen: Default::default(),
         games: one,
     });
     joined_by_owner(&access, "s-owner", &g);
@@ -2326,7 +2348,7 @@ fn rule_7_rapid_selections_enqueue_both_places_before_the_first_helper_look() {
     assert_eq!(g.cell.select(A1, 2, g.at(40)), Selected::Accepted);
     g.carry_out(50);
     assert_eq!(access.helper_sessions().launch, vec![0]);
-    let (ps, launching) = g.cell.states(&[GameLaunch::Pending]).unwrap();
+    let SlotStates { ps, launching, .. } = g.cell.states(&[GameLaunch::Pending]).unwrap();
     assert_eq!(
         (ps.get(A1), ps.get(A2), launching),
         (
@@ -2383,15 +2405,17 @@ fn rule_7_failed_launch_discards_other_orders_and_keeps_the_active_level_request
     assert_eq!(g.cell.select(A1, 2, g.at(40)), Selected::Accepted);
     g.carry_out(50);
     assert_eq!(access.helper_sessions().launch, vec![0]);
-    g.launch.set_at(0, GameLaunch::Failed, "test");
+    g.launch
+        .set_at(0, GameLaunch::Failed(PlaceGaveUp::Starts), "test");
     assert_eq!(
         access.helper_sessions().launch,
         vec![0],
         "the current place still asks"
     );
     assert_eq!(
-        g.table.state(A2, &[GameLaunch::Failed]),
-        Some(SlotState::Failed)
+        g.table
+            .state(A2, &[GameLaunch::Failed(PlaceGaveUp::Starts)]),
+        Some(SlotState::Failed(Some(PlaceGaveUp::Starts)))
     );
     assert_eq!(
         g.table.state(A2, &[GameLaunch::Pending]),
@@ -2631,8 +2655,10 @@ fn rule_7_launch_names_the_game_by_the_list_in_force() {
     g.carry_out(20);
     assert_eq!(access.helper_sessions().launch, vec![1]);
     let policy = |games| GamePolicy {
+        no_game: false,
         game_only: false,
         for_guests: false,
+        whole_screen: Default::default(),
         games,
     };
     let mut reordered = listed();
@@ -2721,8 +2747,11 @@ fn rule_7_a_shifted_game_keeps_orders_in_a_formerly_failed_position() {
     g.carry_out(20);
     assert_eq!(g.cell.select(PRIMARY, 2, g.at(40)), Selected::Accepted);
     g.carry_out(50);
-    g.launch
-        .set_at(0, GameLaunch::Failed, "test: game A failed");
+    g.launch.set_at(
+        0,
+        GameLaunch::Failed(PlaceGaveUp::Starts),
+        "test: game A failed",
+    );
     assert_eq!(access.helper_sessions().launch, vec![1]);
 
     let mut policy = access.policy();
@@ -4210,7 +4239,7 @@ fn rule_7_the_launcher_rule_and_state_are_sent_only_as_they_take_effect() {
         !wire.contains("Akkaunt") && !wire.contains("Scryde.exe"),
         "{wire}"
     );
-    let (ps, launching) = g.cell.states(&[]).expect("served");
+    let SlotStates { ps, launching, .. } = g.cell.states(&[]).expect("served");
     assert_eq!(ps.get(A1), Some(&PlaceState::Launcher));
     assert_eq!(ps.get(A2), Some(&PlaceState::Launcher));
     assert!(!launching);
@@ -4322,8 +4351,10 @@ fn rule_7_an_armed_session_opens_the_launcher_and_brings_it_forward() {
     g.games(launcher_listed());
     g.show_launcher(vec![]);
     let access = GameAccess::new(GamePolicy {
+        no_game: false,
         game_only: true,
         for_guests: false,
+        whole_screen: Default::default(),
         games: launcher_listed(),
     });
     joined(&access, "s1", &g);
@@ -4331,7 +4362,7 @@ fn rule_7_an_armed_session_opens_the_launcher_and_brings_it_forward() {
     let seen = access.helper_sessions();
     assert_eq!((seen.launch.as_slice(), seen.front), (&[0][..], None));
     assert_eq!(
-        g.cell.states(&[]).expect("served").0.get(A1),
+        g.cell.states(&[]).expect("served").ps.get(A1),
         Some(&PlaceState::Launching)
     );
     g.show_launcher(vec![launcher_window(L_TITLE)]);
@@ -4345,7 +4376,7 @@ fn rule_7_an_armed_session_opens_the_launcher_and_brings_it_forward() {
         })
     );
     assert_eq!(
-        g.cell.states(&[]).expect("served").0.get(A1),
+        g.cell.states(&[]).expect("served").ps.get(A1),
         Some(&PlaceState::Launcher)
     );
 
@@ -4357,7 +4388,7 @@ fn rule_7_an_armed_session_opens_the_launcher_and_brings_it_forward() {
     let seen = access.helper_sessions();
     assert!(seen.launch.is_empty() && seen.front.is_none(), "{seen:?}");
     assert_eq!(
-        g.cell.states(&[]).expect("served").0.get(A1),
+        g.cell.states(&[]).expect("served").ps.get(A1),
         Some(&PlaceState::Closed)
     );
 
@@ -4384,8 +4415,10 @@ fn rule_7_a_place_left_does_not_open_the_launcher() {
     g.games(launcher_listed());
     g.show_launcher(vec![]);
     let access = GameAccess::new(GamePolicy {
+        no_game: false,
         game_only: true,
         for_guests: false,
+        whole_screen: Default::default(),
         games: launcher_listed(),
     });
     joined(&access, "s1", &g);
@@ -4396,7 +4429,141 @@ fn rule_7_a_place_left_does_not_open_the_launcher() {
     let seen = access.helper_sessions();
     assert!(!seen.launch.contains(&0), "{seen:?}");
     assert_eq!(
-        g.cell.states(&[]).expect("served").0.get(A1),
+        g.cell.states(&[]).expect("served").ps.get(A1),
         Some(&PlaceState::Closed)
     );
+}
+
+// ── What an ended session says of its game ──────────────────────────────────────────────────────
+
+/// The access over `games`, its games with ids `a`, `b`.
+fn access_over(mut games: Vec<ListedGame>) -> GameAccess {
+    for (game, id) in games.iter_mut().zip(["a", "b"]) {
+        game.id = id.into();
+    }
+    GameAccess::new(GamePolicy {
+        no_game: false,
+        game_only: true,
+        for_guests: false,
+        whole_screen: Default::default(),
+        games,
+    })
+}
+
+fn end_of(game: &str, outcome: GameOutcome) -> Option<GameEnd> {
+    Some(GameEnd {
+        game: game.into(),
+        outcome,
+    })
+}
+
+/// The end of a connected session on a game's place: its window there (minimized too) — good; the
+/// rule «launch» and the PC gave up — failed; closed all along with the rule `none` — closed. The
+/// setting decides, not whether the PC can launch it now.
+#[test]
+fn a_session_that_ends_says_how_its_places_game_was_left() {
+    let failed = GameOutcome::Marked(GameMarkKind::Failed);
+    let closed = GameOutcome::Marked(GameMarkKind::Closed);
+    let ended = |g: &G, launches: bool| {
+        let mut games = listed();
+        games[0].shown.launch = launches;
+        let access = access_over(games);
+        joined(&access, "s1", g);
+        access.close("s1")
+    };
+    for window in [game_window(0x100, 11), minimized(0x100, 11)] {
+        let g = G::served(game(), vec![window]);
+        assert_eq!(ended(&g, true), end_of("a", GameOutcome::Good));
+        assert_eq!(ended(&g, false), end_of("a", GameOutcome::Good));
+    }
+    let g = G::served(game(), vec![]);
+    assert_eq!(ended(&g, false), end_of("a", closed));
+    assert_eq!(ended(&g, true), None, "the PC has not given up");
+    g.launch.set_launchable(0, false, "test: no permission");
+    assert_eq!(ended(&g, true), None, "the setting is «launch»");
+    g.launch
+        .set_at(0, GameLaunch::Failed(PlaceGaveUp::Stuck), "test");
+    assert_eq!(ended(&g, true), end_of("a", failed));
+    assert_eq!(ended(&g, false), end_of("a", closed));
+}
+
+/// A player of two windows who leaves from the empty second place: the game is there.
+#[test]
+fn a_window_on_another_place_of_the_game_is_the_game() {
+    let g = G::served(game(), vec![game_window(0x100, 11)]);
+    let mut games = listed();
+    games[0].shown.launch = false;
+    let access = access_over(games);
+    joined(&access, "s1", &g);
+    assert_eq!(g.cell.select(A2, 1, g.at(10)), Selected::Accepted);
+    g.carry_out(20);
+    assert_eq!(access.close("s1"), end_of("a", GameOutcome::Good));
+}
+
+/// Nothing is said by a session that never connected, one on a monitor, or one that is not there.
+/// During a select the place left is still the one the session is on.
+#[test]
+fn only_a_connected_session_on_a_games_place_says_anything() {
+    let closed = GameOutcome::Marked(GameMarkKind::Closed);
+    let g = G::served(game(), vec![]);
+    let mut games = listed();
+    games[0].shown.launch = false;
+    let access = access_over(games);
+    assert_eq!(access.close("s1"), None);
+    let _ = access.open("s1", 7, &[]);
+    access.set_places("s1", g.cell.clone());
+    assert_eq!(access.close("s1"), None, "never connected");
+
+    let screen = G::served(CaptureMode::Monitor, vec![]);
+    joined(&access, "s1", &screen);
+    assert_eq!(access.close("s1"), None, "on a monitor");
+
+    joined(&access, "s1", &g);
+    assert_eq!(g.cell.select(B1, 1, g.at(10)), Selected::Accepted);
+    assert_eq!(access.close("s1"), end_of("a", closed), "not on game b yet");
+    g.carry_out(20);
+    joined(&access, "s1", &g);
+    assert_eq!(access.close("s1"), end_of("b", closed));
+}
+
+/// Places off: no revision to send a reason with, and none read.
+#[test]
+fn a_cell_without_places_has_no_revision_and_no_reason() {
+    let off = PlacesCell::new("s1", false, Arc::new(CaptureModeCell::new(game())));
+    assert_eq!((off.placed(), off.states(&[])), (None, None));
+}
+
+/// Why the PC gave up goes with the active place only, and only while it is `failed`.
+#[test]
+fn the_reason_of_giving_up_is_the_active_places() {
+    let g = G::served(game(), vec![]);
+    let read = |g: &G| g.cell.states(&g.launch.launches()).expect("served").gave_up;
+    let why = |g: &G| read(g).map(|(_, why)| why);
+    assert_eq!(why(&g), None);
+    g.launch
+        .set_at(1, GameLaunch::Failed(PlaceGaveUp::Starts), "test");
+    assert_eq!(why(&g), None, "game 2's, and the session is on game 1");
+    g.launch
+        .set_at(0, GameLaunch::Failed(PlaceGaveUp::Stuck), "test");
+    assert_eq!(why(&g), Some(PlaceGaveUp::Stuck));
+
+    // Sent only with a revision that is still on that place.
+    let sent = |g: &G, read| {
+        let (_, active) = g.cell.placed().expect("served");
+        super::gave_up_of(read, active.as_deref())
+    };
+    let before = read(&g);
+    assert_eq!(sent(&g, before.clone()), Some(PlaceGaveUp::Stuck));
+    assert_eq!(g.cell.select(A2, 1, g.at(10)), Selected::Accepted);
+    g.carry_out(20);
+    assert_eq!(
+        sent(&g, before.clone()),
+        None,
+        "a switch between the two reads"
+    );
+    assert_eq!(super::gave_up_of(before, None), None, "no places");
+    assert_eq!(g.cell.select(A1, 2, g.at(30)), Selected::Accepted);
+    g.carry_out(40);
+    g.show(vec![game_window(0x100, 11)]);
+    assert_eq!(why(&g), None, "its window came");
 }

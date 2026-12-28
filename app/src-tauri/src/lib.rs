@@ -28,12 +28,13 @@ use afklink_input::create_input_backend;
 
 mod access_cache;
 mod autostart;
-mod capture_guard;
+mod closed_to_tray;
 /// The orchestrator's fault on demand: a `dev-fault` build alone (tests compile it too), never a
 /// release one.
 #[cfg(any(test, feature = "dev-fault"))]
 mod dev_fault;
 mod diagnostics;
+mod display_power;
 mod driver_hint;
 mod fakerinput_setup;
 mod flight_recorder;
@@ -49,6 +50,7 @@ mod log_retention;
 mod log_route;
 mod main_thread;
 mod pair_prompt;
+mod pairing_panel;
 mod staged_file;
 mod stall_stack;
 mod stall_watch;
@@ -59,6 +61,7 @@ mod system_events;
 #[cfg(feature = "updater-test-key")]
 mod test_break;
 mod toast;
+mod toast_activator;
 mod toast_identity;
 mod tray_status;
 mod tray_theme;
@@ -337,6 +340,10 @@ struct SessionDto {
     /// "#id" (`SessionInfo::name`), so the window does not reinvent the fallback.
     display_name: String,
     connected: bool,
+    /// Signed by a confirmed owner key of this PC's list (`SessionInfo::owner_device`).
+    owner_device: bool,
+    /// The device whose key signed the session, as «Доступ» names it; `None` for an unsigned one.
+    device: Option<trusted::TrustedDeviceRefDto>,
 }
 
 /// A pairing request waiting for the owner's answer.
@@ -377,9 +384,9 @@ struct PendingPairDto {
     /// lands unconfirmed («Добавится без подтверждения: …»).
     #[serde(skip_serializing_if = "Option::is_none")]
     will_be_unconfirmed: Option<bool>,
-    /// When THIS request's key was removed at this PC (its removed record of origin `pc`), unix
+    /// When THIS request's key was removed from this PC's list, at the PC or by the server, unix
     /// ms (the core's `PairKeyView::removed_here_at`): a fact about the key, it gates nothing.
-    /// Absent otherwise (a `server` or `replaced` removal, a removal still pending, no key).
+    /// Absent otherwise (replaced by a recovery, a removal still pending, no key).
     #[serde(skip_serializing_if = "Option::is_none")]
     removed_here_at: Option<i64>,
     /// «Разрешить» goes via `pc_allow` now (a non-owner's session is live; spec §5): it only asks
@@ -438,16 +445,31 @@ struct StatusDto {
     /// and at once on Retry). The code and the backend's detail are in the log only. See
     /// `afklink_core::reconnect`.
     refusal: Option<&'static str>,
-    /// Set after «Приостановить доступ»: every new session request is refused until the owner
-    /// presses Resume (`resume_sessions`) — a restart or an update keeps it (`Config::paused`). See
+    /// Why nobody could reach this PC at the last try: `"vpn"` or `"pc_network"`
+    /// (`AgentState::way_hint`). Said after a refusal and after no link.
+    way_hint: Option<&'static str>,
+    /// Set after «Приостановить доступ»: new session requests are refused until the owner presses
+    /// Resume (`resume_sessions`), but for the owner's devices the pause lets in — a restart or an
+    /// update keeps it (`Config::paused`). `sessions` may hold such a device meanwhile. See
     /// `AgentState::paused`.
     paused: bool,
+    /// The pause lets some of the owner's confirmed devices in
+    /// (`AgentState::pause_open_to_owner`); false while not paused.
+    pause_open_to_owner: bool,
+    /// The access reset (`afklink_core::AccessReset`): `"busy"`, `"failed"`, `"half"`, or `None`.
+    access_reset: Option<afklink_core::AccessReset>,
+    /// Six digits; `None` without a code, and while it is withheld (`code_withheld`).
     pairing_code: Option<String>,
+    /// A session other than the owner's from a confirmed device is live or pending, whether a panel
+    /// is open or not: the answer then carries no code, ceiling, link or QR, and an open panel shows a
+    /// placeholder in their place (`afklink_core::pairing_view`).
+    code_withheld: bool,
     /// The pairing panel as the agent sees it: `"closed"`, `"open"`, `"redeemed"` (someone entered
     /// the code) or `"paired"` (a binding was made while it was open); the window closes it on the
     /// last two. See `afklink_core::pairing`.
     pairing_panel: &'static str,
-    /// The code's ceiling, Unix ms: the backend refuses it after this. `None` without a code.
+    /// The code's ceiling, Unix ms: the backend refuses it after this. `None` without a code, and
+    /// while it is withheld.
     pairing_expires_at: Option<i64>,
     deep_link: Option<String>,
     qr_svg: Option<String>,
@@ -460,6 +482,9 @@ struct StatusDto {
     /// Mirrors `Config.autostart` (see `set_autostart`): the Settings checkbox
     /// needs a stable answer from config, not a live registry probe each poll.
     autostart: bool,
+    /// «Затемнять монитор» and «Не давать ПК засыпать» (`display_power`).
+    dark_screen: bool,
+    keep_awake: bool,
     /// Who has access, as the window shows it: the backend's list once heard this run, before that
     /// the one it sent last time (`access_cache`), and empty for a new device or while nothing is
     /// known — `access` says which.
@@ -480,7 +505,7 @@ struct StatusDto {
     held_pair: Option<HeldPairDto>,
     sessions: Vec<SessionDto>,
     /// How long someone has been in control — «меньше минуты», «12 мин», «1 ч 05 мин» — for the
-    /// muted line under «{name} управляет»; `None` while nobody is (or the PC is paused). The tray's
+    /// muted line under «{name} управляет»; `None` while nobody is. The tray's
     /// menu line and tooltip carry the same text (`tray_status`), worded here in the window's
     /// language.
     live_for: Option<String>,
@@ -517,13 +542,13 @@ fn window_locale(lang: Option<&str>, startup: Locale) -> Locale {
 fn get_status(
     app: tauri::AppHandle,
     control: State<'_, AgentControl>,
+    panel: State<'_, pairing_panel::Panel>,
     locale: State<'_, Locale>,
     link: State<'_, SharedLink>,
     prompt: State<'_, pair_prompt::PairPrompt>,
     journal: State<'_, Arc<Journal>>,
     home_log: State<'_, home::HomeLog>,
     access_cache: State<'_, access_cache::AccessCache>,
-    capture: State<'_, capture_guard::CaptureGuard>,
     lang: Option<String>,
 ) -> StatusDto {
     if let Some(other) = lang.as_deref().filter(|l| !matches!(*l, "ru" | "en")) {
@@ -541,11 +566,16 @@ fn get_status(
     // The rows' requests to the owner as of now: an outcome shown long enough goes, a wait for the
     // server that ran out ends (logged once, where it happens).
     control.tick_owner_requests(afklink_core::journal::now_ms());
+    // Whether the pairing code may go to the window. Before the state's lock, never under it.
+    let trusted = control.trusted_view();
+    panel.look(trusted.clean);
     let (
         connected,
         refusal,
+        way_hint,
         paused,
-        pairing_code,
+        pause_open_to_owner,
+        access_reset,
         pairing,
         mut pending_pair,
         server_bindings,
@@ -560,9 +590,11 @@ fn get_status(
         (
             s.connected,
             s.refused.as_ref().map(Refusal::kind),
+            s.way_hint.map(|h| h.as_str()),
             s.paused,
-            s.pairing_code.clone(),
-            (s.pairing_panel.kind(), s.pairing_expires_at),
+            s.pause_open_to_owner(),
+            s.access_reset,
+            afklink_core::pairing_view::Shown::of(&s, trusted.clean),
             s.pending_pair
                 .as_ref()
                 .map(|p| pending_pair_dto(p, s.pair_key.as_ref())),
@@ -578,6 +610,11 @@ fn get_status(
                     username: afklink_core::person_name::shown_username(x.username.as_deref()),
                     display_name: x.name().text,
                     connected: x.connected,
+                    owner_device: x.owner_device,
+                    device: x
+                        .device
+                        .as_ref()
+                        .map(|d| trusted::device_ref_raw(&d.kind, &d.platform)),
                 })
                 .collect::<Vec<_>>(),
             tray_status::live_for(window_locale, &presence),
@@ -587,14 +624,6 @@ fn get_status(
     // The server's list once heard; before it, what is known without it (`access_cache`). Not
     // under the state's lock: the orchestrator never waits on the cache through this window.
     let access = access_cache.view(&server_bindings, bindings_known);
-    // Before a code can reach the window, the window is out of the video (and back in once
-    // the panel is closed). Not under the state's lock; here, on the main thread (a command without
-    // `async`), where the guard's window calls are answered in place (`capture_guard`).
-    capture.sync(
-        &app,
-        capture_guard::wanted(pairing.0, pairing_code.is_some()),
-        "the window's status",
-    );
     // Not under the state's lock: neither caller (this, the tray's watcher) holds both at once.
     let offline = link
         .observe(connected, refusal.is_some(), Instant::now(), "window")
@@ -614,11 +643,14 @@ fn get_status(
         server_url,
         device_id,
         autostart,
+        dark_screen,
+        keep_awake,
         autostart_offer,
         game_only,
         game_only_for_guests,
         game,
         games,
+        mark,
     ) = {
         let c = afklink_core::lock(&control.config);
         (
@@ -626,16 +658,29 @@ fn get_status(
             c.server_url.clone(),
             c.device_id.clone(),
             c.autostart,
+            c.dark_screen,
+            c.keep_awake,
             c.autostart_offer(),
             c.game_only,
             c.game_only_for_guests,
             c.game().map(|g| g.shown_name().to_string()),
-            afklink_core::places::PLACES_ENABLED.then(|| match c.games() {
-                afklink_core::config::GamesRead::List(list) => list.len(),
-                afklink_core::config::GamesRead::Unreadable => 0,
-            }),
+            match c.games() {
+                afklink_core::config::GamesRead::List(list) => list
+                    .iter()
+                    .map(|g| home::NoteGame {
+                        id: g.id().to_string(),
+                        rule: g.rule(),
+                        offered: g.offers_launch(),
+                    })
+                    .collect::<Vec<_>>(),
+                afklink_core::config::GamesRead::Unreadable => Vec::new(),
+            },
+            c.game_mark().cloned(),
         )
     };
+    // Atomics the helper's thread keeps (`GameHelper::update_due`, `permission_due`): no lock, no
+    // read here on the main thread. Not managed yet (before `setup`): no line.
+    let helper = app.try_state::<game_helper::GameHelper>();
     let home = home_log.home(
         &home::Inputs {
             install_supported: fakerinput_setup::install_supported(),
@@ -651,20 +696,21 @@ fn get_status(
             sessions: sessions.len(),
             refused: refusal.is_some(),
             pairing_request: pending_pair.is_some(),
-            // An atomic the helper's thread keeps (`GameHelper::update_due`): no lock, no read
-            // here on the main thread. Not managed yet (before `setup`): no line.
-            game_helper_update: app
-                .try_state::<game_helper::GameHelper>()
-                .is_some_and(|helper| helper.update_due()),
-            games,
+            games: afklink_core::places::PLACES_ENABLED.then_some(games.len()),
+            note: home::NoteInputs {
+                update: helper.as_ref().is_some_and(|h| h.update_due()),
+                permission: helper.as_ref().is_some_and(|h| h.permission_due()),
+                mark,
+                games,
+            },
         },
         journal
             .last()
             .map(|v| journal_view::entry_dto(&v, window_locale, afklink_core::journal::now_ms())),
     );
-    let deep_link = control.deep_link();
     let qr_svg =
-        deep_link
+        pairing
+            .link
             .as_deref()
             .and_then(|link| match afklink_core::qr::qr_svg_data_uri(link) {
                 Ok(svg) => Some(svg),
@@ -684,17 +730,23 @@ fn get_status(
         connected,
         offline,
         refusal,
+        way_hint,
         paused,
-        pairing_code,
-        pairing_panel: pairing.0,
-        pairing_expires_at: pairing.1,
-        deep_link,
+        pause_open_to_owner,
+        access_reset,
+        pairing_code: pairing.code,
+        code_withheld: !trusted.clean,
+        pairing_panel: pairing.panel,
+        pairing_expires_at: pairing.expires_at,
+        deep_link: pairing.link,
         qr_svg,
         pending_pair,
         device_name,
         server_url,
         device_id,
         autostart,
+        dark_screen,
+        keep_awake,
         bindings,
         bindings_known,
         access: access.source,
@@ -705,10 +757,7 @@ fn get_status(
         home,
         // The window reads the list again when it moves: the list's own changes, and the keys of
         // live sessions (`in_session`).
-        trusted_rev: control
-            .trusted_view()
-            .rev
-            .wrapping_add(control.live_key_ids().0),
+        trusted_rev: trusted.rev.wrapping_add(control.live_key_ids().0),
     }
 }
 
@@ -728,31 +777,28 @@ fn send_command(control: &AgentControl, cmd: AgentCommand, from: &'static str) {
 /// owner's button) or `retry` (no code came, and the owner pressed Retry).
 #[tauri::command]
 fn request_pairing(
-    app: tauri::AppHandle,
     control: State<'_, AgentControl>,
-    capture: State<'_, capture_guard::CaptureGuard>,
+    panel: State<'_, pairing_panel::Panel>,
     reason: Option<String>,
 ) {
     tracing::debug!(
         reason = reason.as_deref().unwrap_or("-"),
         "window: pairing panel asks for a code"
     );
-    // Out of the video before the code is even asked for (`capture_guard`).
-    capture.opening(&app);
+    panel.opened(control.trusted_view().clean);
     send_command(&control, AgentCommand::RequestPairing, "window");
 }
 
-/// The pairing panel was closed. Invalidates the code immediately rather than
-/// leaving it live and on screen, where a connected viewer could read it out of the
-/// video stream and mint itself an independent binding.
+/// The pairing panel was closed. Invalidates the code immediately rather than leaving it live with
+/// nobody looking at it.
 ///
 /// `reason` is why the window closed it, for the log: `closed` (the owner), `redeemed` (someone
-/// entered the code), `paired` (a binding was made while it was open) or `expired` (the code's
-/// ceiling passed).
+/// entered the code), `paired` (a binding was made while it was open), `expired` (the code's
+/// ceiling passed) or `window_closed` (the main window went to the tray, `pairing_panel`).
 #[tauri::command]
 fn cancel_pairing(
     control: State<'_, AgentControl>,
-    capture: State<'_, capture_guard::CaptureGuard>,
+    panel: State<'_, pairing_panel::Panel>,
     reason: Option<String>,
 ) {
     tracing::debug!(
@@ -760,8 +806,7 @@ fn cancel_pairing(
         "window: pairing panel closed"
     );
     send_command(&control, AgentCommand::CancelPairing, "window");
-    // The window goes back into the video once the state says the panel is closed.
-    capture.closing();
+    panel.closed(reason.as_deref());
 }
 
 /// The owner's answer to a pairing prompt. Without this the six-digit code would be
@@ -1011,12 +1056,54 @@ mod respond_pair_tests {
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
-        let head = format!("\nfn {name}");
-        let at = lib
-            .find(&head)
+        let at = ["fn", "async fn", "pub fn"]
+            .iter()
+            .find_map(|head| lib.find(&format!("\n{head} {name}")))
             .unwrap_or_else(|| panic!("fn {name} in lib.rs"));
         let end = at + lib[at..].find("\n}\n").expect("the fn's end");
         lib[at..end].to_string()
+    }
+
+    /// Both commands of the access reset refuse any window but the main one before anything else.
+    #[test]
+    fn the_access_reset_is_the_main_windows_alone() {
+        for name in ["access_reset_question(", "reset_access("] {
+            let code = code_of(name);
+            let first = "-> Result<(), String> {\n    game_helper::local_window(&window)?;\n";
+            assert!(code.contains(first), "{name}: {code}");
+        }
+    }
+
+    /// Closing the main window ends the access reset's question: hidden, it could not be answered.
+    #[test]
+    fn closing_the_main_window_ends_the_access_resets_question() {
+        let run = code_of("run(");
+        let at = run.find("WindowEvent::CloseRequested").expect("the arm");
+        let arm: String = run[at..].split_whitespace().collect();
+        let main = arm
+            .find(r#"ifwindow.label()=="main"{"#)
+            .expect("the main window");
+        let block = &arm[main..main + arm[main..].find('}').expect("its end")];
+        assert!(block.contains(".close_reset_question();"), "{block}");
+    }
+
+    /// Opening the access reset's question asks for the ordinary screen before the wait for the
+    /// driver; closing it asks for nothing.
+    #[test]
+    fn the_access_resets_question_lights_a_black_monitor() {
+        let code = code_of("access_reset_question(");
+        let at = |needle: &str| {
+            let found: Vec<usize> = code.match_indices(needle).map(|(at, _)| at).collect();
+            assert_eq!(found.len(), 1, "`{needle}` once: {code}");
+            found[0]
+        };
+        let order = [
+            at("if open {"),
+            at("display.show("),
+            at(".open_reset_question()"),
+            at(".close_reset_question()"),
+        ];
+        assert!(order.is_sorted(), "{order:?}: {code}");
     }
 
     /// `respond_pair` tells the window of a press
@@ -1062,12 +1149,44 @@ mod respond_pair_tests {
     }
 }
 
-/// «Отвязать» on a person (after its confirmation). A guest's access goes at once; the owner's waits
-/// for the owner's confirmation in Telegram — the orchestrator decides by the roles it has
+/// «Убрать доступ» on a guest, «Отвязать» on the owner (after its confirmation). A guest's access
+/// goes at once; the owner's waits for the owner's confirmation in Telegram — the orchestrator decides by the roles it has
 /// (`AgentCommand::Unbind`).
 #[tauri::command]
 fn unbind(control: State<'_, AgentControl>, telegram_user_id: i64) {
     send_command(&control, AgentCommand::Unbind(telegram_user_id), "window");
+}
+
+/// The question before the access reset opened or closed in the main window. `Ok` to an opening: no
+/// session's input goes anywhere until it closes, queued input included, and the page may draw the
+/// question. `Err` (`busy`: the driver did not answer): it may not. Async: the wait for the driver is on a thread of its own.
+#[tauri::command]
+async fn access_reset_question(
+    window: tauri::WebviewWindow,
+    control: State<'_, AgentControl>,
+    open: bool,
+) -> Result<(), String> {
+    game_helper::local_window(&window)?;
+    if open {
+        // Before the wait for the driver: asked for on a black monitor, it could not be read.
+        if let Some(display) = window.try_state::<Arc<afklink_core::display_power::DisplayPower>>()
+        {
+            display.show("the access reset's question", Instant::now());
+        }
+        return control.open_reset_question().await.map_err(str::to_owned);
+    }
+    control.close_reset_question();
+    Ok(())
+}
+
+/// «Сбросить» in that question; refused unless it is open. How it goes is in `get_status`.
+#[tauri::command]
+fn reset_access(
+    window: tauri::WebviewWindow,
+    control: State<'_, AgentControl>,
+) -> Result<(), String> {
+    game_helper::local_window(&window)?;
+    control.reset_access().then_some(()).ok_or("refused".into())
 }
 
 /// «Сделать владельцем» on a guest: a request the owner confirms in Telegram (applied at once on a
@@ -1087,11 +1206,15 @@ fn cancel_owner_request(control: State<'_, AgentControl>) {
     send_command(&control, AgentCommand::CancelOwnerRequest, "window");
 }
 
-/// «Приостановить доступ»: every session ends and new ones are refused until `resume_sessions`.
-/// The PC is not locked.
+/// «Приостановить доступ»: every session ends and new ones are refused until `resume_sessions`, but
+/// for the owner's devices the pause lets in. The PC is not locked.
 #[tauri::command]
 fn kill_switch(control: State<'_, AgentControl>) {
-    send_command(&control, AgentCommand::KillSwitch, "window");
+    send_command(
+        &control,
+        AgentCommand::KillSwitch(afklink_core::PauseSource::Window),
+        "window",
+    );
 }
 
 /// The window's Resume after «Приостановить доступ»: session requests are accepted again.
@@ -1099,7 +1222,11 @@ fn kill_switch(control: State<'_, AgentControl>) {
 fn resume_sessions(control: State<'_, AgentControl>) {
     let paused = afklink_core::lock(&control.state).paused;
     tracing::info!(paused, "owner pressed Resume in the window");
-    send_command(&control, AgentCommand::Resume, "window");
+    send_command(
+        &control,
+        AgentCommand::Resume(afklink_core::PauseSource::Window),
+        "window",
+    );
 }
 
 #[tauri::command]
@@ -1203,9 +1330,9 @@ fn apply_autostart(
 
 /// Bring the main window forward: show, restore, focus.
 ///
-/// Shared by the tray "show" item and the single-instance callback, so a tray
-/// click and a second launch land in the same state — a visible, focused
-/// window — rather than each growing its own triple.
+/// Shared by the tray "show" item, the single-instance callback and a press on a
+/// toast, so all of them land in the same state — a visible, focused window —
+/// rather than each growing its own triple.
 fn focus_main<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if let Some(w) = app.get_webview_window("main") {
         // Each best effort: a window that will not take focus is still shown. Debug, because
@@ -1416,9 +1543,10 @@ fn write_access_cache(app: &tauri::AppHandle, job: access_cache::PendingWrite) {
 /// Ambient signals for the tray-hidden case: sessions.
 ///
 /// Polls the orchestrator state twice a second and turns edges into OS surfaces: a toast when a
-/// session's peer connects and another when it ends ([`SessionToasts`]); the tray's account of who
+/// session's peer connects and another when it ends ([`SessionToasts`]), and one when the PC is
+/// paused, whichever way ([`PauseToast`]); the tray's account of who
 /// is in control (`tray_status`: the menu's first line, the tooltip, the live icon, and «Нет связи»
-/// when nobody is and the server cannot reach this PC), handed to the tray's own thread whenever
+/// or «Подключение недоступно» when nobody is and nobody can be), handed to the tray's own thread whenever
 /// its text changes; and «Управление не доходит» (`driver_hint`): its toast, once a session while
 /// the main window is not on screen, its highlight cleared once the driver is read installed. The
 /// main window polls the same state itself; neither side trusts the other to be visible. Pairing
@@ -1433,6 +1561,7 @@ fn spawn_state_watcher(
 ) {
     tauri::async_runtime::spawn(async move {
         let mut session_toasts = SessionToasts::default();
+        let mut pause_toast = PauseToast::default();
         let mut driver_toast = driver_hint::DriverToast::default();
         let (mut last_presence, mut last_status) = initial;
         loop {
@@ -1452,31 +1581,36 @@ fn spawn_state_watcher(
                 bindings,
                 input_blocked,
                 highlighted,
-                shield,
+                paused,
+                pause_open_to_owner,
             ) = {
                 let s = afklink_core::lock(&control.state);
                 (
-                    s.sessions
-                        .iter()
-                        .map(|x| (x.session_id.clone(), x.name(), x.connected))
-                        .collect::<Vec<_>>(),
+                    s.sessions.iter().map(SessionLook::of).collect::<Vec<_>>(),
                     tray_status::presence(s.paused, &s.sessions, now),
                     s.connected,
                     s.refused.is_some(),
                     s.bindings_known.then(|| s.bindings.clone()),
                     s.input_blocked,
                     s.input_not_reaching,
-                    capture_guard::wanted(s.pairing_panel.kind(), s.pairing_code.is_some()),
+                    s.paused,
+                    s.pause_open_to_owner(),
                 )
             };
-            // The main window out of the video while the pairing panel is open, back in after —
-            // whether the window is open or not. Not under the state's lock, and not on this task:
-            // handed to the main thread, which owns the window, without waiting for it — a window
-            // call from here waits for the main thread, which may be waiting for the guard's lock
-            // in `get_status`, and the two hang each other (`capture_guard`).
-            match app.try_state::<capture_guard::CaptureGuard>() {
-                Some(capture) => capture.post(&app, shield, "state watcher"),
-                None => tracing::trace!("no pairing shield to keep"),
+            // The pause just set, from the window, the tray or the hotkey: the orchestrator sets it
+            // and whom it lets in together, so what is read here is the pause in force — asked of
+            // nobody, waited for by nobody. The window in front of the owner does not hold it back.
+            if let Some(text) = pause_toast.poll(paused, pause_open_to_owner) {
+                let lines = text.toast(locale, &[]);
+                match toast::show(&app, &lines) {
+                    Ok(()) => tracing::debug!(
+                        pause_open_to_owner,
+                        bold = lines.event_template,
+                        under = lines.detail_template.unwrap_or("-"),
+                        "pause toast handed to Windows"
+                    ),
+                    Err(e) => tracing::warn!(pause_open_to_owner, "pause toast not shown: {e}"),
+                }
             }
             // «Управление не доходит»: the highlight goes once the window has read the driver
             // installed; the toast goes out once a session while the presses are blocked and the
@@ -1484,7 +1618,7 @@ fn spawn_state_watcher(
             // window is, only when the toast is due: looked at on the main thread, waited for a
             // second at most (`driver_hint::window_presence`) — not by window calls from this task.
             driver_hint::clear_when_installed(&control, highlighted, input_blocked);
-            let live: Vec<String> = sessions.iter().map(|(id, _, _)| id.clone()).collect();
+            let live: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
             let step = match driver_toast.due(input_blocked, &live) {
                 None => driver_hint::ToastStep::Nothing,
                 Some(due) => {
@@ -1543,7 +1677,10 @@ fn spawn_state_watcher(
             // Not under the state's lock (`get_status` does the same). A drop shorter than
             // `OFFLINE_SHOWN_AFTER` leaves «Готов к подключению» as it is.
             let link = watch.observe(connected, refused, now, "tray");
-            let presence = presence.with_link(&link);
+            // The list as last published, the one the window reads (`TrustedDto`): a copy, no wait.
+            let trusted = control.trusted_view();
+            let list_shut = trusted.damage.is_some() && trusted.trusted_mode;
+            let presence = presence.with_link(&link, list_shut);
 
             let edges = session_toasts.poll(sessions);
             for id in &edges.connecting {
@@ -1558,7 +1695,13 @@ fn spawn_state_watcher(
                     "session ended before the peer connected: no toast either way"
                 );
             }
-            // «Вера управляет ПК» / «Вера отключается» as the toast's one bold line: no «AFKLink»
+            for id in &edges.told_on_pause {
+                tracing::debug!(
+                    session = %id,
+                    "the peer connected: no session-started toast, the entry on pause had its own"
+                );
+            }
+            // «Вера подключается» / «Вера отключается» as the toast's one bold line: no «AFKLink»
             // title over it (`toast`), no full stop. The log has the
             // template, never the name.
             for (id, name) in &edges.started {
@@ -1596,7 +1739,8 @@ fn spawn_state_watcher(
             // handed over only when the text changes — at a connect or disconnect, and once a
             // minute while someone is connected. The same moment as the toasts: video up, not
             // merely connecting. Nobody in control: «Готов к подключению», or «Нет связи» once the
-            // link has been down for `OFFLINE_SHOWN_AFTER` or is refused (`Presence::with_link`).
+            // link has been down for `OFFLINE_SHOWN_AFTER` or is refused, or «Подключение недоступно»
+            // while the trusted list lets nobody in (`Presence::with_link`).
             let status = TrayStatus::new(locale, &presence);
             if status != last_status {
                 if presence.same_people(&last_presence) {
@@ -1638,12 +1782,64 @@ fn spawn_state_watcher(
 struct SessionEdges {
     /// Newly seen while the peer is still connecting: no toast yet.
     connecting: Vec<String>,
-    /// The peer connected (ICE and DTLS up, media flowing): "{name} is controlling this PC".
+    /// The peer connected (ICE and DTLS up, media flowing): "{name} connected".
     started: Vec<(String, PersonName)>,
+    /// The peer of a session let in on pause connected: its entry was told already
+    /// (`guest_toast`, [`afklink_core::AgentEvent::EnteredOnPause`]), so no second toast.
+    told_on_pause: Vec<String>,
     /// Announced, and now gone: "{name} disconnected", with the name the first toast used.
     ended: Vec<(String, PersonName)>,
     /// Gone without ever connecting: nobody saw the screen, so neither toast.
     never_connected: Vec<String>,
+}
+
+/// One session as the toasts look at it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionLook {
+    id: String,
+    name: PersonName,
+    connected: bool,
+    /// Let in on pause, with the device the entry's own toast named. Without a device no such toast
+    /// was sent (its event needs the key's record), and the ordinary one is due.
+    told_on_pause: bool,
+}
+
+impl SessionLook {
+    fn of(s: &afklink_core::SessionInfo) -> Self {
+        Self {
+            id: s.session_id.clone(),
+            name: s.name(),
+            connected: s.connected,
+            told_on_pause: s.on_pause && s.device.is_some(),
+        }
+    }
+}
+
+/// When the PC's pause is told: once, as it comes into force, whichever way it was set.
+#[derive(Debug, Default)]
+struct PauseToast {
+    /// The last look; `None` before the first, so a PC that starts paused is not told of it.
+    paused: Option<bool>,
+}
+
+impl PauseToast {
+    /// This look's pause, and whether it lets the owner's confirmed devices in: the toast due.
+    fn poll(&mut self, paused: bool, open_to_owner: bool) -> Option<NativeText> {
+        let was = self.paused.replace(paused);
+        if was != Some(paused) {
+            tracing::debug!(
+                ?was,
+                paused,
+                open_to_owner,
+                "the pause, as the watcher sees it"
+            );
+        }
+        (was == Some(false) && paused).then_some(if open_to_owner {
+            NativeText::NotifyPausedOwner
+        } else {
+            NativeText::NotifyPaused
+        })
+    }
 }
 
 /// Which sessions the toasts have announced, across polls.
@@ -1661,10 +1857,10 @@ struct SessionToasts {
 }
 
 impl SessionToasts {
-    /// Compare this poll's sessions — id, viewer name, connected — with the last one.
-    fn poll(&mut self, sessions: Vec<(String, PersonName, bool)>) -> SessionEdges {
+    /// Compare this poll's sessions with the last one.
+    fn poll(&mut self, sessions: Vec<SessionLook>) -> SessionEdges {
         let mut edges = SessionEdges::default();
-        let present: HashSet<&str> = sessions.iter().map(|(id, _, _)| id.as_str()).collect();
+        let present: HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
 
         let mut ended: Vec<String> = self
             .announced
@@ -1690,14 +1886,24 @@ impl SessionToasts {
         }
         edges.never_connected = never;
 
-        for (id, name, connected) in sessions {
+        for s in sessions {
+            let SessionLook {
+                id,
+                name,
+                connected,
+                told_on_pause,
+            } = s;
             if self.announced.contains_key(&id) {
                 continue;
             }
             if connected {
                 self.connecting.remove(&id);
                 self.announced.insert(id.clone(), name.clone());
-                edges.started.push((id, name));
+                if told_on_pause {
+                    edges.told_on_pause.push(id);
+                } else {
+                    edges.started.push((id, name));
+                }
             } else if self.connecting.insert(id.clone()) {
                 edges.connecting.push(id);
             }
@@ -2205,7 +2411,8 @@ fn take_relaunch_pause(paused: bool, config: &mut Config) {
     if !paused {
         return;
     }
-    config.paused = true;
+    // Whom the pause let in is not known here: nobody (`--paused` says only that it stands).
+    config.set_pause(true, afklink_core::config::PausePass::new());
     match config.save_even_in_place() {
         Ok(saved) => tracing::info!(
             ?saved,
@@ -2363,6 +2570,7 @@ pub fn run() {
     let agent = agent.with_entry(signaling_entry);
     // The window list for the window table of the places (read only where places are on).
     let agent = agent.with_window_source(Arc::new(afklink_capture::window_source));
+    let agent = agent.with_windows_build(afklink_capture::session_options::windows_build());
     // Access given or taken away while the app was not running is journaled and announced at the
     // first handshake, as after a reconnect: the server's first list is compared with the one
     // it sent last time.
@@ -2390,6 +2598,13 @@ pub fn run() {
         Some(state) => agent.with_secure_desktop(state),
         None => agent,
     };
+    // The display and sleep while someone watches (`afklink_core::display_power`): told of the
+    // sessions from here; its thread starts in `setup`, past the single-instance lock.
+    let display = {
+        let config = afklink_core::lock(&control.config);
+        afklink_core::display_power::DisplayPower::new(config.dark_screen, config.keep_awake)
+    };
+    let agent = agent.with_display_power(Arc::clone(&display));
     // The upgrade names this build (`AFKLink/<version> (<channel>)`, kept by the backend per device),
     // `agent_hello` the build, this process and how the last one ended, and the sessions may sync
     // the clipboard for viewers that turn it on (`afklink_core::clipboard`; never in «Только игра»).
@@ -2462,8 +2677,8 @@ pub fn run() {
         .manage(owner_hotkeys)
         .manage(home::HomeLog::default())
         .manage(access)
-        // The main window out of the video while the pairing panel is open.
-        .manage(capture_guard::CaptureGuard::default())
+        // What the pairing panel may show, and how each opening of it went.
+        .manage(pairing_panel::Panel::default())
         // The text size the main window is sized for (`window_fit`).
         .manage(window_fit::MainWindowText::default())
         // One running agent. The plugin's own setup runs in `build`, before ours: in a second launch
@@ -2565,7 +2780,12 @@ pub fn run() {
             );
             // The goodbye to the backend when Windows ends the session or goes to sleep, and the
             // reconnect when it comes back (`system_events`).
-            system_events::start(app.state::<AgentControl>().inner().clone());
+            system_events::start(
+                app.state::<AgentControl>().inner().clone(),
+                Arc::clone(&display),
+            );
+            display_power::start(&display);
+            app.manage(Arc::clone(&display));
             // The owner's hotkeys, on a thread of their own, whether the window is open or not.
             hotkeys::start(app.handle().clone(), locale);
             app.state::<diagnostics::Diagnostics>()
@@ -2661,7 +2881,7 @@ pub fn run() {
                         if let Some(control) = app.try_state::<AgentControl>() {
                             let paused = afklink_core::lock(&control.state).paused;
                             tracing::debug!(paused, "tray: «Приостановить доступ» pressed");
-                            send_command(&control, AgentCommand::KillSwitch, "tray");
+                            send_command(&control, AgentCommand::KillSwitch(afklink_core::PauseSource::Tray), "tray");
                         } else {
                             tracing::error!("tray: kill switch pressed, but the agent is not running");
                         }
@@ -2679,7 +2899,7 @@ pub fn run() {
                         if let Some(control) = app.try_state::<AgentControl>() {
                             let paused = afklink_core::lock(&control.state).paused;
                             tracing::info!(paused, "owner pressed Resume in the tray");
-                            send_command(&control, AgentCommand::Resume, "tray");
+                            send_command(&control, AgentCommand::Resume(afklink_core::PauseSource::Tray), "tray");
                         } else {
                             tracing::error!("tray: Resume pressed, but the agent is not running");
                         }
@@ -2740,6 +2960,7 @@ pub fn run() {
             // first one. The log says which name this exe's toasts use. Failures only warn.
             let tauri_config = app.config();
             toast_identity::register_at_startup(
+                app.handle(),
                 &tauri_config.identifier,
                 tauri_config.product_name.as_deref(),
             );
@@ -2826,6 +3047,11 @@ pub fn run() {
                         // back when the main window is opened: `PairPrompt::reveal`).
                         "main" | "pair-request" => {
                             api.prevent_close();
+                            // The pairing panel goes with the main window: told before it is hidden.
+                            if window.label() == "main" {
+                                window.state::<AgentControl>().close_reset_question();
+                                pairing_panel::window_closed(window.app_handle());
+                            }
                             if let Err(e) = window.hide() {
                                 tracing::debug!(window = window.label(), "window not hidden: {e}");
                             }
@@ -2834,6 +3060,7 @@ pub fn run() {
                                 if let Some(hotkeys) = window.try_state::<hotkeys::Hotkeys>() {
                                     hotkeys.window_hidden();
                                 }
+                                closed_to_tray::main_closed(window.app_handle());
                             }
                             tracing::debug!(window = window.label(), "window closed: parked in the tray");
                             if window.label() == pair_prompt::WINDOW {
@@ -2877,6 +3104,8 @@ pub fn run() {
             cancel_pairing,
             respond_pair,
             unbind,
+            access_reset_question,
+            reset_access,
             make_owner,
             cancel_owner_request,
             kill_switch,
@@ -2907,6 +3136,8 @@ pub fn run() {
             fakerinput_setup::uninstall_fakerinput,
             fakerinput_setup::reinstall_fakerinput,
             game_only::get_game_only,
+            game_only::game_line,
+            game_only::launcher_has_many_windows,
             game_helper::update_game_helper,
             game_helper::apply_found_launch,
             game_helper::choose_game_launch,
@@ -2916,12 +3147,15 @@ pub fn run() {
             game_only::edit_game,
             game_only::set_game_only,
             game_only::set_game_only_for_guests,
+            game_only::set_whole_screen,
             game_only::list_game_windows,
             game_only::set_game_window,
             updater::get_update_status,
             updater::check_for_updates,
             updater::apply_update,
             updater::set_auto_update,
+            display_power::set_dark_screen,
+            display_power::set_keep_awake,
             trusted::get_trusted,
             trusted::set_trusted_mode,
             trusted::remove_trusted_device,
@@ -3039,6 +3273,12 @@ mod relaunch_pause_tests {
         let path = dir.join("config.json");
         // This process's own id: nothing is waited for (`updater::RelaunchWait::OwnPid`).
         let own = std::process::id().to_string();
+        // A list left from an earlier pause: the relaunch's pause must not open to it.
+        let pass: afklink_core::config::PausePass =
+            afklink_core::viewer_keys::KeyId::parse(&"A".repeat(43))
+                .into_iter()
+                .collect();
+        assert_eq!(pass.len(), 1, "a key id");
         let cases: [(&[&str], bool); 3] = [
             (
                 &["afklink-app.exe", "--paused", "--relaunched-from", &own],
@@ -3053,10 +3293,15 @@ mod relaunch_pause_tests {
             assert_eq!(early.paused(), paused, "{args:?}");
             let mut config = Config::load_or_create_at(path.clone()).expect("config");
             assert!(!config.paused);
+            config.pause_pass = pass.clone();
             take_relaunch_pause(early.paused(), &mut config);
             assert_eq!(config.paused, paused, "{args:?}");
+            if paused {
+                assert!(config.pause_pass.is_empty(), "lets nobody in: {args:?}");
+            }
             let on_disk = Config::load_or_create_at(path.clone()).expect("reloads");
             assert_eq!(on_disk.paused, paused, "on disk: {args:?}");
+            assert!(on_disk.pause_pass.is_empty(), "on disk: {args:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3617,8 +3862,67 @@ mod session_toast_tests {
         afklink_core::person_name(5_000_000_001, Some("Вера"), None)
     }
 
-    fn row(id: &str, connected: bool) -> (String, PersonName, bool) {
-        (id.to_string(), vera(), connected)
+    fn row(id: &str, connected: bool) -> SessionLook {
+        SessionLook {
+            id: id.to_string(),
+            name: vera(),
+            connected,
+            told_on_pause: false,
+        }
+    }
+
+    /// The owner's device let in on pause has the entry's toast: no «подключается» after it, but its
+    /// end is told as any other's. Without a device the entry was not told, so the ordinary toast is.
+    #[test]
+    fn an_entry_on_pause_is_not_told_twice() {
+        let mut info = afklink_core::SessionInfo {
+            session_id: "s1".into(),
+            telegram_user_id: 5_000_000_001,
+            username: None,
+            first_name: Some("Вера".into()),
+            connected: true,
+            connected_at: None,
+            owner_device: true,
+            device: Some(afklink_core::journal::TrustedDevice {
+                kind: "telegram".into(),
+                platform: "iphone".into(),
+                source: "pair".into(),
+            }),
+            on_pause: true,
+        };
+        let mut t = SessionToasts::default();
+        let e = t.poll(vec![SessionLook::of(&info)]);
+        assert!(e.started.is_empty());
+        assert_eq!(e.told_on_pause, vec!["s1".to_string()]);
+        assert_eq!(
+            t.poll(vec![SessionLook::of(&info)]),
+            SessionEdges::default()
+        );
+        assert_eq!(t.poll(vec![]).ended, vec![("s1".to_string(), vera())]);
+
+        info.on_pause = false;
+        assert!(
+            !SessionLook::of(&info).told_on_pause,
+            "an ordinary session of the same device"
+        );
+        info.on_pause = true;
+        info.device = None;
+        let e = SessionToasts::default().poll(vec![SessionLook::of(&info)]);
+        assert_eq!(e.started.len(), 1);
+    }
+
+    /// The pause is told once as it comes into force, by whom it lets in then; never at a start
+    /// already paused, at the resume, or when only the list changes.
+    #[test]
+    fn the_pause_is_told_once_as_it_comes_into_force() {
+        let mut t = PauseToast::default();
+        assert_eq!(t.poll(true, true), None, "started paused");
+        assert_eq!(t.poll(false, false), None, "resumed");
+        assert_eq!(t.poll(true, false), Some(NativeText::NotifyPaused));
+        assert_eq!(t.poll(true, false), None);
+        assert_eq!(t.poll(false, false), None);
+        assert_eq!(t.poll(true, true), Some(NativeText::NotifyPausedOwner));
+        assert_eq!(t.poll(true, false), None, "the list ran out meanwhile");
     }
 
     #[test]

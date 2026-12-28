@@ -18,6 +18,7 @@
 //! | pointer moved, no frame | WGC composites the cursor, so an absolute move on the captured screen is a change it must deliver — silence then is not a still screen | one restart (`capture_stalled`), rate-limited, never session-ending: a cursor can also fail to move for reasons no restart fixes (input blocked by an elevated window, the secure desktop) |
 //! | [`ENCODE_ERRORS_BEFORE_RESTART`] encode errors in a row, or one panic | the encoder is broken | recreate it (`encoder_error`); end the session after [`MAX_ENCODER_FAILURES`] |
 //! | an encode or a restart has not returned for [`BUSY_STALL_AFTER`] | stuck in a call nothing here can interrupt | report `stalled`; end the session at [`BUSY_FATAL_AFTER`] |
+//! | the session's first capture is still starting ([`start_first_capture`]) | a PC busy with something else brings a capture up in half a minute | nothing, the state stays `ok`; end the session at [`CAPTURE_START_FATAL_AFTER`], with no second try |
 //! | no frames and no input | a still screen | nothing |
 //! | the PC's input is on a secure desktop (`crate::secure_desktop`: a UAC prompt, the lock screen) | the capture sees only the ordinary desktop and the viewer's moves reach nothing | no stall evidence while it lasts (the moves are set aside), so no `capture_stalled` restart; `ok` and `still` — the heartbeat's `secure_desktop` says why |
 //! | the session's background hold is published (`crate::bg_hold`) | the viewer's page is hidden past its grace: no video on purpose | stop the capture (the game capturer, which can hold, delivers nothing, keeps a live window capture running and keeps watching its window), and no check, no stall evidence, no mode change while it lasts; on its end start the capture again in the mode in force then (or release the game capturer), the next frame a keyframe — `ok` throughout, not a restart |
@@ -38,6 +39,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
 
 use afklink_protocol::{Heartbeat, InputMessage, PipelineCause, PipelineState};
 use tokio::sync::Notify;
@@ -115,6 +118,13 @@ pub const BUSY_STALL_AFTER: Duration = Duration::from_secs(5);
 /// And for this long, the session is ended. Nothing in this process can interrupt the call.
 pub const BUSY_FATAL_AFTER: Duration = Duration::from_secs(15);
 
+/// The session's first capture not up after this ends the session (`capture_error`).
+///
+/// Measured starts on busy PCs took 11, 26 and about 32 s, and a second start made beside the first
+/// hung with it, so there is one attempt and it gets the time: what is left of the 45 s the viewer's
+/// page gives the whole attempt is for the first frame.
+pub const CAPTURE_START_FATAL_AFTER: Duration = Duration::from_secs(40);
+
 /// Nothing captured for this long, with the pipeline healthy, is reported as a still screen.
 pub const STILL_AFTER_MS: u64 = 1_000;
 
@@ -167,6 +177,8 @@ pub enum Busy {
     Encode,
     CaptureRestart,
     EncoderRestart,
+    /// The session's first capture ([`start_first_capture`]): never `stalled`, only fatal.
+    CaptureStart,
 }
 
 impl Busy {
@@ -174,6 +186,7 @@ impl Busy {
         match v {
             1 => Self::CaptureRestart,
             2 => Self::EncoderRestart,
+            3 => Self::CaptureStart,
             _ => Self::Encode,
         }
     }
@@ -183,6 +196,7 @@ impl Busy {
             Self::Encode => 0,
             Self::CaptureRestart => 1,
             Self::EncoderRestart => 2,
+            Self::CaptureStart => 3,
         }
     }
 
@@ -190,7 +204,15 @@ impl Busy {
     pub fn cause(self) -> PipelineCause {
         match self {
             Self::Encode | Self::EncoderRestart => PipelineCause::EncoderStalled,
-            Self::CaptureRestart => PipelineCause::CaptureStalled,
+            Self::CaptureRestart | Self::CaptureStart => PipelineCause::CaptureStalled,
+        }
+    }
+
+    /// The `session_end` reason when a call stuck here, or a panic in it, ends the session.
+    pub fn end_reason(self) -> &'static str {
+        match self {
+            Self::CaptureStart => afklink_protocol::end_reason::CAPTURE_ERROR,
+            _ => end_reason(self.cause()),
         }
     }
 
@@ -199,6 +221,7 @@ impl Busy {
             Self::Encode => "encode",
             Self::CaptureRestart => "capture restart",
             Self::EncoderRestart => "encoder restart",
+            Self::CaptureStart => "capture start",
         }
     }
 }
@@ -220,7 +243,8 @@ pub enum BusyVerdict {
         for_ms: u64,
         episode: u64,
     },
-    /// Past [`BUSY_FATAL_AFTER`]: the session has to end.
+    /// Past [`BUSY_FATAL_AFTER`] ([`CAPTURE_START_FATAL_AFTER`] for the first capture): the session
+    /// has to end.
     Fatal {
         what: Busy,
         for_ms: u64,
@@ -435,13 +459,17 @@ impl PipelineHealth {
         };
         let what = Busy::from_u8(self.busy_what.load(Ordering::Relaxed));
         let d = Duration::from_millis(for_ms);
-        if d >= BUSY_FATAL_AFTER {
+        let fatal_after = match what {
+            Busy::CaptureStart => CAPTURE_START_FATAL_AFTER,
+            _ => BUSY_FATAL_AFTER,
+        };
+        if d >= fatal_after {
             BusyVerdict::Fatal {
                 what,
                 for_ms,
                 episode,
             }
-        } else if d >= BUSY_STALL_AFTER {
+        } else if d >= BUSY_STALL_AFTER && what != Busy::CaptureStart {
             BusyVerdict::Stalled {
                 what,
                 for_ms,
@@ -456,15 +484,17 @@ impl PipelineHealth {
     ///
     /// The published state, overlaid with what only this reader can see: an encode thread stuck
     /// inside a call reports nothing about itself, so a stuck call turns the heartbeat `stalled`
-    /// here. `failed` stays the supervisor's word alone — it means the session is being ended —
-    /// and the heartbeat task says it by ending the session, not by predicting it.
+    /// here — but for the first capture's start: a page ends a session that says `stalled` for long,
+    /// just as its picture may be coming. `failed` stays the supervisor's word alone — it means the
+    /// session is being ended — and the heartbeat task says it by ending the session, not by
+    /// predicting it.
     pub fn heartbeat(&self, now: Instant, seq: u64, h: u32, fps: u32) -> (Heartbeat, BusyVerdict) {
         let (mut state, mut cause) = self.state();
         let verdict = self.busy_verdict(now);
         match verdict {
             BusyVerdict::Clear => {}
             BusyVerdict::Stalled { what, .. } | BusyVerdict::Fatal { what, .. } => {
-                if state != PipelineState::Failed {
+                if state != PipelineState::Failed && what != Busy::CaptureStart {
                     state = PipelineState::Stalled;
                     cause = Some(what.cause());
                 }
@@ -512,6 +542,7 @@ impl PipelineHealth {
                 // (`crate::places`), only while the session has them.
                 pl: None,
                 ps: None,
+                gave_up: None,
                 input_held: None,
             },
             verdict,
@@ -1537,6 +1568,81 @@ impl Supervisor {
     }
 }
 
+/// What a session's shared cell holds until its first capture is up.
+pub(crate) struct NotStarted;
+
+impl Capturer for NotStarted {
+    fn start(&mut self, _: Sender<Frame>, _: Arc<QualityTarget>) -> anyhow::Result<()> {
+        anyhow::bail!("a placeholder captures nothing")
+    }
+    fn stop(&mut self) {}
+}
+
+/// Make and start the session's first capture into its shared cell (`capturer`), on its encode
+/// thread, before there is a [`Supervisor`]. `Ok(false)`: the session ended meanwhile and nothing
+/// is started. `Err`: the `session_end` reason; there is no second try.
+///
+/// The session's end sets `stop` and then only tries the cell's lock (`agent::stop_capture`), which
+/// is held here throughout: so `stop` is read once the lock is taken. An end during the start leaves
+/// the capture to this thread: the encode loop reads `stop` before anything else, and the
+/// supervisor's `Drop` stops the capture.
+pub(crate) fn start_first_capture(
+    health: &PipelineHealth,
+    source: &mut SessionCapture,
+    capturer: &Mutex<Box<dyn Capturer>>,
+    frame_tx: &Sender<Frame>,
+    target: &Arc<QualityTarget>,
+    stop: &AtomicBool,
+    session: &str,
+) -> Result<bool, &'static str> {
+    let began = Instant::now();
+    health.enter(Busy::CaptureStart, began);
+    let mut current = lock(capturer);
+    if stop.load(Ordering::SeqCst) {
+        tracing::debug!(session, "capture not started: the session is over already");
+        health.leave();
+        return Ok(false);
+    }
+    // A change once the start is under way is the supervisor's first poll's to apply; until then no
+    // frame of this capture is admitted (`Supervisor::admits_frame`).
+    if let Some(from) = source.take_change() {
+        tracing::info!(
+            session,
+            from = %from.describe(),
+            "capture mode changed before the first capture; it is made for the new one"
+        );
+    }
+    let made = source.make().context("capturer init");
+    let make_ms = began.elapsed().as_millis() as u64;
+    let started = made.and_then(|mut fresh| {
+        fresh
+            .start(frame_tx.clone(), target.clone())
+            .context("capture start")?;
+        Ok(fresh)
+    });
+    let start_ms = (began.elapsed().as_millis() as u64).saturating_sub(make_ms);
+    tracing::info!(
+        session,
+        make_ms,
+        start_ms,
+        ok = started.is_ok(),
+        session_over = stop.load(Ordering::SeqCst),
+        "capture start returned"
+    );
+    let outcome = match started {
+        Ok(fresh) => {
+            *current = fresh;
+            Ok(true)
+        }
+        Err(e) => {
+            tracing::error!(session, "{e:#}; ending the session");
+            Err(Busy::CaptureStart.end_reason())
+        }
+    };
+    health.leave();
+    outcome
+}
+
 /// Empty the frame channel of what a capture stopped or held left in it, ending its epoch
 /// ([`Supervisor::capture_epoch`]): the one way the channel is emptied. The frames discarded.
 fn discard_stale(epoch: &mut u64, frames: &Receiver<Frame>) -> usize {
@@ -1745,6 +1851,8 @@ pub(crate) mod fakes {
         pub errors: u32,
         /// This many upcoming encodes panic.
         pub panics: u32,
+        /// Run once by the next encode: what else happens at that moment.
+        pub on_encode: Option<Box<dyn FnOnce() + Send>>,
         /// This many upcoming encodes make a delta, whatever was asked.
         pub deltas: u32,
         pub keyframes_requested: u32,
@@ -1776,6 +1884,9 @@ pub(crate) mod fakes {
                 anyhow::bail!("openh264 encode: rc=-1");
             }
             w.encoded += 1;
+            if let Some(hook) = w.on_encode.take() {
+                hook();
+            }
             let mut is_keyframe = std::mem::take(&mut self.force_key) || w.encoded == 1;
             if w.deltas > 0 {
                 w.deltas -= 1;
@@ -2564,6 +2675,48 @@ mod tests {
             health.busy_verdict(at(40_000)),
             BusyVerdict::Fatal { episode: e, .. } if e != episode
         ));
+    }
+
+    /// The first capture's start may take half a minute: `ok` and no verdict until
+    /// its own limit, and even past it the heartbeat never says `stalled`.
+    #[test]
+    fn a_starting_capture_is_never_reported_stalled() {
+        let t0 = Instant::now();
+        let health = PipelineHealth::new(t0);
+        health.enter(Busy::CaptureStart, t0);
+        for ms in [6_000, 16_000, 26_000, 39_900] {
+            let (hb, v) = health.heartbeat(t0 + Duration::from_millis(ms), 1, 720, 30);
+            assert_eq!(v, BusyVerdict::Clear, "{ms} ms");
+            assert_eq!((hb.state, hb.cause), (PipelineState::Ok, None), "{ms} ms");
+            assert_eq!(hb.since_capture_ms, None, "no frame yet");
+        }
+        let (hb, v) = health.heartbeat(t0 + CAPTURE_START_FATAL_AFTER, 2, 720, 30);
+        assert!(
+            matches!(v, BusyVerdict::Fatal { what, .. } if what.end_reason() == "capture_error"),
+            "{v:?}"
+        );
+        assert_eq!((hb.state, hb.cause), (PipelineState::Ok, None));
+    }
+
+    /// The longer limit is the first start's alone.
+    #[test]
+    fn a_restart_still_fails_at_15_s() {
+        let t0 = Instant::now();
+        for (what, reason) in [
+            (Busy::CaptureRestart, "capture_lost"),
+            (Busy::Encode, "encoder_error"),
+            (Busy::EncoderRestart, "encoder_error"),
+        ] {
+            let health = PipelineHealth::new(t0);
+            health.enter(what, t0);
+            let v = health.busy_verdict(t0 + Duration::from_millis(14_900));
+            assert!(matches!(v, BusyVerdict::Stalled { .. }), "{v:?}");
+            let v = health.busy_verdict(t0 + Duration::from_secs(15));
+            assert!(
+                matches!(v, BusyVerdict::Fatal { what, .. } if what.end_reason() == reason),
+                "{v:?}"
+            );
+        }
     }
 
     #[test]

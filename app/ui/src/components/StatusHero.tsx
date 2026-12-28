@@ -5,14 +5,17 @@ import { useLanguage, useT } from "../i18n";
 import { cn } from "../lib/utils";
 import type { Refusal, SessionDto } from "../tauri";
 import { initialOf, ScreenGlyph, type ScreenState } from "./ScreenGlyph";
+import { deviceName as trustedDeviceName } from "./TrustedDevices";
 import { MiddleEllipsis } from "./ui/middle-ellipsis";
 
 /**
  * The hero — the answer to "is someone on my screen right now", told by the monitor pictogram
  * (`ScreenGlyph`) and a two-to-three-word caption under it. First match wins:
  *
- *   paused      the pause bars, «На паузе» / «Вход закрыт» — after «Приостановить доступ», until
- *               the footer's «Возобновить»; it outranks everything, since nobody can connect;
+ *   paused      the pause bars, «На паузе» — after «Приостановить доступ», until the footer's
+ *               «Возобновить»; it outranks everything. Under it, who gets in all the same
+ *               (`pausedLine`): «Твой сеанс · Telegram на iPhone» while the owner's own device is in,
+ *               else that his confirmed devices may connect, else that nobody may;
  *   live        the lit screen with the viewer's initial, «Вера управляет» / «@vera · 12 мин» —
  *               only people whose video is up (`SessionDto.connected`) count as in control; the
  *               time is how long they have been (`live_for`, the tray's own text). With the server
@@ -21,30 +24,36 @@ import { MiddleEllipsis } from "./ui/middle-ellipsis";
  *   offline     the mark at half strength, «Нет связи» / this PC's name — nobody is on, and the
  *               server cannot reach this PC (`StatusDto.offline`: down for three seconds, or
  *               refused); the toast above says which;
+ *   unavailable the `offline` mark, «Подключение недоступно» / this PC's name — nobody is on, the
+ *               server can reach this PC, but its list of trusted devices could not be read while the
+ *               mode is on, so nobody is let in (`listShutsEveryone`); the «Доступ» row says why;
  *   idle        the dark screen, «Готов к подключению» / this PC's name as the list of PCs shows it —
  *               nobody is on, and the server can reach this PC. Also while the link is down for
  *               less than three seconds — the handshake at launch, a reconnect — so a normal launch
  *               shows it from the first frame and never changes the text.
  *
  * «Готов к подключению» and «Нет связи» are the tray's first line too, from the same Rust decision
- * (`tray_status.rs`); the tray has no «подключается», so there a session still connecting counts as
- * nobody.
+ * (`tray_status.rs`), and so is «Подключение недоступно», from the same condition on the list; the
+ * tray has no «подключается», so there a session still connecting counts as nobody.
  *
  * The muted second line is in every state and keeps its height when empty, so the timer arriving
- * or going moves nothing.
+ * or going moves nothing. While paused it may take two lines and is never cut: it says who can connect.
  *
  * It takes the space the rest of the view leaves (centred in it), so the window is not half empty
  * and the status is the heaviest thing on it. Its top air is where the connection toast floats
- * (`notice`, placed by the caller): full width, no row of its own, and — the air being at least
- * the toast's height — over nothing.
+ * (`notice`, placed by the caller): full width, no row of its own, and — the air being at least a
+ * one-line toast's height — over nothing. One with a line under its words (`noticeHint`) is taller:
+ * the mark, the caption and the muted line then sit lower by as much, keeping the gap a one-line
+ * toast leaves, out of the hero's own spare height (`HintRoom`) — so nothing under the hero moves.
+ * In a short window they stay where they are.
  *
  * The caption is one polite live region, mounted in every state, so a change of state is announced
  * (a region mounted together with its content is not reliably read).
  *
  * One size in every state and phase of the main view — the 96 px mark (`GLYPH_WIDTH`) — so it never
  * moves: marks of other sizes for first run or beside the autostart card would make the window jump
- * at every turn. The hero keeps 12 px of air: the toast floats over the mark's top
- * in a window at its smallest, and over nothing at the default size, where the hero has the room.
+ * at every turn. The hero keeps 12 px of air: the toast floats over the mark in a window at its
+ * smallest, and over nothing at the default size, where the hero has the room.
  * In a short window (`short:`, under 560 px tall) it gives up its own air — none above and below,
  * 8 px rather than 16 between the mark and the caption — so the card's game helper line
  * («Автозапуск игры: нужно обновление», up to 36 px wrapped) fits at the 340×480 minimum without a
@@ -57,7 +66,7 @@ import { MiddleEllipsis } from "./ui/middle-ellipsis";
  * middle when it does not fit, so its end — where «DESKTOP-7K2M9QF» differs from the next PC —
  * stays.
  *
- * Under the muted line, while someone is connected or connecting and the PC is not paused, the
+ * Under the muted line, while someone is connected or connecting — paused or not — the
  * action on them: «Прервать сеанс» (`action`, `EndSessionButton`), 12 px under
  * the line (8 in a short window), centred like it. It comes with the sessions — the same render
  * that turns the mark from idle to connecting — and goes with them. The hero stays centred, so
@@ -68,24 +77,33 @@ import { MiddleEllipsis } from "./ui/middle-ellipsis";
 export function StatusHero({
   sessions,
   paused,
+  pauseOpenToOwner,
   offline,
   refusal,
+  listShut,
   deviceName,
   liveFor,
   notice,
+  noticeHint = false,
   action,
 }: {
   sessions: SessionDto[];
   paused: boolean;
+  /** The pause lets the owner's confirmed devices in (`StatusDto.pause_open_to_owner`). */
+  pauseOpenToOwner: boolean;
   /** The server cannot reach this PC, as the tray says it (`StatusDto.offline`). */
   offline: boolean;
   /** Why, when the backend refuses this agent — for the log only; `offline` already says it. */
   refusal: Refusal | null;
+  /** The damaged list lets nobody in (`listShutsEveryone`). */
+  listShut: boolean;
   deviceName: string;
   /** How long someone has been in control, «12 мин» (`StatusDto.live_for`); null when nobody is. */
   liveFor: string | null;
   /** The connection toast, floated in the top air. */
   notice?: ReactNode;
+  /** That toast has a line under its words now (`noticeHint` of `ConnectionNotice`). */
+  noticeHint?: boolean;
   /** «Прервать сеанс» under the muted line, while there is someone to end; null otherwise. */
   action?: ReactNode;
 }) {
@@ -95,19 +113,24 @@ export function StatusHero({
   const people = live.length > 0 ? live : sessions;
   const first = people[0];
 
+  // This PC's name under the caption, while nobody is on.
+  const named = { sub: deviceName, subFit: "middle" } as const;
   let hero: Hero;
   if (paused) {
-    hero = { state: "paused", caption: t("app.heroPaused"), sub: t("app.heroPausedSub") };
-  } else if (first === undefined) {
-    hero = offline
-      ? { state: "offline", caption: t("app.heroOffline"), sub: deviceName, subIsPcName: true }
-      : { state: "idle", caption: t("app.heroIdle"), sub: deviceName, subIsPcName: true };
-  } else {
+    hero = pausedHero(t, pauseOpenToOwner, sessions);
+  } else if (first !== undefined) {
     hero = peopleHero(t, locale, people, live.length > 0, liveFor);
+  } else if (offline) {
+    hero = { state: "offline", caption: t("app.heroOffline"), ...named };
+  } else if (listShut) {
+    const why = "nobody on, and nobody let in: the trusted list is unreadable with the mode on";
+    hero = { state: "offline", caption: t("app.heroUnavailable"), why, ...named };
+  } else {
+    hero = { state: "idle", caption: t("app.heroIdle"), ...named };
   }
-  const { state, caption, sub, name } = hero;
+  const { state, caption, sub, subFit = "end", name } = hero;
   const nameRef = useRef<HTMLSpanElement>(null);
-  useHeroLog(state, offline, refusal, sessions.length);
+  useHeroLog(state, hero.why ?? HERO_WHY[state], offline, refusal, sessions.length, noticeHint);
   useCaptionLog(nameRef, state, people.length, name?.text ?? null, caption, locale);
 
   return (
@@ -115,6 +138,7 @@ export function StatusHero({
     // size the hero centres in the room it has. None in a short window: the card may be a line taller.
     <section className="relative flex flex-1 flex-col items-center justify-center px-1 py-3 short:py-0">
       {notice}
+      {noticeHint ? <HintRoom /> : null}
       <ScreenGlyph
         state={state}
         initial={first ? initialOf(first.display_name) : undefined}
@@ -145,13 +169,10 @@ export function StatusHero({
         {/* The line is kept when empty, so a state without one does not move the glyph.
             Tabular figures: the timer's digits change width by nothing as the minutes turn. */}
         <p
-          className={cn(
-            "mt-1 min-h-5 text-body text-muted tabular-nums",
-            !hero.subIsPcName && "truncate",
-          )}
-          title={hero.subIsPcName ? undefined : (sub ?? undefined)}
+          className={cn("mt-1 min-h-5 text-body text-muted tabular-nums", SUB_FIT[subFit])}
+          title={subFit === "end" ? (sub ?? undefined) : undefined}
         >
-          {hero.subIsPcName && sub ? (
+          {subFit === "middle" && sub ? (
             <MiddleEllipsis text={sub} align="center" logAs="the PC's name under the hero" />
           ) : (
             sub
@@ -164,18 +185,77 @@ export function StatusHero({
   );
 }
 
+/**
+ * The room for a toast with a line under its words, above the mark. It only grows into height the
+ * hero has to spare and asks for none (its basis is 0), so it can neither move the zone below nor
+ * make the view scroll. The rest is centred, so it moves by half of this: 20 px, what two
+ * lines of `text-hint` add to a toast with a button. None in a short window: the toast covers the
+ * mark there anyway and ends above the caption, and a lower mark would only show its foot under it.
+ */
+function HintRoom() {
+  return <div aria-hidden="true" data-hint-room className="max-h-10 grow short:hidden" />;
+}
+
 /** The mark's width, CSS px, in every state. */
 const GLYPH_WIDTH = 96;
+
+/**
+ * What gives way where the muted line does not fit: its `end`, the `middle` (this PC's name), or
+ * nothing — it `wraps` on to a second line.
+ */
+type SubFit = "end" | "middle" | "wraps";
+
+const SUB_FIT: Record<SubFit, string> = {
+  end: "truncate",
+  middle: "",
+  wraps: "text-balance break-words",
+};
 
 /** What the hero shows: the pictogram's state, the caption, and the muted line under it. */
 interface Hero {
   state: ScreenState;
   caption: string;
   sub: string | null;
-  /** The muted line is this PC's name: cut in the middle, not at its end. */
-  subIsPcName?: boolean;
+  /** What gives way where the muted line does not fit; absent: `end`. */
+  subFit?: SubFit;
+  /** What chose this look of the state, for the log; absent: `HERO_WHY` says it all. */
+  why?: string;
   /** One person's caption, in its three pieces: the name is the one that gives way. */
   name?: { before: string; text: string; after: string };
+}
+
+/**
+ * The line under «На паузе»: whose session is on, or who can connect. Only the owner's own device
+ * is let in on pause, so a session is «Твой сеанс» — by its key (`owner_device`), never by the name
+ * or the server's word; one without a device it can name leaves the line of the pause. The one whose
+ * video is up is named before one still connecting.
+ */
+export function pausedLine(
+  t: ReturnType<typeof useT>,
+  openToOwner: boolean,
+  sessions: readonly SessionDto[],
+): { text: string; why: string } {
+  const own = sessions.filter((s) => s.owner_device && s.device !== null);
+  const device = (own.find((s) => s.connected) ?? own[0])?.device;
+  if (device) {
+    return {
+      text: t("app.heroPausedSubLive", { device: trustedDeviceName(t, device) }),
+      why: "paused, with the owner's own device let in",
+    };
+  }
+  return openToOwner
+    ? { text: t("app.heroPausedSubOwner"), why: "paused, open to the owner's confirmed devices" }
+    : { text: t("app.heroPausedSub"), why: "paused, open to nobody" };
+}
+
+/** The hero of a paused PC, whoever is on. */
+function pausedHero(
+  t: ReturnType<typeof useT>,
+  openToOwner: boolean,
+  sessions: readonly SessionDto[],
+): Hero {
+  const { text, why } = pausedLine(t, openToOwner, sessions);
+  return { state: "paused", caption: t("app.heroPaused"), sub: text, subFit: "wraps", why };
 }
 
 /** A placeholder no name contains, to find where the name goes in the translated sentence. */
@@ -306,7 +386,7 @@ function useCaptionLog(
 
 /** Why each state is the one shown, for the log line below. */
 const HERO_WHY: Record<ScreenState, string> = {
-  paused: "paused after «Приостановить доступ»: outranks everything",
+  paused: "paused after «Приостановить доступ»",
   live: "someone's video is up: shown whatever the link to the server",
   connecting: "a session was asked for, no video yet: shown whatever the link to the server",
   offline: "nobody on, and the server cannot reach this PC (down 3 s or refused)",
@@ -314,24 +394,26 @@ const HERO_WHY: Record<ScreenState, string> = {
 };
 
 /**
- * The hero's state, said once each time it changes, with what chose it. The window's console
- * (devtools) only: the app log has the tray's line and the link's edges from the same decision
- * (`tray_status.rs`).
+ * The hero's state, said once each time it, what chose it or the room for the toast changes. The
+ * window's console (devtools) only: the app log has the tray's line and the link's edges from the
+ * same decision (`tray_status.rs`).
  */
 function useHeroLog(
   state: ScreenState,
+  why: string,
   offline: boolean,
   refusal: Refusal | null,
   sessions: number,
+  hintRoom: boolean,
 ) {
-  const last = useRef<ScreenState | null>(null);
+  const last = useRef<{ state: ScreenState; why: string; hintRoom: boolean } | null>(null);
   useEffect(() => {
     const was = last.current;
-    last.current = state;
-    if (was === state) return;
+    last.current = { state, why, hintRoom };
+    if (was?.state === state && was.why === why && was.hintRoom === hintRoom) return;
     // biome-ignore lint/suspicious/noConsole: once per change of the hero's state, with why
     console.debug(
-      `[status] hero: ${was ?? "-"} → ${state} — ${HERO_WHY[state]} (offline: ${offline}, refusal: ${refusal ?? "-"}, sessions: ${sessions})`,
+      `[status] hero: ${was?.state ?? "-"} → ${state} — ${why} (offline: ${offline}, refusal: ${refusal ?? "-"}, sessions: ${sessions}, room for the toast's hint: ${hintRoom})`,
     );
-  }, [state, offline, refusal, sessions]);
+  }, [state, why, offline, refusal, sessions, hintRoom]);
 }

@@ -131,6 +131,9 @@ impl Verdict {
     /// Not a verdict: the end reason of a session observe mode refuses because its person is not
     /// bound (`unbound`, as before keys) — never a success verdict as a reason (§11).
     pub const UNBOUND: Self = Self::of("unbound");
+    /// Not a verdict: the end reason of an offer the paused PC does not let in, whatever refused it
+    /// (but `nonce_stale`, which the viewer answers with a new try).
+    pub const PAUSED: Self = Self::of(afklink_protocol::end_reason::PAUSED_ON_PC);
 
     const fn of(code: &'static str) -> Self {
         Self { code, detail: None }
@@ -474,6 +477,9 @@ pub struct SessionRequest<'a> {
     pub username: Option<&'a str>,
     /// `session_request.nonce_pc`, as on the wire (for the accounting only).
     pub nonce_pc: Option<&'a str>,
+    /// The PC is paused: the request waits for its offer without counting against the window
+    /// ([`Admission::pause_lifted`] makes it an ordinary one).
+    pub on_pause: bool,
 }
 
 /// What to do with a `session_request`.
@@ -481,9 +487,6 @@ pub struct SessionRequest<'a> {
 pub struct RequestDecision {
     /// A repeated `session_request` of a known session: `warn`, ignored (spec §2.6).
     pub ignored: bool,
-    /// Send a new nonce batch (spec §2.2 (c): no `nonce_pc`, or one of the newest batch; the
-    /// caller rate-limits to one per 2 s).
-    pub want_batch: bool,
 }
 
 /// A first offer.
@@ -494,6 +497,11 @@ pub struct FirstOffer<'a> {
     pub proof: Option<&'a Value>,
     /// Today's binding check (observe mode admits by it).
     pub is_bound: bool,
+    /// The PC is paused, and these keys are the ones its pause lets in. Then only an offer signed
+    /// by one of them, while it is a confirmed owner key here of the request's person, the owner by
+    /// the bindings, is admitted — in either mode; no ground is tried, and a refusal leaves
+    /// nothing: no spent nonce, no note, no write.
+    pub pause: Option<&'a crate::config::PausePass>,
 }
 
 /// Whether and when a session goes on.
@@ -1317,11 +1325,13 @@ impl Admission {
         }
     }
 
-    /// A person's removal (§10): `binding_removed` on the server (`by` `server`) or «Отвязать» at
-    /// the PC (`pc`) — the person's guest-role keys ([`Trusted::guest_removed_on_server`] /
+    /// A person's removal (§10): `binding_removed` on the server (`by` `server`) or
+    /// «Убрать доступ» at the PC (`pc`) — the person's guest-role keys
+    /// ([`Trusted::guest_removed_on_server`]; at the PC only those not through a party,
     /// [`Trusted::untrust_guest`]; owner-role keys stay), and when any leave, the one shared step
-    /// of a removal (their attempts go, the grant token is replaced). Decided in memory, once,
-    /// before anything is staged; the untrust's op is a write of that memory. Never for the
+    /// of a removal (their attempts go, the grant token is replaced; at the PC the token always).
+    /// Decided in memory, once, before anything is staged; the untrust's op is a write of that
+    /// memory. Never for the
     /// owner (by the bindings, before this call took a `binding_removed` out of them), nor a
     /// holder of a working owner-role key — not touched at all: their keys, guest-role too, their
     /// attempts and the grant token stay — nor a person the PC does not know. While the list is
@@ -1459,13 +1469,8 @@ impl Admission {
                 session = req.session_id,
                 "admission: a repeated session_request of a known session; ignored"
             );
-            return RequestDecision {
-                ignored: true,
-                want_batch: false,
-            };
+            return RequestDecision { ignored: true };
         }
-        let nonce = req.nonce_pc.and_then(b64url_array::<NONCE_PC_LEN>);
-        let want_batch = nonce.is_none_or(|n| self.book.in_newest_batch(&n));
         let server = SessionIdentity {
             telegram_user_id: req.telegram_user_id,
             role: req.role,
@@ -1477,15 +1482,15 @@ impl Admission {
             session = req.session_id,
             user_id = req.telegram_user_id,
             role = req.role.as_str(),
-            nonce = nonce.is_some(),
-            want_batch,
-            "admission: session requested; pending (counts against the window)"
+            nonce = req.nonce_pc.is_some(),
+            on_pause = req.on_pause,
+            "admission: session requested; pending (counts against the window unless on_pause)"
         );
         self.sessions.insert(
             req.session_id.to_string(),
             Sess {
                 live: false,
-                counts: true,
+                counts: !req.on_pause,
                 identity: server.clone(),
                 server,
                 verdict: Verdict::UNSIGNED,
@@ -1496,14 +1501,55 @@ impl Admission {
                 waiting: None,
             },
         );
-        if !self.is_quiet(req.session_id) {
+        if !req.on_pause && !self.is_quiet(req.session_id) {
             trusted.session_began("pending", req.session_id);
         }
         self.sync(trusted);
-        RequestDecision {
-            ignored: false,
-            want_batch,
+        RequestDecision { ignored: false }
+    }
+
+    /// Whether a `session_request` asks for a new nonce batch (spec §2.2 (c)): it carries no
+    /// `nonce_pc`, or one of the newest batch. Asked of every request, a refused one too — the
+    /// server has spent the number either way; the caller rate-limits to one batch per 2 s.
+    pub fn wants_batch(&self, nonce_pc: Option<&str>) -> bool {
+        nonce_pc
+            .and_then(b64url_array::<NONCE_PC_LEN>)
+            .is_none_or(|n| self.book.in_newest_batch(&n))
+    }
+
+    /// The keys of `pass` that a paused PC lets in now — **the** rule of an entry on pause, for the
+    /// offer's decision and for what the server is told: in the pause's list, a working confirmed
+    /// owner-role key here, its person the owner by the server's bindings.
+    pub fn pause_lets_in<'a>(
+        &'a self,
+        store: &'a TrustStore,
+        pass: &'a crate::config::PausePass,
+    ) -> impl Iterator<Item = &'a crate::viewer_keys::KeyRecord> {
+        store.confirmed_owner_keys().filter(|r| {
+            pass.contains(r.key_id())
+                && self.bound_role(r.person.telegram_user_id) == Some(BindingRole::Owner)
+        })
+    }
+
+    /// The pause was lifted: a request that waits since it is an ordinary one from now on, and
+    /// counts against the window. (Live sessions let in on the pause are a confirmed owner key's:
+    /// they count as little as before.)
+    pub fn pause_lifted(&mut self, trusted: &mut Trusted) {
+        let mut began = Vec::new();
+        for (id, s) in &mut self.sessions {
+            if !s.live && !s.counts {
+                s.counts = true;
+                began.push(id.clone());
+            }
         }
+        for id in &began {
+            tracing::debug!(
+                session = %id,
+                "admission: the pause is over: the waiting request counts against the window now"
+            );
+            trusted.session_began("pending", id);
+        }
+        self.sync(trusted);
     }
 
     /// A session ended (or its pending request was dropped).
@@ -1614,6 +1660,7 @@ impl Admission {
             };
         }
         self.attempt_reg = None;
+        let paused = offer.pause.is_some();
         let (mut decision, spent_nonce) = self.decide(trusted, offer, &sess, mode, fp, now_ms);
         let attempt = self.after_decide(trusted, &decision, &sess.server, now_ms);
         // The notes the decision left (an attempt) reach the file with the next write: the touch
@@ -1670,6 +1717,7 @@ impl Admission {
             detail = decision.verdict.detail.unwrap_or("-"),
             admit = decision.admit.unwrap_or("-"),
             mode = mode.as_str(),
+            paused,
             outcome = match decision.outcome {
                 Outcome::Admit => "admit",
                 Outcome::Refuse => "refuse",
@@ -1680,7 +1728,11 @@ impl Admission {
         if !admitted_or_waiting {
             decision.ks = None;
             decision.identity = None;
-            decision.verdict = end_reason(decision.verdict, mode);
+            decision.verdict = if paused && decision.verdict.code != "nonce_stale" {
+                Verdict::PAUSED
+            } else {
+                end_reason(decision.verdict, mode)
+            };
         }
         decision
     }
@@ -2075,8 +2127,11 @@ impl Admission {
     ) -> (OfferDecision, Option<[u8; NONCE_PC_LEN]>) {
         let sid = offer.session_id;
         let server = &sess.server;
+        // On pause nobody is admitted by the binding: observe answers as strict does.
+        let paused = offer.pause.is_some();
+        let by_binding = offer.is_bound && !paused;
         let plain = |v: Verdict, kid: Option<&KeyId>| {
-            (without_record(v, mode, offer.is_bound, kid, server), None)
+            (without_record(v, mode, by_binding, kid, server), None)
         };
         // 1. The list reads.
         let Some(store) = trusted.store().filter(|s| !s.is_damaged()) else {
@@ -2088,7 +2143,7 @@ impl Admission {
         };
         // 2. A proof at all.
         let Some(proof_value) = offer.proof else {
-            let v = if mode == Mode::Observe {
+            let v = if mode == Mode::Observe && !paused {
                 Verdict::UNSIGNED
             } else if sess.had_nonce {
                 Verdict::key_required("no_proof")
@@ -2188,6 +2243,28 @@ impl Admission {
             kid = %kid.short(),
             "admission: step 7: the offer's signature verifies"
         );
+        // The PC is paused: past this only the keys the pause lets in, and only for the person the
+        // request names. So below on pause: an active record, never a ground.
+        if let Some(pass) = offer.pause {
+            let lets_in = self.pause_lets_in(store, pass).any(|r| {
+                r.key_id() == &kid && r.person.telegram_user_id == server.telegram_user_id
+            });
+            tracing::debug!(
+                session = sid,
+                kid = %kid.short(),
+                lets_in,
+                in_pass = pass.contains(&kid),
+                pass = pass.len(),
+                user_id = server.telegram_user_id,
+                bound_role = self
+                    .bound_role(server.telegram_user_id)
+                    .map_or("-", BindingRole::as_str),
+                "admission: the PC is paused: whether this key is one its pause lets in"
+            );
+            if !lets_in {
+                return plain(Verdict::PAUSED, Some(&kid));
+            }
+        }
         // 8. The record, or the grounds.
         let mut journal = Vec::new();
         match lookup {
@@ -2649,6 +2726,20 @@ impl Admission {
                     tracing::debug!(why, "admission: first_use signature refused");
                     refused("first_use_bad_sig")
                 })?;
+                // The new key itself signs `uid`: it counts only when the server named the same
+                // account for this session.
+                let server_uid = self.requested_account(ctx.session_id);
+                if server_uid != Some(uid) {
+                    tracing::debug!(
+                        session = ctx.session_id,
+                        kid = %kid.short(),
+                        named_user_id = uid,
+                        server_user_id = ?server_uid,
+                        reason = "other_account",
+                        "admission: first_use names another account than the server's: refused"
+                    );
+                    return Err(refused("first_use_closed"));
+                }
                 let ground = Ground::FirstUse {
                     telegram_user_id: uid,
                 };
@@ -2909,6 +3000,13 @@ impl Admission {
         self.sessions
             .get(session_id)
             .map(|s| (s.signed.is_some(), s.verdict, &s.identity))
+    }
+
+    /// The account the server named for the session (`session_request`), whatever the key's record
+    /// says ([`Self::session`]).
+    pub fn requested_account(&self, session_id: &str) -> Option<i64> {
+        let sess = self.sessions.get(session_id)?;
+        Some(sess.server.telegram_user_id)
     }
 
     /// An admission change ended ([`Trusted::take_landed`]). For a first offer that waited for

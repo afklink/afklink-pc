@@ -81,7 +81,7 @@
 //! blocking thread only. The window reads the view through a `watch` channel and never waits on
 //! the main loop's write.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -91,9 +91,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::admission::{AdmitOp, Landed, LandedOutcome, StagedChange, StoreOp};
 use crate::journal::{Journal, Kind, TrustedDevice as JournalDevice};
 use crate::viewer_keys::{
-    AddOutcome, ClientKind, DamageKind, Ground, GroundId, KeyId, KeyRecord, KeySource, Lookup,
-    NewKey, OwnerDevice, Person, Platform, RecoverOutcome, Removal, ReopenLoad, Staged, StoreError,
-    TreeRemoval, TrustStore, WriteFailed, Written,
+    AddOutcome, ClientKind, DamageKind, Ground, GroundId, KeyId, KeyRecord, KeySource, KeyState,
+    Lookup, NewKey, OwnerDevice, Person, Platform, RecoverOutcome, Removal, ReopenLoad, Staged,
+    StoreError, TreeRemoval, TrustStore, WriteFailed, Written, ATTEMPT_KEEP_MS,
 };
 
 /// How long a write (or a reopen's load) may take before its caller is answered `slow` (spec
@@ -254,6 +254,10 @@ pub enum TrustedError {
     /// the mode on then would shut the owner out.
     #[error("no confirmed owner device: the owner could not connect in strict mode")]
     NoOwnerDevice,
+    /// «Включить» while a device of the owner's own waits for an answer (`Trusted::own_undecided`):
+    /// strict mode would refuse it although it connects today.
+    #[error("the owner has a device not decided on: strict mode would refuse it")]
+    OwnDeviceUndecided,
     /// «Разрешить» on an attempt whose press named another role than the one derived for the
     /// person — at the press, or again at the write (§10.2, «владелец на этом ПК»): nothing
     /// written, the attempt stays.
@@ -281,6 +285,7 @@ impl TrustedError {
             Self::Added => "added",
             Self::OtherPerson => "key_other_person",
             Self::NoOwnerDevice => "no_owner_device",
+            Self::OwnDeviceUndecided => "own_device_undecided",
             Self::Role => "role",
         }
     }
@@ -356,6 +361,30 @@ pub async fn ask(
 
 // --- The view ---------------------------------------------------------------------------------
 
+/// Where the owner's own devices stand for the strict switch: the list's reading
+/// ([`TrustStore::owner_device`]) and, over a ready one, the devices still to decide on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerReading {
+    Device(OwnerDevice),
+    /// A confirmed device is here, and another of the owner's own waits for an answer.
+    NeedsDecision,
+}
+
+impl OwnerReading {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Device(d) => d.as_str(),
+            Self::NeedsDecision => "needs_decision",
+        }
+    }
+}
+
+impl From<OwnerDevice> for OwnerReading {
+    fn from(d: OwnerDevice) -> Self {
+        Self::Device(d)
+    }
+}
+
 /// What the window reads (`get_trusted`): published after every install, reopen and repair, and
 /// whenever the window token or `clean` changes, with `rev` bumped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,10 +400,11 @@ pub struct TrustedView {
     pub people: Vec<TrustedPerson>,
     /// The `first_use` snapshot's people who never had a key here.
     pub waiting: Vec<i64>,
-    /// Where the owner's own device stands for the switch ([`TrustStore::owner_device`], §10.2):
-    /// the window offers «Включить» only at [`OwnerDevice::Ready`] and says what to do otherwise
-    /// (add a device, or confirm one); turning the mode off is never held by it.
-    pub owner_device: OwnerDevice,
+    /// Where the owner's own devices stand for the switch (§10.2), the reading the switch itself
+    /// is checked by: the window offers «Включить» only at [`OwnerDevice::Ready`] and says what
+    /// to do otherwise (add a device, confirm one, or decide on the rest); turning the mode off is
+    /// never held by it.
+    pub owner_device: OwnerReading,
     /// No session other than a confirmed owner's is live or pending now.
     pub clean: bool,
     /// The window token: the epoch now.
@@ -473,6 +503,9 @@ pub struct TrustedDeviceView {
     pub source: &'static str,
     /// `party`: the party whose leader's grant let it in.
     pub party: Option<GroundId>,
+    /// It came through a party the PC is in — its leader's grant, or a device that got in so — and
+    /// stays when the person's personal access is taken away.
+    pub through_party: bool,
     /// `endorse.by` / `grant.by` while that key is still active.
     pub by: Option<DeviceRef>,
     /// `endorse.by` / `grant.by`, whether or not it is still in the list.
@@ -607,10 +640,15 @@ enum OpKind {
         uid: i64,
         by: Removal,
     },
+    /// Guests' personal access ended while a party holds them: the grant token replaced
+    /// ([`Trusted::personal_access_ended`]); its stage is a write of memory, a removal's class.
+    PersonalEnded,
     Restore {
         token: u64,
     },
     Reset,
+    /// Every trusted device leaves the list, healthy or not ([`Trusted::reset_access`]).
+    AccessReset,
     Reopen,
     /// A party's join or leave (party spec §4.3), decided in memory when it came: its stage is a
     /// write of memory, a removal's class (queued first, parked when it cannot be saved). `ack`:
@@ -645,8 +683,10 @@ impl OpKind {
                 by: Removal::Server,
                 ..
             } => "server_removes_guest",
+            Self::PersonalEnded => "personal_access_ended",
             Self::Restore { .. } => "restore",
             Self::Reset => "reset",
+            Self::AccessReset => "access_reset",
             Self::Reopen => "reopen",
             Self::Party { ack: Some(a) } => a.op.as_str(),
             Self::Party { ack: None } => "party_leave_at_pc",
@@ -669,13 +709,17 @@ impl OpKind {
                 | Self::RemovePerson { .. }
                 | Self::RemoveKey { .. }
                 | Self::UntrustGuest { .. }
+                | Self::PersonalEnded
                 | Self::Party { .. }
         )
     }
 
     /// A repair of a damaged list: the only changes a damaged list keeps.
     const fn is_repair(&self) -> bool {
-        matches!(self, Self::Reopen | Self::Restore { .. } | Self::Reset)
+        matches!(
+            self,
+            Self::Reopen | Self::Restore { .. } | Self::Reset | Self::AccessReset
+        )
     }
 }
 
@@ -764,6 +808,21 @@ fn refuse(reply: oneshot::Sender<TrustedReply>, what: &'static str, refusal: Tru
 fn deny_carried(store: &mut TrustStore, ids: &[KeyId], by: Removal) {
     store.deny_now(ids);
     store.carry_removal(ids, by, crate::journal::now_ms());
+}
+
+/// The stored last known list names `uid` the owner, while it is the latest one there is
+/// (`no_current`: no `agent_ready` on this connection yet).
+fn owner_by_stored_list(store: &TrustStore, no_current: bool, uid: i64) -> bool {
+    no_current
+        && store.last_bindings().is_some_and(|list| {
+            list.iter()
+                .any(|b| b.telegram_user_id == uid && b.role == BindingRole::Owner)
+        })
+}
+
+/// The keys of [`Trusted::own_undecided`], for the log.
+fn kids_of(undecided: Vec<(KeyId, i64)>) -> Vec<KeyId> {
+    undecided.into_iter().map(|(kid, _)| kid).collect()
 }
 
 /// «Удалить человека» at the press (§10, §10.2), in memory, before anything is queued: refused
@@ -982,8 +1041,13 @@ pub struct Trusted {
     /// When the parked removals were last parked or tried again ([`Self::tick`]).
     parked_at: Option<Instant>,
     /// The PC's wall time (unix ms) after which the published view shows an attempt that no
-    /// longer counts (§10.2: 30 days) — [`Self::tick`] publishes again then. Set at every publish.
+    /// longer counts (§10.2: 30 days), or is held by an own unconfirmed key past its 30 days —
+    /// [`Self::tick`] publishes again then. Set at every publish.
     attempts_age_out_at: Option<i64>,
+    /// The attempts refused with «Скрыть», by (person, key): the same device trying again is
+    /// listed again but holds the switch no more ([`Self::own_undecided`]). For this run only:
+    /// the list's file keeps no refusals.
+    hidden: HashSet<(i64, KeyId)>,
     /// The admission's changes waiting or in flight, by ticket ([`Self::admit`]).
     admit_ops: HashMap<u64, StoreOp>,
     /// The admission's changes that ended, for [`Self::take_landed`].
@@ -1036,7 +1100,7 @@ impl Trusted {
             trusted_mode: true,
             people: Vec::new(),
             waiting: Vec::new(),
-            owner_device: OwnerDevice::Missing,
+            owner_device: OwnerDevice::Missing.into(),
             clean: true,
             token: FIRST_EPOCH,
             full: false,
@@ -1059,6 +1123,7 @@ impl Trusted {
                 write_limit: WRITE_LIMIT,
                 parked_at: None,
                 attempts_age_out_at: None,
+                hidden: HashSet::new(),
                 admit_ops: HashMap::new(),
                 landed: Vec::new(),
                 party_acks: Vec::new(),
@@ -1667,9 +1732,55 @@ impl Trusted {
         self.publish("an attempt aged out");
     }
 
-    /// Confirm, mode-on and restore: `clean` now and the window's token is the epoch.
-    /// §10.2: strict mode goes on only over the owner's own confirmed device — at the press and
-    /// again at the stage, as the window token. Turning it off is never held by this.
+    /// The owner's own devices nobody decided on, each with its last use: his attempts that count
+    /// (30 days) and were not refused with «Скрыть», and his working unconfirmed keys used (or,
+    /// never used, added) within the same 30 days. «His» goes by the person, not by the key's
+    /// role: an owner on this PC, or by the stored list before `agent_ready`.
+    fn own_undecided(&self, now_ms: i64) -> Vec<(KeyId, i64)> {
+        let Some(store) = self.store.as_ref() else {
+            return Vec::new();
+        };
+        let own = |uid: i64| {
+            self.owner_on_pc(uid) || owner_by_stored_list(store, self.bound_people.is_none(), uid)
+        };
+        let attempts = store
+            .attempts_at(now_ms)
+            .into_iter()
+            .filter(|a| own(a.telegram_user_id))
+            .map(|a| (a.telegram_user_id, a.key_id().clone(), a.last_at))
+            .filter(|(uid, kid, _)| !self.hidden.contains(&(*uid, kid.clone())))
+            .map(|(_, kid, at)| (kid, at));
+        let keys = store
+            .listed_people()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(uid, _)| own(*uid))
+            .flat_map(|(_, records)| records)
+            .filter(|l| l.state == KeyState::Works && l.record.unconfirmed)
+            .map(|l| {
+                let used = l.record.last_used_at.unwrap_or(l.record.added_at);
+                (l.record.key_id().clone(), used)
+            })
+            .filter(|(_, used)| now_ms.saturating_sub(*used) <= ATTEMPT_KEEP_MS);
+        attempts.chain(keys).collect()
+    }
+
+    /// The one reading of the owner's own devices for the switch: the window's view and the
+    /// switch's check ([`Self::owner_device_held`]) both take it.
+    fn owner_reading(&self, now_ms: i64) -> OwnerReading {
+        let device = self
+            .store
+            .as_ref()
+            .map_or(OwnerDevice::Missing, TrustStore::owner_device);
+        if device == OwnerDevice::Ready && !self.own_undecided(now_ms).is_empty() {
+            return OwnerReading::NeedsDecision;
+        }
+        device.into()
+    }
+
+    /// §10.2: strict mode goes on only over the owner's own confirmed device and with none of his
+    /// own undecided — at the press and again at the stage, as the window token. Turning it off is
+    /// never held by this.
     fn owner_device_held(&self, what: &'static str) -> Result<(), TrustedError> {
         let Some(store) = self.store.as_ref() else {
             return Err(TrustedError::Refused);
@@ -1678,19 +1789,27 @@ impl Trusted {
         if store.is_damaged() {
             return Ok(());
         }
-        let device = store.owner_device();
-        if device == OwnerDevice::Ready {
-            return Ok(());
-        }
+        let now_ms = store.wall_now();
+        let reading = self.owner_reading(now_ms);
+        let refused = match reading {
+            OwnerReading::Device(OwnerDevice::Ready) => return Ok(()),
+            OwnerReading::Device(_) => TrustedError::NoOwnerDevice,
+            OwnerReading::NeedsDecision => TrustedError::OwnDeviceUndecided,
+        };
+        let undecided = kids_of(self.own_undecided(now_ms));
         tracing::debug!(
             op = what,
-            owner_device = device.as_str(),
-            "trusted devices: refused no_owner_device (no working, confirmed owner-role key: strict \
-             mode would shut the owner out)"
+            owner_device = reading.as_str(),
+            undecided = undecided.len(),
+            kids = %short_list(&undecided),
+            "trusted devices: refused {} (strict mode would shut out the owner, or a device of \
+             his nobody decided on)",
+            refused.as_str()
         );
-        Err(TrustedError::NoOwnerDevice)
+        Err(refused)
     }
 
+    /// Confirm, mode-on and restore: `clean` now and the window's token is the epoch.
     fn window_open(&self, token: Option<u64>, what: &'static str) -> Result<(), TrustedError> {
         if self.live == 0 && token == Some(self.epoch) {
             return Ok(());
@@ -1836,6 +1955,7 @@ impl Trusted {
                     refuse(reply, what, e);
                     return;
                 }
+                self.hidden.insert((uid, key_id));
                 self.publish("attempt hidden");
                 Op::new(
                     OpKind::Notes {
@@ -1873,12 +1993,8 @@ impl Trusted {
                 // admission has no binding yet) the stored last known list. Refusing more is
                 // only availability: the window offers «Удалить человека» again after it.
                 let by_bound_owners = self.bound_owners.contains(&telegram_user_id);
-                let by_stored_list = self.bound_people.is_none()
-                    && store.last_bindings().is_some_and(|list| {
-                        list.iter().any(|b| {
-                            b.telegram_user_id == telegram_user_id && b.role == BindingRole::Owner
-                        })
-                    });
+                let by_stored_list =
+                    owner_by_stored_list(store, self.bound_people.is_none(), telegram_user_id);
                 if by_bound_owners || by_stored_list {
                     tracing::debug!(
                         telegram_user_id,
@@ -1949,12 +2065,26 @@ impl Trusted {
         self.pump();
     }
 
-    /// A guest unbound at the PC («Отвязать», spec §10: `pc` — a person removed at the PC): the
-    /// person's **guest-role** keys leave the list, origin `pc`, denied and carried at once; the
-    /// queued change is a write of memory. Keys whose role is owner's stay: the key's role is the
-    /// list's, and an owner's keys leave only through the window's «Удалить». A damaged list
-    /// changes nothing (§10 «Повреждённый список»: after the repair the binding list's rule takes
-    /// the person, `server`).
+    /// The access reset: every trusted device leaves the list, healthy or damaged, whatever session
+    /// is on (they are ended). `reply` hears once it is on disk, or why it is not.
+    pub fn reset_access(&mut self, reply: oneshot::Sender<TrustedReply>) {
+        // A damaged list is mended first, by the window's own repair: the reset then finds a healthy
+        // one, whose earlier removals it dates now.
+        if self.store.as_ref().is_some_and(TrustStore::is_damaged) {
+            self.enqueue(Op::new(OpKind::Reset, None));
+        }
+        self.enqueue(Op::new(OpKind::AccessReset, Some(reply)));
+        self.pump();
+    }
+
+    /// A guest's personal access taken away at the PC («Убрать доступ»): the person's
+    /// **guest-role** keys that did not come through a party leave the list — all of them when no
+    /// party holds the person ([`Self::set_party_guests`], said before) — origin `server` (a
+    /// party's leader may let the device in again), denied and carried at once, and the grant token
+    /// is replaced whatever is listed ([`TrustStore::deny_guest_keys_now`]); the queued change is a
+    /// write of memory. Keys whose role is owner's stay: the key's role is the list's, and an
+    /// owner's keys leave only through the window's «Удалить». A damaged list changes nothing (§10
+    /// «Повреждённый список»: after the repair the binding list's rule takes the person).
     pub fn untrust_guest(&mut self, telegram_user_id: i64, live: usize) {
         self.untrust_guest_by(telegram_user_id, Removal::Pc, live);
     }
@@ -1968,6 +2098,46 @@ impl Trusted {
     /// changes nothing. Their live sessions end at the orchestrator's sweep (`key_revoked`).
     pub fn guest_removed_on_server(&mut self, telegram_user_id: i64, live: usize) {
         self.untrust_guest_by(telegram_user_id, Removal::Server, live);
+    }
+
+    /// Guests' personal access ended on the server while a party still holds them: the grant token
+    /// is replaced, once for all of them, and one write of memory queued — the owner's unused
+    /// permissions die (the server hears the new token once it is written). Keys, attempts and
+    /// sessions stay. Nothing with no list here or on a damaged one (its repair replaces the token).
+    pub fn personal_access_ended(&mut self, why: &str) {
+        let replaced = self
+            .store
+            .as_mut()
+            .is_some_and(|store| store.rotate_grant_token(why));
+        let waiting = self
+            .queue
+            .iter()
+            .chain(self.parked.iter())
+            .any(|o| matches!(o.kind, OpKind::PersonalEnded));
+        tracing::debug!(
+            why,
+            replaced,
+            waiting,
+            "trusted devices: personal access ended, a party still holds the guest: the grant \
+             token's write {}",
+            if replaced && !waiting {
+                "queued"
+            } else {
+                "not queued"
+            }
+        );
+        if replaced && !waiting {
+            self.enqueue(Op::new(OpKind::PersonalEnded, None));
+            self.pump();
+        }
+    }
+
+    /// Whoever a party holds here, as last known ([`TrustStore::set_party_guests`]): said before a
+    /// change at the PC that may leave a party or takes a person's access away.
+    pub fn set_party_guests(&mut self, guests: HashMap<i64, crate::viewer_keys::PartyHold>) {
+        if let Some(store) = self.store.as_mut() {
+            store.set_party_guests(guests);
+        }
     }
 
     fn untrust_guest_by(&mut self, telegram_user_id: i64, by: Removal, live: usize) {
@@ -2059,8 +2229,8 @@ impl Trusted {
             "trusted devices: a guest unbound ({}); their guest keys are denied and carried (their \
              owner-role keys stay), and a write of memory queued",
             match by {
-                Removal::Pc => "at the PC, origin pc",
-                Removal::Server => "on the server, origin server",
+                Removal::Pc => "at the PC, those not through a party",
+                Removal::Server => "on the server",
             }
         );
         match waiting {
@@ -2322,6 +2492,7 @@ impl Trusted {
             OpKind::RemoveTree(_)
             | OpKind::RemovePerson { .. }
             | OpKind::UntrustGuest { .. }
+            | OpKind::PersonalEnded
             | OpKind::Party { .. }
             | OpKind::Notes { .. } => store.stage_flush().map(|s| s.map(Change::Unit)),
             // Its own stage (a `server` removal of an owner-role key is refused and withdrawn),
@@ -2348,7 +2519,7 @@ impl Trusted {
                 .map(|s| Some(Change::Unit(s))),
             // A person a reset left with no working owner-role key is the rule's after the install
             // (§10 «Сверка со списком сервера»).
-            OpKind::Reset => store
+            OpKind::Reset | OpKind::AccessReset => store
                 .stage_reset_to_empty(now)
                 .map(|s| Some(Change::Keys(s))),
             OpKind::Reopen | OpKind::Admit { .. } | OpKind::AttemptAllow { .. } => {
@@ -3187,11 +3358,20 @@ impl Trusted {
         if let (Some(t), Some(store)) = (self.cross_after_view.take(), self.store.as_mut()) {
             store.set_wall_now(t);
         }
+        let undecided = self.own_undecided(now_ms.unwrap_or(0));
         self.attempts_age_out_at = self
             .store
             .as_ref()
             .zip(now_ms)
-            .and_then(|(store, now_ms)| store.attempts_age_out_at(now_ms));
+            .and_then(|(store, now_ms)| store.attempts_age_out_at(now_ms))
+            .into_iter()
+            .chain(
+                undecided
+                    .iter()
+                    .map(|(_, at)| at.saturating_add(ATTEMPT_KEEP_MS)),
+            )
+            .min();
+        let undecided = kids_of(undecided);
         // not-a-key-name: `keys` is a count of access keys in the list, not a pressed key
         tracing::debug!(
             why,
@@ -3206,6 +3386,8 @@ impl Trusted {
             full = view.full,
             trusted_mode = view.trusted_mode,
             owner_device = view.owner_device.as_str(),
+            own_undecided = undecided.len(),
+            own_undecided_kids = %short_list(&undecided),
             age_out_at = ?self.attempts_age_out_at,
             "trusted devices: view published"
         );
@@ -3220,7 +3402,7 @@ impl Trusted {
             trusted_mode: false,
             people: Vec::new(),
             waiting: Vec::new(),
-            owner_device: OwnerDevice::Missing,
+            owner_device: OwnerDevice::Missing.into(),
             clean: self.live == 0,
             token: self.epoch,
             full: false,
@@ -3265,6 +3447,7 @@ impl Trusted {
             .map(|s| s.trusted_devices_mode)
             .unwrap_or(false);
         let dependents = store.dependents().unwrap_or_default();
+        let through_parties = store.through_parties();
         let device_ref = |r: &KeyRecord| DeviceRef {
             kind: r.kind.clone(),
             platform: r.platform.clone(),
@@ -3294,6 +3477,7 @@ impl Trusted {
                             KeySource::Party { party_id, .. } => Some(party_id.clone()),
                             _ => None,
                         },
+                        through_party: through_parties.contains(r.key_id()),
                         by: signer.and_then(|(_, l)| l).map(|l| device_ref(l.record)),
                         by_key_id: signer.map(|(by, _)| by.clone()),
                         unconfirmed: r.unconfirmed,
@@ -3347,7 +3531,7 @@ impl Trusted {
             });
         }
         view.waiting = store.snapshot_people_without_keys().unwrap_or_default();
-        view.owner_device = store.owner_device();
+        view.owner_device = self.owner_reading(now_ms);
         view.full = store.full().ok().flatten().is_some();
         let delegations = store.delegations().unwrap_or_else(|e| {
             tracing::debug!(

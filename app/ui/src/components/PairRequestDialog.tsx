@@ -332,7 +332,7 @@ export function PairRequestPrompt({
  * device, else none. Wraps rather than cuts: what «Разрешить» trusts is read whole. Nothing here
  * changes what «Отклонить» and «Разрешить» do.
  */
-function TrustedDeviceLine({ request }: { request: PendingPairDto }) {
+export function TrustedDeviceLine({ request }: { request: PendingPairDto }) {
   const t = useT();
   const line = deviceLineOf(request);
   const ref = request.device ?? null;
@@ -494,16 +494,18 @@ const NOTES: Partial<Record<Exclude<DeviceLine, "none">, readonly Note[]>> = {
   unconfirmed_again: [UNCONFIRMED_NOTE],
   not_trusted: [{ key: "app.pairNotTrustedSessionAbout", attention: false }],
   listed_waiting: [{ key: "app.pairListedConfirm", attention: false }],
+  other_person: [{ key: "app.pairOtherPersonAbout", attention: false }],
 };
 
 type NoteKey =
   | "app.pairUnconfirmedAbout"
   | "app.pairNotTrustedSessionAbout"
-  | "app.pairListedConfirm";
+  | "app.pairListedConfirm"
+  | "app.pairOtherPersonAbout";
 
 /**
- * «Удалено из доверенных: {when}» under the title: this request's key was removed at this PC
- * (`removed_here_at`, the time of its removed record of origin `pc`, the agent's reading). A fact:
+ * «Удалено из доверенных: {when}» under the title: this request's key was removed from this PC's
+ * list, at the PC or by the server (`removed_here_at`, the agent's reading). A fact:
  * it gates nothing and changes no other line.
  */
 
@@ -549,11 +551,12 @@ export type NoOfferFact =
   | "app.pairListClosed"
   | "app.pairListedWaiting";
 
-/** What to do instead, under the fact line. */
+/** What to do instead, or why there is nothing to do, under the fact line. */
 export type NoOfferStep =
   | "app.pairNoKeyInvite"
   | "app.pairNoKeyOwner"
   | "app.pairNotTrustedSessionAbout"
+  | "app.pairOtherPersonAbout"
   | "app.pairListedConfirm";
 
 /**
@@ -587,9 +590,9 @@ function noOfferLines(r: PendingPairDto): { fact: NoOfferFact | null; step: NoOf
       };
     case "session":
       return { fact: "app.pairNotTrustedSession", step: "app.pairNotTrustedSessionAbout" };
-    // The list refuses the key: nothing to try here.
+    // The list refuses the key, and nothing here changes that: why, in place of a step.
     case "other_person":
-      return { fact: "app.trustedAttemptOtherPerson", step: null };
+      return { fact: "app.trustedAttemptOtherPerson", step: "app.pairOtherPersonAbout" };
     case "list_closed":
       return { fact: "app.pairListClosed", step: null };
     // Strict: the key is listed for the person and works after «Подтвердить» in «Доступ».

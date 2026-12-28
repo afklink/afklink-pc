@@ -11,10 +11,10 @@
 //!   config.json across a restart, cleared by an install or a session whose input got through;
 //!   `driver_hint`). No row where the embedded installer does not run (not Windows x64).
 //! - «Только игра» — the mode and the bound game ([`GameRow`]), from config.json. «Только для гостей»
-//!   puts no mark on it: the `on` row shows the game's name alone. Under it, while the game helper
-//!   is on and its installed revision is not this build's, a line asking for its update with
-//!   «Обновить» (`HomeDto::game_helper_update`, `GameHelper::update_due` — the same decision as
-//!   Settings' «Нужно обновление»).
+//!   puts no mark on it: the `on` row shows the game's name alone. Under it, one line at
+//!   most ([`game_note`]): the game helper asks for its update or its setup (the same decisions as
+//!   Settings'), a session left the game closed or not starting (`Config::game_mark`), or the game
+//!   just chosen could be launched when it closes.
 //! - «Доступ» — the window counts the bindings itself.
 //! - «Журнал» — the newest journal entry (`journal_view`), or «Пока пусто».
 //!
@@ -30,7 +30,7 @@
 
 use std::sync::Mutex;
 
-use afklink_core::config::AutostartOffer;
+use afklink_core::config::{AutostartOffer, GameMark, GameMarkKind, GameRule};
 use serde::Serialize;
 
 use crate::access_cache::AccessSource;
@@ -274,11 +274,80 @@ pub(crate) struct Inputs {
     pub(crate) refused: bool,
     /// A pairing request waits for the owner's answer (`AgentState::pending_pair`), for [`steps`].
     pub(crate) pairing_request: bool,
-    /// The game helper's update is asked for (`GameHelper::update_due`).
-    pub(crate) game_helper_update: bool,
+    /// What the line under the game row is decided from.
+    pub(crate) note: NoteInputs,
     /// The games in the list, where places are served (`afklink_core::places::PLACES_ENABLED`);
     /// `None` where they are not.
     pub(crate) games: Option<usize>,
+}
+
+/// What [`game_note`] is decided from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NoteInputs {
+    /// The game helper's update is asked for (`GameHelper::update_due`).
+    pub(crate) update: bool,
+    /// The helper's setup is asked for (`GameHelper::permission_due`).
+    pub(crate) permission: bool,
+    /// What the last sessions left (`Config::game_mark`).
+    pub(crate) mark: Option<GameMark>,
+    /// The list, in the owner's order.
+    pub(crate) games: Vec<NoteGame>,
+}
+
+/// A game of the list, for its line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NoteGame {
+    pub(crate) id: String,
+    pub(crate) rule: GameRule,
+    /// `GameEntry::offers_launch`.
+    pub(crate) offered: bool,
+}
+
+/// The line under the game-only row.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum GameNote {
+    /// «Автозапуск игры: нужно обновление», «Обновить» (`update_game_helper`): the game helper is on
+    /// and outdated.
+    Update,
+    /// «Автозапуск игры: нужно разрешение», «Разрешить» (`update_game_helper` too: over an
+    /// installation that does not match it sets the helper up as the settings want).
+    Permission,
+    /// «Игра не запускается».
+    Failed { game: String },
+    /// «В сеансе игра была закрыта».
+    Closed { game: String },
+    /// The offer to launch a game just chosen.
+    Offer { game: String },
+}
+
+/// The one line under the game-only row, first match wins: the helper's update, its setup, the mark
+/// — while the game's rule still fits it: «closed» with none, «failed» with one — then the offer to
+/// launch the game chosen last.
+pub(crate) fn game_note(n: &NoteInputs) -> Option<GameNote> {
+    if n.update {
+        return Some(GameNote::Update);
+    }
+    if n.permission {
+        return Some(GameNote::Permission);
+    }
+    let marked = n.mark.as_ref().and_then(|mark| {
+        let game = n.games.iter().find(|g| g.id == mark.game)?;
+        let id = game.id.clone();
+        match (mark.kind, game.rule) {
+            (GameMarkKind::Closed, GameRule::None) => Some(GameNote::Closed { game: id }),
+            (GameMarkKind::Failed, GameRule::Launch | GameRule::Launcher) => {
+                Some(GameNote::Failed { game: id })
+            }
+            _ => None,
+        }
+    });
+    marked.or_else(|| {
+        n.games
+            .iter()
+            .rfind(|g| g.offered && g.rule == GameRule::None)
+            .map(|g| GameNote::Offer { game: g.id.clone() })
+    })
 }
 
 /// What the window needs where places are served: the list's settings in place of the single game's.
@@ -295,10 +364,8 @@ pub(crate) struct HomeDto {
     game: GameRow,
     /// The bound game's name (its exe's), for the `on` row; `None` without a game.
     game_name: Option<String>,
-    /// The line under the game-only row: the game helper is on and outdated — another revision
-    /// installed — and «Обновить» beside it runs the update Settings offers (`update_game_helper`).
-    /// Gone once it is updated.
-    game_helper_update: bool,
+    /// The line under the game-only row ([`game_note`]).
+    game_note: Option<GameNote>,
     /// «Только для гостей», as config.json has it — not for the row, which carries no mark of it
     /// but for Settings' switch, which opens in its place before the section's
     /// own read answers.
@@ -323,7 +390,7 @@ pub(crate) struct HomeDto {
 struct Decided {
     driver: DriverRow,
     game: GameRow,
-    game_helper_update: bool,
+    game_note: Option<GameNote>,
     autostart_card: bool,
     zone: Zone,
     steps: Steps,
@@ -357,7 +424,7 @@ impl HomeLog {
             ),
             game: game_row(inputs.game_only, inputs.game.is_some()),
             game_name: inputs.game.clone(),
-            game_helper_update: inputs.game_helper_update,
+            game_note: game_note(&inputs.note),
             game_for_guests: inputs.game_only_for_guests,
             autostart_card,
             zone: zone(zone_inputs),
@@ -370,7 +437,7 @@ impl HomeLog {
         let now = Decided {
             driver: dto.driver,
             game: dto.game,
-            game_helper_update: dto.game_helper_update,
+            game_note: dto.game_note.clone(),
             autostart_card: dto.autostart_card,
             zone: dto.zone,
             steps: dto.steps,
@@ -399,19 +466,16 @@ impl HomeLog {
                 "main view: the game-only row"
             );
         }
-        if was.map(|w| w.game_helper_update) != Some(now.game_helper_update) {
+        if was.map(|w| &w.game_note) != Some(&now.game_note) {
             tracing::debug!(
-                shown = now.game_helper_update,
+                from = ?was.and_then(|w| w.game_note.as_ref()),
+                to = ?now.game_note,
+                update = inputs.note.update,
+                permission = inputs.note.permission,
+                mark = ?inputs.note.mark,
                 game = now.game.as_str(),
                 zone = now.zone.as_str(),
-                "main view: the game helper's update line {}",
-                if now.game_helper_update {
-                    "is shown under the game-only row (the helper is on and outdated), with \
-                     «Обновить»"
-                } else {
-                    "is not shown (the helper is up to date, off, or not installed as the settings \
-                     want)"
-                }
+                "main view: the line under the game-only row"
             );
         }
         if was.map(|w| w.autostart_card) != Some(now.autostart_card) {
@@ -635,7 +699,7 @@ mod tests {
             sessions: 0,
             refused: false,
             pairing_request: false,
-            game_helper_update: false,
+            note: NoteInputs::default(),
             games: None,
         };
         let home = log.home(&inputs, None);
@@ -678,12 +742,92 @@ mod tests {
         assert_eq!(home.game_name.as_deref(), Some("ScrydeGame.bin"));
         assert!(home.game_for_guests);
         // The helper outdated: the line under the row, as `update_due` says.
-        assert!(!home.game_helper_update);
+        assert_eq!(home.game_note, None);
         let outdated = Inputs {
-            game_helper_update: true,
+            note: NoteInputs {
+                update: true,
+                ..NoteInputs::default()
+            },
             ..guests
         };
-        assert!(log.home(&outdated, None).game_helper_update);
+        let home = log.home(&outdated, None);
+        assert_eq!(home.game_note, Some(GameNote::Update));
+    }
+
+    fn listed(id: &str, rule: GameRule, offered: bool) -> NoteGame {
+        NoteGame {
+            id: id.into(),
+            rule,
+            offered,
+        }
+    }
+
+    fn mark(game: &str, kind: GameMarkKind) -> Option<GameMark> {
+        Some(GameMark {
+            game: game.into(),
+            kind,
+            at: 1,
+        })
+    }
+
+    /// The line's order: the update, the setup, the mark, the offer — each once the ones before it
+    /// are gone.
+    #[test]
+    fn the_line_under_the_game_row_is_the_first_of_its_order() {
+        let mut n = NoteInputs {
+            update: true,
+            permission: true,
+            mark: mark("a", GameMarkKind::Closed),
+            games: vec![
+                listed("a", GameRule::None, true),
+                listed("b", GameRule::Launch, false),
+                listed("c", GameRule::None, true),
+            ],
+        };
+        assert_eq!(game_note(&n), Some(GameNote::Update));
+        n.update = false;
+        assert_eq!(game_note(&n), Some(GameNote::Permission));
+        n.permission = false;
+        assert_eq!(game_note(&n), Some(GameNote::Closed { game: "a".into() }));
+        n.mark = None;
+        assert_eq!(
+            game_note(&n),
+            Some(GameNote::Offer { game: "c".into() }),
+            "the game chosen last"
+        );
+        n.games[2].offered = false;
+        assert_eq!(game_note(&n), Some(GameNote::Offer { game: "a".into() }));
+        n.games[0].rule = GameRule::Launch;
+        assert_eq!(game_note(&n), None, "a rule is chosen: nothing to offer");
+    }
+
+    /// The mark shows only while the game's rule fits it and the game is listed.
+    #[test]
+    fn the_mark_shows_only_while_the_rule_fits_it() {
+        use GameMarkKind::{Closed, Failed};
+        let shown = |kind, rule| {
+            game_note(&NoteInputs {
+                mark: mark("a", kind),
+                games: vec![listed("a", rule, false)],
+                ..NoteInputs::default()
+            })
+        };
+        let game = || "a".to_string();
+        assert_eq!(
+            shown(Closed, GameRule::None),
+            Some(GameNote::Closed { game: game() })
+        );
+        for rule in [GameRule::Launch, GameRule::Launcher] {
+            assert_eq!(shown(Closed, rule), None);
+            assert_eq!(shown(Failed, rule), Some(GameNote::Failed { game: game() }));
+        }
+        assert_eq!(shown(Failed, GameRule::None), None);
+        let gone = NoteInputs {
+            mark: mark("x", Closed),
+            games: vec![listed("a", GameRule::None, false)],
+            ..NoteInputs::default()
+        };
+        assert_eq!(game_note(&gone), None);
     }
 
     /// The code entered and the request up by the tray, the main screen's steps must not still say
@@ -710,7 +854,7 @@ mod tests {
             sessions: 0,
             refused: false,
             pairing_request: false,
-            game_helper_update: false,
+            note: NoteInputs::default(),
             games: None,
         };
         let home = log.home(&first_run, None);

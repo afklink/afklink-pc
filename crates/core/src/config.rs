@@ -1,5 +1,6 @@
 //! Agent configuration — `%APPDATA%/AFKLink/config.json`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -14,8 +15,8 @@ mod games;
 
 use games::GameField;
 pub use games::{
-    GameEdit, GameEntry, GameRule, GameWindowSlot, GamesLoaded, GamesRead, LauncherBinding,
-    Refused, GAMES_MAX, GAME_WINDOWS_MAX,
+    change_game_line, GameEdit, GameEntry, GameMark, GameMarkKind, GameRule, GameWindowSlot,
+    GamesLoaded, GamesRead, LauncherBinding, Refused, RuleBefore, GAMES_MAX, GAME_WINDOWS_MAX,
 };
 
 /// Default signaling endpoint.
@@ -153,6 +154,35 @@ impl AutostartOffer {
     }
 }
 
+/// The keys a pause lets in ([`Config::pause_pass`]).
+pub type PausePass = std::collections::BTreeSet<crate::viewer_keys::KeyId>;
+
+fn pause_pass_or_nobody<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PausePass, D::Error> {
+    let raw = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|e| {
+        tracing::warn!("config: pause_pass does not read ({e}): this pause lets nobody in");
+        PausePass::new()
+    }))
+}
+
+fn accounts_or_nobody<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeSet<i64>, D::Error> {
+    let raw = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|e| {
+        tracing::warn!("config: whole_screen_guests does not read ({e}): nobody is on the list");
+        BTreeSet::new()
+    }))
+}
+
+/// [`Config::game_mark`] as config.json has it: anything but a mark is none.
+fn mark_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<GameMark>, D::Error> {
+    let raw = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(raw.and_then(|raw| {
+        serde_json::from_value(raw)
+            .inspect_err(|e| tracing::debug!("config: game_mark does not read ({e}): no mark"))
+            .ok()
+    }))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// UUIDv4, generated on first run.
@@ -237,16 +267,27 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub game_only: bool,
 
-    /// Settings → «Только игра» → «Только для гостей»:
-    /// `game_only` applies to guests' sessions only, and the PC's owner gets the whole desktop. Which
-    /// session is whose is the server's word — the role of the viewer's binding
-    /// (`crate::game_access`); with no role to go by (a server older than roles) every session is
-    /// treated as a guest's. Off by default, and off in a config.json written before it existed:
-    /// `game_only` then applies to everyone, as it always did. Set only by the desktop app on this
-    /// PC (`AgentControl::set_game_only_for_guests`); the CLI reads it like the other game-only
-    /// fields. Not written while off.
+    /// Settings → «Только игра» → «Только для гостей», or the owner's switch on
+    /// «Кто видит весь экран»: `game_only` does not apply to the PC's owner, who gets the whole
+    /// desktop; the other people who do are `whole_screen_guests`. Who the owner is,
+    /// `crate::game_access` says; with no role to go by (a server older than roles) nobody is. Off by default, and off in a config.json
+    /// written before it existed: `game_only` then applies to him too, as it always did. Set only by
+    /// the desktop app on this PC (`AgentControl::set_game_only_for_guests`, `set_whole_screen`); the
+    /// CLI reads it like the other game-only fields. Not written while off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub game_only_for_guests: bool,
+
+    /// Settings → «Только игра» → «Кто видит весь экран»: the accounts `game_only` does not apply to
+    /// (`crate::game_access`). Changed only by the desktop app on this PC
+    /// (`AgentControl::set_whole_screen`) and, when one loses access to it, by the agent
+    /// (`Agent::drop_whole_screen`). Not written while empty; a value this build cannot read is
+    /// nobody, never a config that does not load.
+    #[serde(
+        default,
+        deserialize_with = "accounts_or_nobody",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub whole_screen_guests: BTreeSet<i64>,
 
     /// The single-game keys below — `game_helper`, `game_launch_exe`, `game_launch_learned` and
     /// `game` — are what builds before the game list read. This one reads them only to build the
@@ -290,6 +331,17 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "GameField::writes_nothing")]
     games: GameField,
 
+    /// The game the last sessions left closed or not starting ([`GameMark`]): the main view's line
+    /// under the game row. One, the latest; kept here so it outlives a restart and an update.
+    /// Absent without one. A value this build cannot read is none, never a config that does not
+    /// load.
+    #[serde(
+        default,
+        deserialize_with = "mark_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) game_mark: Option<GameMark>,
+
     /// The agent saw a viewer's controls not reach a window running as administrator for want of
     /// the input driver (`crate::input_reach`): the desktop app's «Управление в играх» row says
     /// «Управление не доходит» in red over a lime «Установить» until the driver is installed or a
@@ -300,14 +352,24 @@ pub struct Config {
 
     /// «Приостановить доступ» (the kill switch) paused connections on this PC, and the owner has not
     /// pressed «Возобновить» since: every session request is refused with `paused_on_pc`
-    /// (`AgentState::paused`). Kept here so the pause outlives a restart of the process and an
-    /// update: held in memory only, an automatic update would quietly let back in whoever the owner
-    /// had shut out. Applied by `Agent::new`,
-    /// before the first connection; written only by the orchestrator, on the owner's kill switch
+    /// (`AgentState::paused`), but for the owner's devices of [`Self::pause_pass`].
+    /// Kept here so the pause outlives a restart of the process and an update: held in memory only,
+    /// an automatic update would quietly let back in whoever the owner had shut out. Applied by
+    /// `Agent::new`, before the first connection; written only by the orchestrator, on the owner's kill switch
     /// and «Возобновить» — nothing from the network reaches it. Not written while off, like
-    /// `game_only`.
+    /// `game_only`. Changed only together with `pause_pass`: [`Self::set_pause`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+
+    /// The keys of the owner's devices this pause lets in (`AgentState::pause_pass`): absent or
+    /// empty — nobody, as in a pause an older build set. Means nothing while not paused. A value
+    /// this build cannot read is nobody, never a config that does not load.
+    #[serde(
+        default,
+        deserialize_with = "pause_pass_or_nobody",
+        skip_serializing_if = "PausePass::is_empty"
+    )]
+    pub pause_pass: PausePass,
 
     /// The owner's hotkeys on this PC (Settings → «Горячие клавиши», `crate::owner_hotkeys`): per
     /// action, absent = its default (Ctrl+F3 «Прервать сеанс»,
@@ -316,6 +378,19 @@ pub struct Config {
     /// reaches it. Not written while both are the defaults.
     #[serde(default, skip_serializing_if = "HotkeysConfig::is_default")]
     pub hotkeys: HotkeysConfig,
+
+    /// This PC was told, the first time its main window was closed by the cross, that AFKLink runs on
+    /// in the tray: said once. Written by the desktop app. Not written while off, like `game_only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed_to_tray_told: bool,
+
+    /// «Затемнять монитор» and «Не давать ПК засыпать» (`crate::display_power`). Off by default; set
+    /// only by the desktop app on this PC, and the CLI reads neither. Not written while off, like
+    /// `game_only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dark_screen: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_awake: bool,
 
     #[serde(skip)]
     path: Option<PathBuf>,
@@ -345,6 +420,14 @@ fn default_auto_update() -> bool {
 }
 
 impl Config {
+    /// The pause and whom it lets in, together: `pass` is kept only while `paused`. The next save
+    /// writes both. A start told to be paused without a list (`--paused`) passes an empty one: the
+    /// file's may be an older pause's.
+    pub fn set_pause(&mut self, paused: bool, pass: PausePass) {
+        self.paused = paused;
+        self.pause_pass = if paused { pass } else { PausePass::new() };
+    }
+
     /// Load config from disk, or create defaults and persist them.
     pub fn load_or_create() -> Result<Self> {
         Self::load_or_create_at(afklink_dir()?.join("config.json"))
@@ -396,14 +479,20 @@ impl Config {
             auto_update: default_auto_update(),
             game_only: false,
             game_only_for_guests: false,
+            whole_screen_guests: BTreeSet::new(),
             game_helper: false,
             game_launch_exe: None,
             game_launch_learned: None,
             game: None,
             games: GameField::empty(),
+            game_mark: None,
             input_not_reaching: false,
             paused: false,
+            pause_pass: PausePass::new(),
             hotkeys: HotkeysConfig::default(),
+            closed_to_tray_told: false,
+            dark_screen: false,
+            keep_awake: false,
             path: None,
             created: false,
             server_moved_from: None,
@@ -436,8 +525,8 @@ impl Config {
                 game_only = self.game_only,
                 "config: «Только для гостей» is on: {}",
                 if self.game_only {
-                    "game-only applies to guests' sessions only; the owner's get the whole desktop \
-                     (each session decided by its viewer's role, crate::game_access)"
+                    "game-only does not apply to the owner's sessions, they get the whole desktop \
+                     (each session decided by its viewer, crate::game_access)"
                 } else {
                     "nothing to apply while game-only is off"
                 }
@@ -678,6 +767,7 @@ impl Config {
             auto_update = self.auto_update,
             game_only = self.game_only,
             game_only_for_guests = self.game_only_for_guests,
+            whole_screen_guests = self.whole_screen_guests.len(),
             game_helper = self.game_helper(),
             game_launch_exe = %self.game_launch_exe().unwrap_or("- (default)"),
             game_launch_learned = %self.game_launch_learned().unwrap_or("-"),
@@ -688,7 +778,11 @@ impl Config {
             },
             input_not_reaching = self.input_not_reaching,
             paused = self.paused,
+            pause_pass = self.pause_pass.len(),
             hotkeys_default = self.hotkeys.is_default(),
+            closed_to_tray_told = self.closed_to_tray_told,
+            dark_screen = self.dark_screen,
+            keep_awake = self.keep_awake,
             "config written"
         );
         Ok(())
@@ -1231,6 +1325,45 @@ mod tests {
         assert!(!parsed.game_only_for_guests);
     }
 
+    /// The list of who sees the whole screen: empty in an old config.json and not written while so;
+    /// each account once, kept across a save and a load; a value that does not read is nobody, with
+    /// the rest of the file as it was.
+    #[test]
+    fn whole_screen_guests_round_trip_and_a_bad_value_loses_nothing_else() {
+        let tmp = TempConfig::with(Some(LEGACY));
+        let mut cfg = Config::load_or_create_at(tmp.0.clone()).expect("loads");
+        assert!(cfg.whole_screen_guests.is_empty());
+        cfg.save().expect("save");
+        let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
+        assert!(!on_disk.contains("whole_screen_guests"), "{on_disk}");
+        cfg.whole_screen_guests.extend([5_000_000_002, 7]);
+        cfg.save().expect("save");
+        let again = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
+        assert_eq!(again.whole_screen_guests, cfg.whole_screen_guests);
+
+        let with = |value: &str| {
+            let list = format!(r#""autostart": true, "whole_screen_guests": {value}"#);
+            let text = LEGACY.replace(r#""autostart": true"#, &list);
+            assert!(text.contains(value), "in the file");
+            let tmp = TempConfig::with(Some(&text));
+            Config::load_or_create_at(tmp.0.clone()).expect("loads")
+        };
+        assert_eq!(with("[3, 2, 3]").whole_screen_guests, [2, 3].into());
+        for bad in [
+            "null",
+            "7",
+            r#""7""#,
+            r#"[2, "x"]"#,
+            "[1.5]",
+            r#"{"2": true}"#,
+        ] {
+            let read = with(bad);
+            assert!(read.whole_screen_guests.is_empty(), "{bad}");
+            assert!(read.autostart, "{bad}: the rest of the file");
+            assert_eq!(read.device_id, cfg.device_id, "{bad}");
+        }
+    }
+
     /// The helper's switch and launch exe survive a save and a load, and are not written while off
     /// and unset; neither touches the capture mode.
     #[test]
@@ -1432,6 +1565,38 @@ mod tests {
         assert!(!on_disk.contains("input_not_reaching"), "{on_disk}");
     }
 
+    /// That this PC was told of the tray survives a restart; an old config.json was not, and a save
+    /// adds nothing to it.
+    #[test]
+    fn the_tray_toast_is_remembered_and_not_written_before_it() {
+        let tmp = TempConfig::with(Some(LEGACY));
+        let mut cfg = Config::load_or_create_at(tmp.0.clone()).expect("legacy config loads");
+        assert!(!cfg.closed_to_tray_told);
+        cfg.save().expect("save");
+        let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
+        assert!(!on_disk.contains("closed_to_tray_told"), "{on_disk}");
+
+        cfg.closed_to_tray_told = true;
+        cfg.save().expect("save");
+        let again = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
+        assert!(again.closed_to_tray_told, "survives a restart");
+        assert_eq!(again.name, "PC", "the rest as it was");
+    }
+
+    /// «Затемнять монитор» and «Не давать ПК засыпать» are off in an old config.json and survive a
+    /// restart once on.
+    #[test]
+    fn the_monitor_and_sleep_switches_are_off_until_chosen_and_are_kept() {
+        let tmp = TempConfig::with(Some(LEGACY));
+        let mut cfg = Config::load_or_create_at(tmp.0.clone()).expect("legacy config loads");
+        assert!(!cfg.dark_screen && !cfg.keep_awake);
+        cfg.dark_screen = true;
+        cfg.keep_awake = true;
+        cfg.save().expect("save");
+        let again = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
+        assert!(again.dark_screen && again.keep_awake);
+    }
+
     /// The kill switch's pause survives a restart while set; an old config.json — or a save with
     /// it off — has no such field, and a save leaves nothing beside the file.
     #[test]
@@ -1449,6 +1614,7 @@ mod tests {
         assert!(on_disk.contains(r#""paused": true"#), "{on_disk}");
         let mut again = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
         assert!(again.paused, "survives a restart");
+        assert!(again.pause_pass.is_empty(), "no list in the file: nobody");
         assert_eq!(again.name, "PC", "the rest as it was");
 
         again.paused = false;
@@ -1804,5 +1970,35 @@ mod tests {
         // Not written: the first build to run must not fix the level for every later one.
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("log_level"), "{on_disk}");
+    }
+
+    /// Whom a pause lets in is kept with it and goes with it; a list that does not read is nobody,
+    /// and the rest of the config — the pause above all — still loads.
+    #[test]
+    fn whom_a_pause_lets_in_is_kept_with_it() {
+        let dir = std::env::temp_dir().join(format!("afklink-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let path = dir.join("config.json");
+        let mut cfg = Config::load_or_create_at(path.clone()).expect("fresh");
+        let kid = crate::viewer_keys::KeyId::parse("YVhNhIO0oNUQ7QGNmdFedcd_rhVoZvM1gcz8RJ9fEcI")
+            .expect("a key id");
+        cfg.set_pause(true, [kid.clone()].into_iter().collect());
+        cfg.save().expect("saved");
+        let text = std::fs::read_to_string(&path).expect("written");
+        assert!(text.contains("pause_pass"), "{text}");
+        let again = Config::load_or_create_at(path.clone()).expect("reloads");
+        assert!(again.paused && again.pause_pass.contains(&kid));
+        for bad in [r#""nobody""#, r#"["short"]"#, "null", "7", r#"{"a":1}"#] {
+            let mut v: serde_json::Value = serde_json::from_str(&text).expect("json");
+            v["pause_pass"] = serde_json::from_str(bad).expect("json");
+            std::fs::write(&path, v.to_string()).expect("written");
+            let read = Config::load_or_create_at(path.clone()).expect("still loads");
+            assert!(read.paused && read.pause_pass.is_empty(), "{bad}");
+        }
+        cfg.set_pause(false, [kid].into_iter().collect());
+        cfg.save().expect("saved");
+        let text = std::fs::read_to_string(&path).expect("written");
+        assert!(!text.contains("pause"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

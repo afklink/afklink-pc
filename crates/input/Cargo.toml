@@ -45,6 +45,8 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+# The real guard on AFKLink's own windows, in the router's tests.
+afklink-core = { path = "../core", features = ["test-support"] }
 # The log-capture test: typed text must never reach the log.
 tracing-subscriber = { workspace = true }
 

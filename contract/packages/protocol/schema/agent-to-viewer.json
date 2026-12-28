@@ -105,6 +105,10 @@
             },
             "launching": {
               "type": "boolean"
+            },
+            "no_game": {
+              "type": "boolean",
+              "const": true
             }
           },
           "required": [
@@ -159,6 +163,13 @@
           "enum": [
             "behind",
             "elevated"
+          ]
+        },
+        "gave_up": {
+          "type": "string",
+          "enum": [
+            "starts",
+            "stuck"
           ]
         }
       },

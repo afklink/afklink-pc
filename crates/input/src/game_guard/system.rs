@@ -8,6 +8,7 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
+use afklink_core::person_at_pc;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
@@ -59,7 +60,7 @@ fn unassigned_input(flags: KEYBD_EVENT_FLAGS) -> INPUT {
 }
 
 /// The process that owns a window; 0 when it cannot be read (a window that is gone).
-fn window_pid(window: HWND) -> u32 {
+pub(crate) fn window_pid(window: HWND) -> u32 {
     let mut pid = 0u32;
     // SAFETY: any window handle may be asked about; a stale one answers 0.
     let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
@@ -68,6 +69,27 @@ fn window_pid(window: HWND) -> u32 {
     } else {
         pid
     }
+}
+
+/// The window at a pixel, and its top-level one.
+pub(crate) fn window_at(px: i32, py: i32) -> Result<WindowAt, String> {
+    // SAFETY: plain call with a point by value. The point is in physical pixels, like the cursor
+    // and the planner's targets: read so whatever the process's DPI awareness
+    // (`crate::physical`), on any monitor.
+    let window =
+        crate::physical::in_physical_pixels(|| unsafe { WindowFromPoint(POINT { x: px, y: py }) });
+    if window.0.is_null() {
+        return Err(format!("WindowFromPoint({px}, {py}): no window there"));
+    }
+    // SAFETY: plain call on a live (or stale: then null) handle.
+    let root = unsafe { GetAncestor(window, GA_ROOT) };
+    let root = if root.0.is_null() { window } else { root };
+    Ok(WindowAt {
+        hwnd: window.0 as usize,
+        pid: window_pid(window),
+        root: root.0 as usize,
+        root_pid: window_pid(root),
+    })
 }
 
 impl GuardHost for SystemGuard<'_> {
@@ -103,6 +125,7 @@ impl GuardHost for SystemGuard<'_> {
             unassigned_input(KEYEVENTF_KEYUP),
         ];
         let size = std::mem::size_of::<INPUT>() as i32;
+        let _ours = person_at_pc::sending(person_at_pc::Kind::Keys, None);
         // SAFETY: two well-formed keyboard inputs of the size given.
         let sent = unsafe { SendInput(&both, size) };
         if sent == 2 {
@@ -141,24 +164,7 @@ impl GuardHost for SystemGuard<'_> {
     }
 
     fn window_at(&mut self, px: i32, py: i32) -> Result<WindowAt, String> {
-        // SAFETY: plain call with a point by value. The point is in physical pixels, like the cursor
-        // and the planner's targets: read so whatever the process's DPI awareness
-        // (`crate::physical`), on any monitor.
-        let window = crate::physical::in_physical_pixels(|| unsafe {
-            WindowFromPoint(POINT { x: px, y: py })
-        });
-        if window.0.is_null() {
-            return Err(format!("WindowFromPoint({px}, {py}): no window there"));
-        }
-        // SAFETY: plain call on a live (or stale: then null) handle.
-        let root = unsafe { GetAncestor(window, GA_ROOT) };
-        let root = if root.0.is_null() { window } else { root };
-        Ok(WindowAt {
-            hwnd: window.0 as usize,
-            pid: window_pid(window),
-            root: root.0 as usize,
-            root_pid: window_pid(root),
-        })
+        window_at(px, py)
     }
 
     fn press_target(&mut self) -> Option<(i32, i32)> {

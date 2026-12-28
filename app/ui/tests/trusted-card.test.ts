@@ -12,7 +12,7 @@ import { translator } from "@afklink/i18n/pc";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { TrustedLayers } from "../src/components/TrustedDevices";
+import { MissingLine, TrustedLayers } from "../src/components/TrustedDevices";
 import { I18nProvider } from "../src/i18n";
 import type { TrustedDto } from "../src/tauri";
 
@@ -62,7 +62,8 @@ describe("the trusted devices card", () => {
       expect(html).toContain('role="switch"');
       // No divider: nothing stands between rows.
       expect(html).not.toMatch(/[\s"]border-t[\s"]/);
-      expect(html).not.toContain("Telegram");
+      // Telegram only in the note: no row for the account.
+      expect(html.replace(en("app.trustedAboutOn"), "")).not.toContain("Telegram");
     });
   }
 
@@ -72,6 +73,21 @@ describe("the trusted devices card", () => {
     expect(html).toContain(en("app.trustedAboutOn"));
     expect(html).toContain(en("app.trustedOnNeedOwnDevice"));
     expect(html).not.toContain('role="switch"');
+  });
+});
+
+describe("«Включить…?»: who will not connect", () => {
+  const line = (names: string[]) =>
+    renderToStaticMarkup(
+      createElement(I18nProvider, null, createElement(MissingLine, { names })),
+    ).replaceAll("&#x27;", "'");
+
+  test("one person, several, or no line at all", () => {
+    expect(line(["Vera"])).toContain(en("app.trustedOnMissingOne", { name: "Vera" }));
+    expect(line(["Vera", "Miron"])).toContain(
+      en("app.trustedOnMissingMany", { names: "Vera, Miron" }),
+    );
+    expect(line([])).toBe("");
   });
 });
 

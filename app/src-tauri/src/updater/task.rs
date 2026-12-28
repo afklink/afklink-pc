@@ -2636,7 +2636,7 @@ mod tests {
         let (mut u, _tx) = updater_in(fake, &normal(), &dir, "0.1.0");
         block_on(u.check(Why::Scheduled));
         assert_eq!(phase(&u), ready(Defer::Paused));
-        assert_eq!(u.io.states_since(0).last(), Some(&"later"));
+        assert_eq!(u.io.states_since(0).last(), Some(&"after_pause"));
         block_on(u.on_tick());
         block_on(u.on_request(Request::ApplyNow));
         assert!(u.io.applied().is_empty(), "nothing installed while paused");
@@ -2662,6 +2662,9 @@ mod tests {
             first_name: None,
             connected: false,
             connected_at: None,
+            owner_device: false,
+            device: None,
+            on_pause: false,
         });
         assert_eq!(last_moment_check(&s).map_err(|e| e.0), Err(Defer::Session));
         s.paused = true;
@@ -2683,7 +2686,7 @@ mod tests {
         let (mut u, _tx) = updater_in(fake, &normal(), &dir, "0.1.0");
         block_on(u.check(Why::Scheduled));
         assert_eq!(phase(&u), ready(Defer::Paused));
-        assert_eq!(u.io.states_since(0).last(), Some(&"later"));
+        assert_eq!(u.io.states_since(0).last(), Some(&"after_pause"));
         assert!(u.io.applied().is_empty());
         block_on(u.on_tick());
         assert_eq!(u.io.applied(), ["0.1.1"]);

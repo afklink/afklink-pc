@@ -496,6 +496,7 @@ fn a_session_that_failed_after_a_sleep_is_not_reported() {
     assert_eq!(
         SLEEP_EXPLAINS,
         [
+            AgentEvent::NO_FRAME,
             end_reason::ICE_TIMEOUT,
             end_reason::ICE_RESTART_FAILED,
             end_reason::PEER_ERROR
@@ -822,6 +823,146 @@ fn the_log_lets_reports_through_only_when_it_is_on() {
         "chosen off while RUST_LOG keeps it on"
     );
     assert!(!log_lets_auto(true, None, LogLevel::Off));
+}
+
+/// What the task does with a failure told before a session's end, then with the end.
+fn told_then_ended(auto: &mut Auto, detail: &str, reason: &str, log_on: bool) -> Option<Fire> {
+    let told = auto.session_told(SESSION, detail, at(HOUR, HOUR), NOW, log_on);
+    let ended = auto.session_ended(SESSION, reason, at(HOUR, HOUR), NOW, log_on);
+    assert_eq!(ended, None, "the end itself is never a second trigger");
+    told
+}
+
+#[test]
+fn a_key_refusal_opens_a_report() {
+    for code in [
+        "key_required",
+        "key_unknown",
+        "key_unconfirmed",
+        "admit_refused",
+        "proof_invalid",
+        "fingerprint_changed",
+        "key_list_damaged",
+    ] {
+        let mut auto = Auto::new(Limiter::default());
+        let fire = told_then_ended(&mut auto, code, code, true);
+        assert_eq!(fire, Some(Fire::Opened), "{code}");
+        let c = auto.take_due(DAY).expect("due");
+        assert_eq!(c.first.trigger, Trigger::SessionFailed);
+        assert_eq!(c.first.detail.as_deref(), Some(code));
+        assert_eq!(c.failed_session(), Some(SESSION));
+        assert!(c.merged.is_empty(), "{code}");
+    }
+}
+
+/// Nor any other refusal the agent tells: a pause, no binding.
+#[test]
+fn nonce_stale_and_key_revoked_do_not() {
+    for code in ["nonce_stale", "key_revoked", "paused_on_pc", "unbound"] {
+        let mut auto = Auto::new(Limiter::default());
+        assert_eq!(told_then_ended(&mut auto, code, code, true), None, "{code}");
+        assert!(auto.take_due(DAY).is_none(), "{code}");
+    }
+}
+
+/// The ends the switch makes come with no failure told (`afklink_core` tests that); their reason
+/// alone opens nothing.
+#[test]
+fn a_key_reason_of_an_end_alone_opens_nothing() {
+    for code in TOLD_FAILURES {
+        let mut auto = Auto::new(Limiter::default());
+        let ended = auto.session_ended(SESSION, code, at(0, 0), NOW, true);
+        assert_eq!(ended, None, "{code}");
+        assert!(auto.take_due(DAY).is_none(), "{code}");
+    }
+}
+
+#[test]
+fn a_session_without_a_frame_opens_a_report() {
+    for reason in [end_reason::local::SERVER_ENDED, end_reason::PEER_CLOSED] {
+        let mut auto = Auto::new(Limiter::default());
+        auto.session_started(SESSION, at(0, 0));
+        let fire = told_then_ended(&mut auto, AgentEvent::NO_FRAME, reason, true);
+        assert_eq!(fire, Some(Fire::Opened), "{reason}");
+        let c = auto.take_due(DAY).expect("due");
+        assert_eq!(c.first.detail.as_deref(), Some("no_frame"));
+        assert!(is_auto_detail(AgentEvent::NO_FRAME));
+        assert!(auto.sessions.is_empty(), "its end still forgets its start");
+    }
+}
+
+/// The agent's own events, as the task takes them: a failure told, then the end; an end alone.
+#[test]
+fn a_told_failure_reaches_the_report_through_the_agents_events() {
+    let (id, now) = (SESSION.to_string(), at(MIN, MIN));
+    let events = |detail: Option<&'static str>, reason: &str| {
+        let mut auto = Auto::new(Limiter::default());
+        let started = AgentEvent::SessionStarted {
+            session_id: id.clone(),
+            telegram_user_id: 1,
+        };
+        auto.agent_event(started, at(0, 0), NOW, true);
+        if let Some(detail) = detail {
+            let session_id = id.clone();
+            let failed = AgentEvent::SessionFailed { session_id, detail };
+            auto.agent_event(failed, now, NOW, true);
+        }
+        let ended = AgentEvent::SessionEnded {
+            session_id: id.clone(),
+            reason: reason.into(),
+        };
+        auto.agent_event(ended, now, NOW, true);
+        auto.take_due(DAY)
+    };
+    let c = events(Some(AgentEvent::NO_FRAME), "server_ended").expect("a report");
+    assert_eq!(c.first.detail.as_deref(), Some("no_frame"));
+    assert_eq!(c.failed_session(), Some(SESSION));
+    assert!(events(None, "server_ended").is_none());
+    let c = events(None, end_reason::ENCODER_ERROR).expect("a report");
+    assert_eq!(c.first.detail.as_deref(), Some("encoder_error"));
+}
+
+/// The page's goodbye came before the server's word: the failure is told after the end, and opens
+/// the same one report.
+#[test]
+fn a_failure_told_after_the_end_opens_a_report() {
+    let mut auto = Auto::new(Limiter::default());
+    auto.session_started(SESSION, at(0, 0));
+    let now = at(MIN, MIN);
+    let ended = auto.session_ended(SESSION, end_reason::PEER_CLOSED, now, NOW, true);
+    assert_eq!(ended, None);
+    let told = auto.session_told(SESSION, AgentEvent::NO_FRAME, now, NOW, true);
+    assert_eq!(told, Some(Fire::Opened));
+    let c = auto.take_due(DAY).expect("due");
+    assert_eq!(c.first.detail.as_deref(), Some("no_frame"));
+    assert_eq!(c.failed_session(), Some(SESSION));
+    assert!(c.merged.is_empty());
+}
+
+/// A PC that slept in the session: the page gave up on a sleeping PC. A refusal of a key is not a
+/// link's failure, whatever slept.
+#[test]
+fn no_frame_after_sleep_is_not_reported() {
+    let woke = at(2 * HOUR, 10 * MIN);
+    let mut auto = Auto::new(Limiter::default());
+    auto.session_started(SESSION, at(0, 0));
+    let told = auto.session_told(SESSION, AgentEvent::NO_FRAME, woke, NOW, true);
+    assert_eq!(told, None);
+    assert!(auto.take_due(DAY).is_none());
+    let told = auto.session_told(SESSION, "fingerprint_changed", woke, NOW, true);
+    assert_eq!(told, Some(Fire::Opened));
+}
+
+#[test]
+fn logs_off_records_nothing() {
+    for detail in TOLD_FAILURES {
+        let mut auto = Auto::new(Limiter::default());
+        let fire = told_then_ended(&mut auto, detail, end_reason::PEER_CLOSED, false);
+        assert_eq!(fire, Some(Fire::Ignored), "{detail}");
+        assert!(auto.take_due(DAY).is_none());
+        assert!(!auto.take_dirty());
+        assert_eq!(auto.limiter.record, LimiterRecord::default(), "not counted");
+    }
 }
 
 /// The log off: no trigger is recorded, and what waits is dropped, never sent.

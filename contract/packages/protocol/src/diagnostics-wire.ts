@@ -11,9 +11,11 @@
  * ## What a report is
  *
  * The person's own logs, sent to the developer because that person pressed «Отправить логи» on the
- * PC or «Отправить отчёт» in the viewer. The one exception is the agent's automatic report: after
- * a crash, an outage, a failed session or a hang it sends a short tail of its own log by itself,
- * held to the `agentAuto*` limits below and marked by `auto` in its metadata. The desktop app
+ * PC or «Отправить отчёт» in the viewer. Two exceptions, each marked by `auto`. The agent's automatic
+ * report: after a crash, an outage, a failed session or a hang it sends a short tail of its own log by
+ * itself, held to the `agentAuto*` limits below. The viewer's: after a connect attempt that failed with
+ * one of {@link VIEWER_AUTO_REPORT_CODES} it sends that attempt's lines, held to `viewerAuto*`, while
+ * `FEATURE_VIEWER_AUTO_REPORT` is on for the account. The desktop app
  * sends a zip (the last days of its log files, the installer and updater logs, build info and the
  * in-memory flight recorder); the Mini App sends the lines of its own per-session ring buffer.
  * Neither ever carries typed text or screen content: those are not in any log to begin with, and
@@ -33,6 +35,13 @@ export const DIAGNOSTICS_AGENT_PATH = "/api/diagnostics/agent";
 
 /** `POST` target for the Mini App's report. Authenticated like every other REST call (`tma`). */
 export const DIAGNOSTICS_VIEWER_PATH = "/api/diagnostics/viewer";
+
+/**
+ * `POST` target for the viewer's automatic report (`viewerAutoReportSchema`), `tma` as above. A path of
+ * its own: a server that does not know it answers 404 and never takes the report for a person's.
+ * `503 service_unavailable` while the feature is off for the account.
+ */
+export const DIAGNOSTICS_VIEWER_AUTO_PATH = "/api/diagnostics/viewer/auto";
 
 /**
  * Sizes and counts both ends hold to. The server refuses anything past them; a client that packs
@@ -83,6 +92,17 @@ export const DIAGNOSTICS_LIMITS = {
   agentAutoOutageMs: 60_000,
   /** The agent's own spacing between two automatic reports, whatever their triggers. */
   agentAutoMinGapMs: 15 * 60_000,
+  /* The viewer's automatic report. The page packs to these; the server refuses past them. */
+  /** Its body, as sent. */
+  viewerAutoBodyBytes: 48 * 1024,
+  /** Its lines, and the UTF-8 bytes of all their `msg` together. */
+  viewerAutoLines: 250,
+  viewerAutoLogBytes: 32 * 1024,
+  /** Stored automatic reports of one account in any `viewerAutoWindowMs`; the next one is refused. */
+  viewerAutoPerWindow: 4,
+  viewerAutoWindowMs: 24 * 60 * 60_000,
+  /** Automatic viewer reports the whole service takes in an hour. */
+  viewerAutoServicePerHour: 30,
 } as const;
 
 /**
@@ -98,6 +118,51 @@ export const DIAGNOSTICS_LIMITS = {
  */
 export const AGENT_AUTO_REPORT_TRIGGERS = ["crash", "offline", "session_failed", "stall"] as const;
 export type AgentAutoReportTrigger = (typeof AGENT_AUTO_REPORT_TRIGGERS)[number];
+
+/** Why the viewer sent a report by itself: `connect_failed` — a connect attempt settled as `fail`. */
+export const VIEWER_AUTO_REPORT_TRIGGERS = ["connect_failed"] as const;
+export type ViewerAutoReportTrigger = (typeof VIEWER_AUTO_REPORT_TRIGGERS)[number];
+
+/**
+ * The failure codes of a connect attempt (`connect_attempt.fail_code`) that send an automatic report.
+ * Any other code, one this build does not know included, sends nothing.
+ */
+export const VIEWER_AUTO_REPORT_CODES = [
+  // The page gave up.
+  "viewer_connect_timeout",
+  "viewer_start_failed",
+  "viewer_media_stalled",
+  "viewer_agent_unresponsive",
+  "viewer_pipeline_stalled",
+  "viewer_render_stalled",
+  "ice_failed",
+  "chunk_network",
+  "chunk_gone",
+  "chunk_failed",
+  "chunk_timeout",
+  // The link.
+  "agent_disconnected",
+  "no_session_request",
+  "peer_closed",
+  "peer_error",
+  "ice_timeout",
+  "ice_restart_failed",
+  "unknown_session",
+  // A key fault the person cannot clear.
+  "nonce_stale",
+  "proof_invalid",
+  "fingerprint_changed",
+  "key_list_damaged",
+  // The server.
+  "internal",
+  "bad_message",
+] as const;
+export type ViewerAutoReportCode = (typeof VIEWER_AUTO_REPORT_CODES)[number];
+
+/** Whether a connect attempt that failed with `code` sends an automatic report. */
+export function isViewerAutoReportCode(code: unknown): code is ViewerAutoReportCode {
+  return typeof code === "string" && (VIEWER_AUTO_REPORT_CODES as readonly string[]).includes(code);
+}
 
 /** Levels of a viewer line, most severe first. The Mini App's console levels, `log` as `info`. */
 export const VIEWER_LOG_LEVELS = ["error", "warn", "info", "debug"] as const;

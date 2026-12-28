@@ -12,6 +12,7 @@ pub mod mdns;
 mod paths;
 pub mod peer_signal;
 mod playout;
+mod relay;
 pub mod shaper;
 pub mod signaling;
 mod socket;
@@ -30,9 +31,10 @@ pub use peer_signal::{
 };
 pub use shaper::{LinkProfile, LinkShaper};
 pub use signaling::{
-    connect, connect_with, ConnectFailed, ConnectFailure, ConnectStage, EndCause, GoodbyeHandle,
-    GoodbyeResult, GoodbyeTicket, HandshakeRefused, HandshakeSilent, HelloInfo, LinkEnd,
-    LinkHealth, Signaling, SignalingConfig, Signer,
+    connect, connect_with, reachable, ConnectFailed, ConnectFailure, ConnectStage, EndCause,
+    GoodbyeHandle, GoodbyeResult, GoodbyeTicket, HandshakeBroken, HandshakeRefused,
+    HandshakeSilent, HelloInfo, LastFailed, LinkEnd, LinkHealth, Signaling, SignalingConfig,
+    Signer,
 };
 pub use socket_bytes::SocketBytes;
 /// The str0m this crate is built on, for tests in other crates that hold the agent's DTLS to it
@@ -43,6 +45,6 @@ pub use str0m;
 pub use stun::stun_servers;
 pub use webrtc::{
     spawn_peer, spawn_peer_with, CloseCause, CloseSignal, KeyframeAsk, MediaSample, Peer,
-    PeerCloser, PeerControl, PeerEnd, PeerEvent, PeerPath, PeerPathCell, ViewerPlayout, ICE_GRACE,
-    QUEUE_HARD_LIMIT_MS, QUEUE_RESUME_MS,
+    PeerCloser, PeerControl, PeerEnd, PeerEvent, PeerPath, PeerPathCell, ViewerPlayout, WayHint,
+    ICE_GRACE, QUEUE_HARD_LIMIT_MS, QUEUE_RESUME_MS,
 };

@@ -15,12 +15,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use afklink_protocol::metrics::{
-    ended_detail, is_end_detail_code, AgentEvent, AgentEventKind, AgentExitKind, CaptureMode,
-    DriverInstallOutcome, DriverState, InputPath, PcSettingKey, PeerStage, PreviousRecord,
-    QualityProfileSource, SessionEpisodeKind, UpdateOutcome, CANDIDATE_KINDS, COUNT_MAX,
-    DRIVER_CODE_MAX, DRIVER_CODE_MIN, DTLS_VERDICTS, ENCODE_MS_P95_MAX, END_DETAIL_CODE_MAX,
-    EPOCH_MS_MAX, QUALITY_PROFILE_LABEL_MAX, RELAY_TRANSPORTS, SESSION_MS_MAX, SESSION_SECONDS_MAX,
-    SHORT_ID_MAX, SUMMARY_EPISODES_MAX, UPTIME_SECONDS_MAX,
+    ended_detail, is_end_detail_code, AgentEvent, AgentEventKind, AgentExitKind,
+    AgentSessionSummary, CaptureMode, DriverInstallOutcome, DriverState, GameLine, GameLineAct,
+    InputPath, LayoutFollowCounts, PairingPanelCode, PairingPanelEnd, PauseSource, PcSettingKey,
+    PeerStage, PreviousRecord, QualityProfileSource, SessionEpisodeKind, UpdateOutcome,
+    CANDIDATE_KINDS, COUNT_MAX, DRIVER_CODE_MAX, DRIVER_CODE_MIN, DTLS_VERDICTS, ENCODE_MS_P95_MAX,
+    END_DETAIL_CODE_MAX, EPOCH_MS_MAX, QUALITY_PROFILE_LABEL_MAX, RELAY_TRANSPORTS, SESSION_MS_MAX,
+    SESSION_SECONDS_MAX, SHORT_ID_MAX, SUMMARY_EPISODES_MAX, UPTIME_SECONDS_MAX,
 };
 use afklink_protocol::AgentToServer;
 use serde_json::Value;
@@ -134,7 +135,7 @@ fn the_hello_fields_are_the_contracts() {
 }
 
 /// `agent_hello.hw` (the invite-only beta): optional; `hash`, `vm` and `parts` all required inside
-/// it; the hash's pattern the one `afklink_protocol::hw::is_hw_hash` mirrors; `parts` 1 to
+/// it, `part_hashes` and each hash in it not; the hash's pattern the one `afklink_protocol::hw::is_hw_hash` mirrors; `parts` 1 to
 /// `AGENT_HW_PARTS` (an agent that read nothing sends no `hw`).
 #[test]
 fn the_hello_fingerprint_is_the_contracts() {
@@ -166,7 +167,11 @@ fn the_hello_fingerprint_is_the_contracts() {
         .map(String::as_str)
         .collect();
     fields.sort_unstable();
-    assert_eq!(fields, ["hash", "parts", "vm"], "nothing more in hw");
+    assert_eq!(
+        fields,
+        ["hash", "part_hashes", "parts", "vm"],
+        "nothing more in hw"
+    );
     let props = &hw["properties"];
     assert_eq!(
         props["hash"]["pattern"],
@@ -176,6 +181,17 @@ fn the_hello_fingerprint_is_the_contracts() {
     assert_eq!(props["parts"]["type"], "integer");
     assert_eq!(props["parts"]["minimum"], 1);
     assert_eq!(props["parts"]["maximum"], AGENT_HW_PARTS);
+    let part_hashes = &props["part_hashes"];
+    assert!(part_hashes.get("required").is_none(), "each is optional");
+    let by_part = part_hashes["properties"]
+        .as_object()
+        .expect("part_hashes.properties");
+    let mut names: Vec<&str> = by_part.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["disk_serial", "machine_guid", "smbios_uuid"]);
+    for (name, hash) in by_part {
+        assert_eq!(hash["pattern"], props["hash"]["pattern"], "{name}");
+    }
     // The mirror against the golden sample's hash.
     let sample: Value = serde_json::from_str(&read(&[
         "fixtures",
@@ -329,6 +345,27 @@ fn the_summary_bounds_are_the_contracts() {
     ] {
         assert_eq!(summary[count]["maximum"], COUNT_MAX, "{count}");
     }
+    let layout = summary["layout_follow"]["properties"]
+        .as_object()
+        .expect("layout_follow's fields");
+    assert_eq!(layout.len(), 5);
+    for (name, field) in layout {
+        assert_eq!(field["maximum"], COUNT_MAX, "{name}");
+    }
+    for bad in 0..5 {
+        let n = |i| if i == bad { COUNT_MAX + 1 } else { COUNT_MAX };
+        let refused = AgentSessionSummary {
+            layout_follow: Some(LayoutFollowCounts {
+                by_request: n(0),
+                by_hotkey: n(1),
+                no_layout: n(2),
+                not_switched: n(3),
+                dropped: n(4),
+            }),
+            ..AgentSessionSummary::default()
+        };
+        assert!(refused.check().is_err(), "{bad}");
+    }
     let paths: Vec<String> = InputPath::ALL.iter().map(|p| p.as_str().into()).collect();
     assert_eq!(schema_enum(&summary["input_path"]), paths);
     let modes: Vec<String> = CaptureMode::ALL.iter().map(|m| m.as_str().into()).collect();
@@ -364,9 +401,12 @@ fn the_summary_bounds_are_the_contracts() {
         .map(|m| m.as_str().into())
         .collect();
     assert_eq!(schema_enum(&summary["key_mode"]), key_modes);
+    use afklink_protocol::metrics::PcRelayWay::{Tcp, Tls, Udp};
+    let ways = [Udp, Tcp, Tls].map(|way| serde_json::json!(way));
+    assert_eq!(summary["pc_relay"]["enum"], serde_json::json!(ways));
     let fields = summary.as_object().expect("the summary's properties").len();
     assert_eq!(
-        fields, 19,
+        fields, 24,
         "the summary grew a field: mirror it in AgentSessionSummary"
     );
 
@@ -407,6 +447,12 @@ fn the_agent_event_shapes_are_the_contracts() {
         .map(|o| o.as_str().into())
         .collect();
     assert_eq!(ts_list(&metrics, "UPDATE_OUTCOMES"), updates);
+    let pauses: Vec<String> = PauseSource::ALL.iter().map(|s| s.as_str().into()).collect();
+    assert_eq!(ts_list(&metrics, "PAUSE_SOURCES"), pauses);
+    let lines: Vec<String> = GameLine::ALL.iter().map(|l| l.as_str().into()).collect();
+    assert_eq!(ts_list(&metrics, "GAME_LINES"), lines);
+    let acts: Vec<String> = GameLineAct::ALL.iter().map(|a| a.as_str().into()).collect();
+    assert_eq!(ts_list(&metrics, "GAME_LINE_ACTS"), acts);
     let installs: Vec<String> = DriverInstallOutcome::ALL
         .iter()
         .map(|o| o.as_str().into())
@@ -435,6 +481,27 @@ fn the_agent_event_shapes_are_the_contracts() {
     let value = setting["properties"]["value"].to_string();
     assert!(value.contains("boolean"), "{value}");
     assert!(value.contains(&short.replace('\\', "\\\\")), "{value}");
+    let panel = event_schema("pairing_panel_closed");
+    let p = &panel["properties"];
+    let ends = PairingPanelEnd::ALL.map(|e| e.as_str().to_string());
+    assert_eq!(ts_list(&metrics, "PAIRING_PANEL_ENDS"), ends);
+    assert_eq!(schema_enum(&p["end"]), ends);
+    let codes = PairingPanelCode::ALL.map(|c| c.as_str().to_string());
+    assert_eq!(ts_list(&metrics, "PAIRING_PANEL_CODES"), codes);
+    assert_eq!(schema_enum(&p["code"]), codes);
+    for end in PairingPanelEnd::ALL {
+        for code in PairingPanelCode::ALL {
+            let event = AgentEventKind::PairingPanelClosed { end, code };
+            let wire = serde_json::to_value(AgentEvent { at: 1, event }).unwrap();
+            assert_eq!(
+                wire,
+                serde_json::json!({
+                    "at": 1, "kind": "pairing_panel_closed",
+                    "end": end.as_str(), "code": code.as_str(),
+                })
+            );
+        }
+    }
     let started = event_schema("agent_started");
     for field in [
         "boot_id",

@@ -1,0 +1,7 @@
+{
+  "type": "agent_event",
+  "kind": "pairing_panel_closed",
+  "at": 1789600500000,
+  "end": "redeemed",
+  "code": "withheld"
+}

@@ -28,6 +28,7 @@ use afklink_protocol::metrics::{
 use afklink_protocol::InputMessage;
 use afklink_transport::SocketBytes;
 
+use crate::display_power::SessionDisplay;
 use crate::sync::lock;
 use crate::traits::{DriverPresence, InputReach};
 
@@ -432,6 +433,9 @@ struct State {
     driver_open: bool,
     driver_missing: bool,
     reach_episodes: Option<u64>,
+    layout: Option<m::LayoutFollowCounts>,
+    /// As the last report found it.
+    display: SessionDisplay,
 }
 
 /// One session's summary. Shared by the control task (rung time, episodes, freeze), the heartbeat
@@ -450,9 +454,12 @@ struct State {
 /// | `encode_ms_p95`             | the time inside `encode()` the encode loop adds to `encode_ms`      |
 /// | `input`                     | the `input` line's counts by kind (no wheel, no `ra`/`combo`)       |
 /// | `input_path`, `driver`, `input_blocked_n` | the heartbeat's reading of the injector (`heartbeat changed`: `driver`, `input_blocked`) |
+/// | `layout_follow`             | the same reading: its counts, less those at the session's start      |
 /// | `capture_mode`              | the session's capture mode (`capture mode at session start`, `game-only setting changed`) |
 /// | `dropped_rate`              | `dropped_rate` on `pipeline`                                        |
 /// | `bytes_socket`, `bytes_relay` | the peer loop's sends the socket took ([`SocketBytes`])           |
+/// | `pc_relay` | the PC's own relay, once a video packet left by it ([`SocketBytes::pc_relay`])            |
+/// | `display_off_at_connect`, `display_wake_ms`, `dark_s` | the thread of the PC's display ([`SessionDisplay`]) |
 ///
 /// Episodes: at most [`SUMMARY_EPISODES_MAX`](m::SUMMARY_EPISODES_MAX), in the order they began;
 /// past it each is counted in `episodes_dropped` (logged once). `at_ms` is from the session's
@@ -475,6 +482,8 @@ pub struct SessionSummary {
     /// The injector's blocked-input episodes at the session's start: `input_blocked_n` counts from
     /// here (`crate::input_reach`, the same baseline the session's end diffs against).
     reach_start_episodes: u64,
+    /// The injector's layout counts at the session's start, for `layout_follow`.
+    layout_start: Option<m::LayoutFollowCounts>,
     /// The quality profile the session runs on (`"<id>.v<v>"`) and where it came from: fixed at the
     /// session's start ([`Self::with_quality_profile`]), so read without the lock.
     quality_profile: Option<(String, m::QualityProfileSource)>,
@@ -502,6 +511,7 @@ impl SessionSummary {
             socket,
             capture,
             reach_start_episodes: reach_start.episodes,
+            layout_start: reach_start.layout,
             quality_profile: None,
             key: None,
             state: Mutex::new(State::default()),
@@ -782,6 +792,13 @@ impl SessionSummary {
             DriverPresence::Unknown => {}
         }
         s.reach_episodes = Some(reach.episodes);
+        // Kept past the last session's end, which starts the injector's counts afresh.
+        s.layout = reach.layout.or(s.layout);
+    }
+
+    /// The PC's display over the session so far (`crate::display_power`).
+    pub fn note_display(&self, display: SessionDisplay) {
+        lock(&self.state).display = display;
     }
 
     /// The summary as of `now`, from this session's state and its counters.
@@ -833,6 +850,9 @@ impl SessionSummary {
             input_blocked_n: s
                 .reach_episodes
                 .map(|n| n.saturating_sub(self.reach_start_episodes)),
+            layout_follow: s
+                .layout
+                .map(|l| l.since(self.layout_start.unwrap_or_default())),
             capture_mode: self.capture.as_ref().map(|c| {
                 if c.is_game() {
                     CaptureMode::GameOnly
@@ -844,6 +864,7 @@ impl SessionSummary {
             dropped_rate: Some(counters.frames_dropped_rate.load(Ordering::Relaxed)),
             bytes_socket: self.socket.as_ref().map(|b| b.total()),
             bytes_relay: self.socket.as_ref().map(|b| b.relay()),
+            pc_relay: self.socket.as_ref().and_then(|b| b.pc_relay()),
             quality_profile: self.quality_profile.as_ref().map(|(l, _)| l.clone()),
             quality_profile_source: self.quality_profile.as_ref().map(|(_, s)| *s),
             // Device keys (spec §11.1): the verdict its admission decided.
@@ -851,6 +872,12 @@ impl SessionSummary {
             key_detail: self.key.and_then(|k| k.detail).map(str::to_string),
             key_admit: self.key.and_then(|k| k.admit).map(str::to_string),
             key_mode: self.key.map(|k| k.mode),
+            display_off_at_connect: s.display.off_at_connect,
+            display_wake_ms: s.display.wake.map(|d| {
+                u64::try_from(d.as_millis())
+                    .map_or(m::SESSION_MS_MAX, |ms| ms.min(m::SESSION_MS_MAX))
+            }),
+            dark_s: (!s.display.dark.is_zero()).then(|| seconds(s.display.dark.as_millis() as u64)),
         }
     }
 
@@ -1359,10 +1386,22 @@ mod tests {
         let socket = Arc::new(SocketBytes::default());
         socket.note(3_550_000, false);
         socket.note(2_100_000, true);
+        socket.picture_by_pc_relay(m::PcRelayWay::Tls);
         let capture = Arc::new(crate::game::CaptureModeCell::new(
             crate::game::CaptureMode::GameWindow { binding: None },
         ));
-        let s = SessionSummary::new("s1", t0, Some(socket), Some(capture), InputReach::default())
+        // The PC's layout: what was counted before this session is not its own.
+        let counted = |by_request| InputReach {
+            layout: Some(m::LayoutFollowCounts {
+                by_request,
+                by_hotkey: 2 * u64::from(by_request > 1),
+                no_layout: u64::from(by_request > 1),
+                not_switched: 3 * u64::from(by_request > 1),
+                dropped: 0,
+            }),
+            ..InputReach::default()
+        };
+        let s = SessionSummary::new("s1", t0, Some(socket), Some(capture), counted(1))
             .with_quality_profile("default.v1", m::QualityProfileSource::Server)
             .with_key_verdict(Some(KeyVerdict {
                 verdict: "admit_refused",
@@ -1429,7 +1468,12 @@ mod tests {
         );
         s.note_reach(&InputReach {
             driver: DriverPresence::Open,
-            ..InputReach::default()
+            ..counted(7)
+        });
+        s.note_display(SessionDisplay {
+            off_at_connect: Some(true),
+            wake: Some(Duration::from_millis(840)),
+            dark: Duration::from_millis(12_480),
         });
         let counters = SessionCounters::default();
         for us in [6_000, 8_000, 9_500, 14_200] {
@@ -1466,17 +1510,24 @@ mod tests {
                 "input": { "abs": 1, "rel": 0, "buttons": 0, "keys": 0, "text": 3 },
                 "input_path": "hid",
                 "input_blocked_n": 0,
+                "layout_follow": {
+                    "by_request": 6, "by_hotkey": 2, "no_layout": 1, "not_switched": 3, "dropped": 0
+                },
                 "capture_mode": "game_only",
                 "driver": "installed",
                 "dropped_rate": 1_328,
                 "bytes_socket": 5_650_000,
                 "bytes_relay": 2_100_000,
+                "pc_relay": "tls",
                 "quality_profile": "default.v1",
                 "quality_profile_source": "server",
                 "key_verdict": "admit_refused",
                 "key_detail": "endorse_signer_revoked",
                 "key_admit": "endorse",
                 "key_mode": "observe",
+                "display_off_at_connect": true,
+                "display_wake_ms": 840,
+                "dark_s": 12.5,
             })
         );
         assert!(

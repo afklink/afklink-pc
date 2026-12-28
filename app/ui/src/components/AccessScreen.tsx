@@ -7,9 +7,12 @@ import {
   alsoIn,
   cardsOf,
   leaveOffered,
+  onlyThroughParties,
   partyCards,
+  type RevokeKey,
+  revokeKey,
   revokeNotes,
-  revokeStaysLine,
+  revokeStays,
 } from "../lib/party";
 import { cn } from "../lib/utils";
 import {
@@ -21,6 +24,7 @@ import {
   type OwnerRequestDto,
   type OwnerRequestOutcome,
   type SessionDto,
+  type StatusDto,
   type TrustedAttemptDto,
   type TrustedDeviceDto,
   type TrustedDto,
@@ -29,10 +33,12 @@ import {
   unbind,
 } from "../tauri";
 import { formatCountdown, useCountdown } from "../useAgentStatus";
+import { AccessReset } from "./AccessReset";
 import { PartyCard } from "./PartyCard";
 import {
   type AttemptNote,
   devicesOf,
+  leaveNamed,
   PersonAttempts,
   PersonDevices,
   personOf,
@@ -63,6 +69,10 @@ interface Person {
   held: boolean;
   /** The role on this PC; null when the server sends none (older than roles) or for no binding. */
   role: BindingRole | null;
+  /** `party`: a guest here only through parties (`BindingDto.via`). */
+  via?: BindingDto["via"];
+  /** The parties that keep the person a guest here (`BindingDto.parties`). */
+  parties?: string[] | undefined;
   /** The PC's request to the owner on this row: in flight, or how it just ended. */
   request: OwnerRequestDto | null;
   /**
@@ -85,10 +95,10 @@ interface Person {
   /** «также в пати "…"» after the devices' count: the other parties that hold them here. */
   also?: string;
   /**
-   * Under «Отвязать?» of a list's row whom a party of this PC also holds here: they stay a guest
-   * through it (`revokeStaysLine`).
+   * Over «Убрать доступ?»'s buttons on a list's row whom a party also holds here: what goes and
+   * what stays (`revokeStays`).
    */
-  stays?: string;
+  stays?: readonly string[];
   /**
    * The row under a party's card, of a person bound through parties alone: their devices and
    * those buttons, and «Удалить все устройства»; with no device yet, a plain row. The binding's own
@@ -114,9 +124,10 @@ type BarePerson = Omit<Person, "attempts" | "keysOwner">;
  * A row opens on a press, with what can be done from it — the journal's pattern for a row with
  * actions: one tint from the row's top to under its buttons, two buttons of
  * one kind (secondary, one height, an icon on the left), each the whole line where both do not fit.
- * A guest's row: «Сделать владельцем» and «Отвязать» (in red); the owner's, and every row on a server
- * older than roles: «Отвязать» alone. «Отвязать» asks first, on the same line (`RevokeConfirm`, which
- * the journal's entries use too); on the owner the question says it needs the owner's confirmation.
+ * A guest's row: «Сделать владельцем» and, in red, «Убрать доступ» (`revokeKey`) — not on a guest
+ * only through parties (`onlyThroughParties`); the owner's, and every row on a server older than
+ * roles: «Отвязать» alone. It asks first, on the same line (`RevokeConfirm`, which the journal's
+ * entries use too); on the owner the question says it needs the owner's confirmation.
  *
  * What the PC asks the owner — «Сделать владельцем», «Отвязать» on the owner — waits for the owner in
  * Telegram (Rust, `afklink_core::owner_request`); once the server has asked him (`owner_asked`) its
@@ -156,6 +167,7 @@ export function AccessScreen({
   heldPair,
   ownerRequestBusy,
   trusted = null,
+  status,
   onTrustedChanged,
   onChanged,
   onShowCode,
@@ -171,6 +183,8 @@ export function AccessScreen({
    * person's devices. Null — an agent that keeps no list — is today's screen, unchanged.
    */
   trusted?: TrustedDto | null;
+  /** What «Сбросить доступ к этому ПК» reads of the status. */
+  status: StatusDto;
   /** Re-read the trusted devices after a change from here. */
   onTrustedChanged?: () => void;
   /** Re-read the status now, after a revoke or a request, rather than at the next poll. */
@@ -204,14 +218,9 @@ export function AccessScreen({
     .filter((p) => (under.get(p.id) ?? []).length === 0)
     .map((p) => {
       const also = alsoIn(t, cards, null, p.id);
-      const parties = bindings.find((b) => b.telegram_user_id === p.id)?.parties;
-      const stays = revokeStaysLine(
-        t,
-        cards.map((c) => c.party),
-        parties,
-        p.name,
-      );
-      return { ...p, ...(also ? { also } : {}), ...(stays === null ? {} : { stays }) };
+      const binding = bindings.find((b) => b.telegram_user_id === p.id) ?? null;
+      const stays = revokeStays(t, trusted, binding, p.name);
+      return { ...p, ...(also ? { also } : {}), stays };
     });
   useRequestLog(everyone);
   useWatchLog(everyone);
@@ -224,8 +233,12 @@ export function AccessScreen({
     {
       names: new Map(everyone.map((p) => [p.id, p.name])),
       bound: everyone.filter((p) => p.bound).map((p) => p.id),
-      // A person under the party cards only has no «Отвязать» (`partyRow`): no line names it.
-      unbinds: people.filter(unbindShown).map((p) => p.id),
+      // The button closes the PC to nobody a party holds here, and a person under the party cards
+      // only has none (`partyRow`): no line names it.
+      unbinds: new Map(
+        people.filter((p) => unbindShown(p) && !p.parties?.length).map((p) => [p.id, revokeKey(p)]),
+      ),
+      bindings,
       owners: everyone.filter((p) => p.bound && p.role === "owner").map((p) => p.id),
     },
     trustChanged,
@@ -280,7 +293,8 @@ export function AccessScreen({
         key={key}
         person={p}
         open={open === key}
-        confirming={confirming === key}
+        // Personal access that ended while the question was open leaves nothing to ask.
+        confirming={confirming === key && !onlyThroughParties(p)}
         ownerRequestBusy={ownerRequestBusy}
         onToggle={() => toggle(key, p)}
         onRevoke={() => setConfirming(key)}
@@ -348,7 +362,7 @@ export function AccessScreen({
           card={card}
           mode={mode}
           locked={!leaveOffered(trusted)}
-          named={cards.length > 1}
+          named={leaveNamed(trusted)}
           open={openParties.has(card.party.party_id)}
           onToggle={() => toggleParty(card.party.party_id)}
           onLeave={() => questions.askLeaveParty(card.party.party_id, card.party.party)}
@@ -375,6 +389,9 @@ export function AccessScreen({
           {t("app.showCode")}
         </Button>
       </div>
+      {status.access_reset === "busy" || everyone.some((p) => p.bound || p.devices?.length) ? (
+        <AccessReset status={status} trusted={trusted} onChanged={onChanged} />
+      ) : null}
       {questions.dialog}
     </div>
   );
@@ -560,12 +577,13 @@ function PersonRow({
           ) : confirming ? (
             <RevokeConfirm
               telegramUserId={p.id}
+              label={revokeKey(p)}
               owner={owner}
-              stays={p.stays ?? null}
+              stays={p.stays ?? []}
               onCancel={onCancelRevoke}
               onRevoked={onRevoked}
             />
-          ) : unbindShown(p) ? (
+          ) : actionsShown(p) ? (
             <RowActions
               person={p}
               ownerRequestBusy={ownerRequestBusy}
@@ -645,23 +663,27 @@ function RowTrust({
 
 /** What decides a row's buttons. */
 type RowFacts = Pick<Person, "bound" | "noAccess" | "held" | "request"> &
-  Partial<Pick<Person, "partyRow" | "devices" | "attempts">>;
+  Partial<Pick<Person, "partyRow" | "devices" | "attempts" | "via" | "role">>;
 
 /**
  * Whether a row opens. Nothing to do from a row without a binding — but the newcomer's, while the
  * owner is asked («Отменить запрос»), and one whose devices are still in the trusted list; nor
- * from a party member's row with no device here yet (`bareMember`).
+ * from a party member's row with no device here yet (`bareMember`), under a card or in the list.
  */
-function opens(p: RowFacts): boolean {
+export function opens(p: RowFacts): boolean {
   return (p.bound && !bareMember(p)) || p.noAccess || (p.held && ownerAsked(p.request));
 }
 
 /**
  * A party member's row under a card with no device here yet: a plain row, no device line, nothing
- * to open (the leader's grant brings their devices; attempts of theirs still open it).
+ * to open (the leader's grant brings their devices; attempts of theirs still open it). The same in
+ * the list for a guest only through parties whom nothing can be done with: no «Сделать владельцем»
+ * and no request to take back.
  */
 function bareMember(p: RowFacts): boolean {
-  return p.partyRow === true && (p.devices?.length ?? 0) === 0 && (p.attempts?.length ?? 0) === 0;
+  const idle = onlyThroughParties(p) && p.role !== "guest" && !ownerAsked(p.request);
+  if (p.partyRow !== true && !idle) return false;
+  return (p.devices?.length ?? 0) === 0 && (p.attempts?.length ?? 0) === 0;
 }
 
 /** Devices in the trusted list and no binding: nothing to revoke, the devices only. */
@@ -670,14 +692,22 @@ function keysOnly(p: RowFacts): boolean {
 }
 
 /**
- * Whether the person's open row draws «Отвязать» (`RowActions`): a row that opens, with a binding to
- * revoke, and no request put to the owner on it (that row has «Отменить запрос» in its place). The
- * one reading for the row and for «Удалить из доверенных?», whose line `app.trustedUntrustCutOff`
- * names this button (`TrustedPeopleView.unbinds`, `untrustLines`). The row's own inline «Отвязать?»
- * (`confirming`) needs no case: it hides the devices, so that question cannot open beside it.
+ * Whether the person's open row draws the binding's buttons (`RowActions`): a row that opens, with a
+ * binding, and no request put to the owner on it (that row has «Отменить запрос» in their place).
+ */
+function actionsShown(p: RowFacts): boolean {
+  return opens(p) && !keysOnly(p) && !ownerAsked(p.request);
+}
+
+/**
+ * Whether «Отвязать» or «Убрать доступ» (`revokeKey`) is among them: not on a guest only through
+ * parties (`onlyThroughParties`). The one reading for the row and for «Удалить из доверенных?»,
+ * whose line `app.trustedUntrustCutOff*` names this button (`TrustedPeopleView.unbinds`,
+ * `untrustLines`). The row's own inline «Отвязать?» (`confirming`) needs no case: it hides the
+ * devices, so that question cannot open beside it.
  */
 export function unbindShown(p: RowFacts): boolean {
-  return opens(p) && !keysOnly(p) && !ownerAsked(p.request);
+  return actionsShown(p) && !onlyThroughParties(p);
 }
 
 /** Attempts and no device in the list: «Удалить попытки» rather than «Удалить все устройства». */
@@ -708,6 +738,39 @@ function RemovePersonButton({ locked, onPress }: { locked: boolean; onPress: () 
 }
 
 /**
+ * A person's name with what tells them apart under it, and «Владелец» at the end of the owner's
+ * line; «Кто видит весь экран» names its people with it too.
+ */
+export function PersonName({
+  name,
+  handle,
+  tag,
+  owner,
+}: {
+  name: string;
+  handle: string | undefined;
+  tag?: string | undefined;
+  owner: boolean;
+}) {
+  const t = useT();
+  return (
+    <>
+      <span className="block min-w-0 flex-1">
+        <span className="block truncate text-body font-medium text-ink" title={name}>
+          {name}
+        </span>
+        {handle || tag ? (
+          <span className="block truncate text-hint text-faint" title={handle}>
+            {[handle, tag].filter(Boolean).join(" · ")}
+          </span>
+        ) : null}
+      </span>
+      {owner ? <span className="shrink-0 text-hint text-muted">{t("role.owner")}</span> : null}
+    </>
+  );
+}
+
+/**
  * A row's lines: the dot, the name and the @handle under it (the #id without one), «Владелец» at
  * the end of the owner's row, and the request's line under them while there is one.
  */
@@ -717,19 +780,7 @@ function PersonLines({ person: p, mode }: { person: Person; mode: boolean }) {
     <>
       <span className="flex min-h-8 items-center gap-3">
         <WatchDot watch={p.watch} />
-        <span className="block min-w-0 flex-1">
-          <span className="block truncate text-body font-medium text-ink" title={p.name}>
-            {p.name}
-          </span>
-          {p.handle || p.tag ? (
-            <span className="block truncate text-hint text-faint" title={p.handle}>
-              {[p.handle, p.tag].filter(Boolean).join(" · ")}
-            </span>
-          ) : null}
-        </span>
-        {p.role === "owner" ? (
-          <span className="shrink-0 text-hint text-muted">{t("role.owner")}</span>
-        ) : null}
+        <PersonName name={p.name} handle={p.handle} tag={p.tag} owner={p.role === "owner"} />
       </span>
       {p.request ? <RequestLine request={p.request} className="mt-0.5 pl-5" /> : null}
       {keysOnly(p) ? (
@@ -750,9 +801,10 @@ function PersonLines({ person: p, mode }: { person: Person; mode: boolean }) {
 
 /**
  * An open row's pair: «Сделать владельцем» on a guest (only where the server speaks roles) and
- * «Отвязать» on everyone. While a request to the owner is in flight on this PC — on another row, or
- * on this one before the server has answered it (`asked`) — the owner-level ones — «Сделать
- * владельцем», «Отвязать» on the owner — stay in place, disabled.
+ * «Отвязать» — «Убрать доступ» on a guest (`revokeKey`), nothing on one only through parties
+ * (`unbindShown`). While a request to the owner is in flight on this PC — on another row, or on this
+ * one before the server has answered it (`asked`) — the owner-level ones — «Сделать владельцем»,
+ * «Отвязать» on the owner — stay in place, disabled.
  */
 function RowActions({
   person: p,
@@ -781,9 +833,10 @@ function RowActions({
   const revoke: Face = {
     key: "revoke",
     icon: <Unlink aria-hidden="true" />,
-    label: t("app.revokeAccess"),
+    label: t(revokeKey(p)),
   };
-  const faces = canMakeOwner ? [make, revoke] : [revoke];
+  const canRevoke = unbindShown(p);
+  const faces = [...(canMakeOwner ? [make] : []), ...(canRevoke ? [revoke] : [])];
   return (
     <div className="flex flex-wrap gap-2">
       {canMakeOwner ? (
@@ -797,16 +850,18 @@ function RowActions({
           <PairFace face={make} pair={faces} />
         </MakeOwnerButton>
       ) : null}
-      <Button
-        size="sm"
-        variant="danger"
-        className={ACTION}
-        // The owner's «Отвязать» is a request to the owner too: one at a time.
-        aria-disabled={(owner && held) || undefined}
-        onClick={onRevoke}
-      >
-        <PairFace face={revoke} pair={faces} />
-      </Button>
+      {canRevoke ? (
+        <Button
+          size="sm"
+          variant="danger"
+          className={ACTION}
+          // The owner's «Отвязать» is a request to the owner too: one at a time.
+          aria-disabled={(owner && held) || undefined}
+          onClick={onRevoke}
+        >
+          <PairFace face={revoke} pair={faces} />
+        </Button>
+      ) : null}
     </div>
   );
 }
@@ -1058,18 +1113,21 @@ function PairFace({ face, pair }: { face: Face; pair: Face[] }) {
  */
 export function RevokeConfirm({
   telegramUserId,
+  label,
   owner = false,
   held = false,
-  stays = null,
+  stays = [],
   className,
   onCancel,
   onRevoked,
 }: {
   telegramUserId: number;
+  /** The words of the button that asked (`revokeKey`). */
+  label: RevokeKey;
   owner?: boolean;
   held?: boolean;
-  /** The person stays a guest through a party here: that line (`revokeStaysLine`), or null. */
-  stays?: string | null;
+  /** The person stays a guest through a party here: those lines (`revokeStays`). */
+  stays?: readonly string[];
   className?: string;
   onCancel: () => void;
   onRevoked: () => void;
@@ -1078,12 +1136,12 @@ export function RevokeConfirm({
   const [revoking, setRevoking] = useState(false);
   const notes = revokeNotes(t, owner, stays);
   useEffect(() => {
-    if (stays === null) return;
+    if (stays.length === 0) return;
     // biome-ignore lint/suspicious/noConsole: once per question, what it says
     console.debug(
-      `[access] «Отвязать?» on #${telegramUserId}: the party line (a guest through a party stays)`,
+      `[access] «Убрать доступ?» on #${telegramUserId}: a guest through a party stays, ${stays.length} line(s)`,
     );
-  }, [stays, telegramUserId]);
+  }, [stays.length, telegramUserId]);
 
   const revoke = () => {
     if (revoking || held) return;
@@ -1112,7 +1170,7 @@ export function RevokeConfirm({
           aria-disabled={revoking || held || undefined}
           onClick={revoke}
         >
-          {t("app.revokeAccess")}
+          {t(label)}
         </Button>
       </div>
     </div>
@@ -1217,6 +1275,14 @@ function whoUnder(username: string | null | undefined, id: number): string {
   return username ? `@${username}` : `#${id}`;
 }
 
+/** A bound person's name, and the line under it: absent when the handle or the id is the name. */
+export function bindingName(b: BindingDto): { name: string; handle: string | undefined } {
+  return {
+    name: b.first_name ?? whoUnder(b.username, b.telegram_user_id),
+    handle: b.first_name ? whoUnder(b.username, b.telegram_user_id) : undefined,
+  };
+}
+
 /**
  * Everyone with access, in the agent's order, each once, with whether they are watching and their
  * role; then the newcomer of a pairing held for the owner (`held`), where their binding will be once
@@ -1238,13 +1304,13 @@ function listPeople(
   }
   const people: BarePerson[] = bindings.map((b) => ({
     id: b.telegram_user_id,
-    name: b.first_name ?? (b.username ? `@${b.username}` : `#${b.telegram_user_id}`),
-    // A second line only under a first name: without one, the handle or the id is the title.
-    handle: b.first_name ? whoUnder(b.username, b.telegram_user_id) : undefined,
+    ...bindingName(b),
     watch: watch.get(b.telegram_user_id) ?? null,
     bound: true,
     held: false,
     role: b.role ?? null,
+    via: b.via ?? null,
+    parties: b.parties,
     request: b.owner_request ?? null,
     devices: devicesOf(trusted, b.telegram_user_id),
     noAccess: false,

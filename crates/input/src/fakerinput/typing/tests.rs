@@ -626,12 +626,7 @@ fn a_failed_write_mid_text_stops_typing_without_a_replay() {
         let w = h.world();
         assert_eq!(
             w.keyboard_reports(),
-            [
-                (0, 0, vec![A]),
-                (30, 0, vec![]),
-                (50, 0, vec![B]),
-                (50, 0, vec![]),
-            ],
+            [(0, 0, vec![A]), (30, 0, vec![]), (50, 0, vec![]),],
             "the failed 'b' is never replayed; the neutral cleanup follows at once"
         );
         assert_eq!(w.count(|o| matches!(o, Out::SendInputRelease)), 1);
@@ -640,7 +635,7 @@ fn a_failed_write_mid_text_stops_typing_without_a_replay() {
 
     // The cleanup failing too: the device is unusable, and later game text goes by Unicode.
     let mut h = Harness::new();
-    h.world().failures.extend([true, true]);
+    h.world().failures.extend([true; 4]);
     h.game_text("ab");
     h.run();
     assert!(h.rt.broken);
@@ -842,12 +837,13 @@ fn a_quick_tap_is_held_for_the_minimum_and_keeps_its_order() {
             "the move waits behind the release too"
         );
     }
-    assert_eq!(h.rt.tap_deferrals, 1);
+    let short_taps = |h: &Harness| lock(&h.rt.typist.follow).totals().short_taps;
+    assert_eq!((short_taps(&h), h.rt.tap_deferrals), (1, 0), "only counted");
     // A key held longer is released at once.
     h.at(80);
     h.key("KeyA", false).unwrap();
     assert_eq!(h.world().keyboard_reports().last(), Some(&(80, 0, vec![])));
-    assert_eq!(h.rt.tap_deferrals, 1);
+    assert_eq!(short_taps(&h), 1);
 
     // `ra` while a release waits: everything is released now, and nothing waits any more.
     h.at(200);
@@ -864,11 +860,10 @@ fn a_quick_tap_is_held_for_the_minimum_and_keeps_its_order() {
     );
 }
 
-/// The line for taps held to the minimum names the viewer's own keys (`k.src`), counts its
-/// keyboard's keys and the buttons, and says the shortest hold the viewer gave one — never a key of
+/// The line for taps held to the minimum names the viewer's own keys (`k.src`), counts the buttons, and says the shortest hold the viewer gave one — never a key of
 /// its keyboard by name.
 #[test]
-fn the_tap_line_names_our_keys_counts_the_rest_and_says_the_shortest_hold() {
+fn the_tap_line_names_our_keys_counts_the_buttons_and_says_the_shortest_hold() {
     use afklink_protocol::KeySource;
     let log = logged(|| {
         let mut h = Harness::new();
@@ -890,9 +885,12 @@ fn the_tap_line_names_our_keys_counts_the_rest_and_says_the_shortest_hold() {
         .lines()
         .find(|l| l.contains("short taps held to the minimum"))
         .unwrap_or_else(|| panic!("no tap line:\n{log}"));
-    assert!(line.contains("tap_deferrals=3"), "{line}");
+    assert!(line.contains("tap_deferrals=2"), "{line}");
     assert!(line.contains("tap_keys=F1 "), "{line}");
-    assert!(line.contains("tap_keys_other=1"), "{line}");
+    assert!(
+        !line.contains("tap_keys_other"),
+        "its keyboard's are counted in the layout line: {line}"
+    );
     assert!(line.contains("tap_buttons=1"), "{line}");
     let shortest: u64 = line
         .split("tap_shortest_ms=")
@@ -952,6 +950,63 @@ fn a_queue_that_cannot_wait_is_sent_at_once_in_order() {
 }
 
 #[test]
+fn a_failed_write_ends_a_queue_sent_at_once() {
+    // «A» is down with Shift, two wheels wait for it, then Enter and W. Whichever write fails.
+    let queued = || {
+        let mut h = Harness::new();
+        h.game_text("Abc");
+        h.at(1);
+        h.inject(wheel(true)).unwrap();
+        h.inject(wheel(true)).unwrap();
+        for code in ["Enter", "KeyW"] {
+            h.key(code, true).unwrap();
+            h.key(code, false).unwrap();
+        }
+        h.at(20);
+        h
+    };
+    let reports = |h: &Harness| h.world().count(|o| matches!(o, Out::Report(_)));
+    let writes = {
+        let mut h = queued();
+        let (now, before) = (h.now, reports(&h));
+        assert!(h.rt.flush_unpaced(now, "test"));
+        reports(&h) - before
+    };
+    assert_eq!(writes, 7, "the restore, two wheels, two keys down and up");
+    for failing in 0..writes {
+        let mut h = queued();
+        let (now, before) = (h.now, h.world().log.len());
+        h.world().failures = (0..=failing).map(|i| i == failing).collect();
+        assert!(!h.rt.flush_unpaced(now, "test"), "write {failing}");
+        assert!(!h.rt.typist.has_work() && h.rt.typist.held_wheels.is_empty());
+        assert!(h.rt.state.held.keys.is_empty() && !h.rt.state.failed);
+        assert!(h.rt.defer_taps);
+        let w = h.world();
+        let sent: Vec<_> = w.log[before..]
+            .iter()
+            .filter_map(|(_, o)| match o {
+                Out::Report(r) => Some(*r),
+                _ => None,
+            })
+            .collect();
+        for r in &sent[failing..] {
+            let let_go = fake::keyboard(r) == Some((0, vec![])) || r[2] == 3 && r[3..9] == [0; 6];
+            assert!(let_go, "after write {failing}: {r:?}");
+        }
+        let last = w.keyboard_reports().pop().unwrap();
+        assert_eq!((last.1, last.2), (0, vec![]), "write {failing}: let go");
+        assert_eq!(
+            w.log[before..]
+                .iter()
+                .filter(|(_, o)| matches!(o, Out::SendInput(e) if !matches!(e, InputMessage::Text { .. })))
+                .count(),
+            0,
+            "nothing goes by the other path"
+        );
+    }
+}
+
+#[test]
 fn text_over_the_queue_limit_goes_by_unicode_in_its_turn() {
     let mut h = Harness::new();
     h.game_text("ab");
@@ -981,7 +1036,7 @@ impl Write for Capture {
 
 /// Everything logged, at every level (trace included), while `f` runs on this thread — without
 /// timestamps, so two runs compare line for line.
-fn logged(f: impl FnOnce()) -> String {
+pub(in super::super) fn logged(f: impl FnOnce()) -> String {
     let capture = Capture::default();
     let writer = capture.clone();
     let ours = tracing::Dispatch::new(
@@ -1485,7 +1540,7 @@ fn a_blocked_desktop_sends_presses_by_sendinput_and_releases_what_hid_held() {
 #[test]
 fn a_device_that_stops_taking_writes_leaves_everything_to_sendinput() {
     let mut h = Harness::new();
-    h.world().failures.extend([true, true]);
+    h.world().failures.extend([true; 4]);
     h.key("KeyW", true).unwrap_err();
     h.at(10);
     h.key("KeyA", true).unwrap();
@@ -1494,9 +1549,9 @@ fn a_device_that_stops_taking_writes_leaves_everything_to_sendinput() {
     h.button(0, true).unwrap();
     let w = h.world();
     assert_eq!(
-        w.count(|o| matches!(o, Out::Report(_))),
-        2,
-        "the failed W and the failed cleanup"
+        w.count(|o| matches!(o, Out::Refused(_))),
+        4,
+        "the failed W and the failed cleanup, three times"
     );
     assert_eq!(
         w.count(|o| matches!(o, Out::SendInput(_))),

@@ -28,7 +28,8 @@ pub(crate) struct JournalEntryDto {
     /// `"paused"`, `"trusted_on"` / `"trusted_off"` (the switch: user 0, an empty name),
     /// `"device_untrusted"`, the trusted devices' other kinds, or a party's: `"party_added"` /
     /// `"party_left"` (about the PC: user 0, an empty name), `"party_leader"` (the new leader),
-    /// `"party_guest"` (a member's first device).
+    /// `"party_guest"` (a member's first device), or `"paused_entry"` (the paused PC let the owner's
+    /// device in).
     pub(crate) kind: &'static str,
     pub(crate) telegram_user_id: i64,
     /// First name, else `@username`, else `#id`, as of the entry.
@@ -50,7 +51,7 @@ pub(crate) struct JournalEntryDto {
     /// Sessions: its log is still kept (younger than `SESSION_MAX_AGE_DAYS`), so «Отправить логи»
     /// can carry it first.
     pub(crate) logs: bool,
-    /// `"device_untrusted"`: the device it is about — `kind` (`None` for one this build does not
+    /// `"device_untrusted"`, `"paused_entry"`: the device it is about — `kind` (`None` for one this build does not
     /// know), `platform` (raw) and `source` as the trusted devices' window names it. Absent
     /// elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -300,6 +301,35 @@ mod tests {
         j.session_ended("s1", "ice_timeout", T0 + 60_000);
         let s = entry_dto(&j.last().expect("done"), Locale::Ru, T0 + 60_000);
         assert_eq!(s.declined_reason, None);
+    }
+
+    /// An entry on pause reaches the window as its own kind, with the person and the device.
+    #[test]
+    fn an_entry_on_pause_reaches_the_window_with_its_device() {
+        let j = Journal::open(None, T0);
+        j.trusted_event(
+            Kind::PausedEntry,
+            Some(Person {
+                user: 7,
+                name: "Вера",
+                username: None,
+            }),
+            Some(afklink_core::journal::TrustedDevice {
+                kind: "telegram".into(),
+                platform: "iphone".into(),
+                source: "pair".into(),
+            }),
+            T0,
+        );
+        let e = entry_dto(&j.last().expect("event"), Locale::Ru, T0);
+        assert_eq!(e.kind, "paused_entry");
+        assert_eq!((e.telegram_user_id, e.name.as_str()), (7, "Вера"));
+        let d = e.trusted_device.expect("the device");
+        assert_eq!(
+            (d.kind, d.platform.as_deref()),
+            (Some("telegram"), Some("iphone"))
+        );
+        assert_eq!(e.duration, None);
     }
 
     /// A party's entries carry the party's name; the PC's own (added, left) name nobody, the

@@ -25,7 +25,8 @@
 //!
 //!
 //! Each wait of the backoff is drawn evenly from nothing up to the backoff's value ([`Jitter`]), so
-//! agents a deploy dropped do not all come back in the same second. [`Refusal`] and [`OnReplaced`]
+//! agents a deploy dropped do not all come back in the same second. The first try on the other way
+//! after a switch is drawn up to [`FIRST_TRY_SPREAD`] at most ([`cap`]). [`Refusal`] and [`OnReplaced`]
 //! explain the codes that stop the ordinary backoff.
 //!
 //! Whatever the wait, the orchestrator serves the offline-safe commands (the kill switch above all)
@@ -41,6 +42,21 @@ pub const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 
 /// The ordinary backoff doubles up to this.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// The longest wait before the first try on the other way, once failures have decided the switch to it
+/// (`crate::entry`): only a spread, so PCs that one entry dropped do not all knock at once.
+pub(crate) const FIRST_TRY_SPREAD: Duration = Duration::from_secs(2);
+
+/// What the next wait is drawn up to, with the backoff standing at `backoff`: [`FIRST_TRY_SPREAD`] at
+/// most when the attempt is the first on a way just switched to (`first_try`). The backoff itself is
+/// not touched: when that try fails too, it goes on from there.
+pub(crate) fn cap(backoff: Duration, first_try: bool) -> Duration {
+    if first_try {
+        backoff.min(FIRST_TRY_SPREAD)
+    } else {
+        backoff
+    }
+}
 
 /// How long a connection has to stay up for the backoff to start again from [`BACKOFF_FIRST`] once
 /// it goes away. A fixed 1 s after any handshake would have a server that takes agents and drops
@@ -505,6 +521,14 @@ mod tests {
         }
         assert_eq!(caps, [1, 2, 4, 8, 16, 30]);
         assert_eq!(STABLE_AFTER, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_first_try_on_the_other_way_is_only_spread() {
+        let s = Duration::from_secs;
+        assert_eq!(cap(s(30), true), s(2));
+        assert_eq!(cap(s(30), false), s(30));
+        assert_eq!(cap(BACKOFF_FIRST, true), s(1), "never longer than it was");
     }
 
     #[test]

@@ -1,0 +1,7 @@
+{
+  "type": "agent_event",
+  "kind": "game_line",
+  "at": 1789600600000,
+  "line": "closed",
+  "act": "pressed"
+}

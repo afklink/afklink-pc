@@ -1,0 +1,7 @@
+{
+  "type": "agent_event",
+  "kind": "pause_changed",
+  "at": 1789600500000,
+  "paused": false,
+  "source": "tray"
+}

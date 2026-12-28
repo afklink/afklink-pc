@@ -4,7 +4,7 @@
 //!
 //! From any other thread a window getter (`hwnd()`, `is_visible()`, `current_monitor()`, …) posts a
 //! request to the event loop and blocks until the main thread has answered it. Waiting so while
-//! holding a lock the main thread takes is a deadlock (`capture_guard`).
+//! holding a lock the main thread takes is a deadlock.
 //!
 //! Recorded once, first thing in `setup`, which Tauri runs on the event loop's thread. Before that —
 //! and in the tests, where nothing records it — the thread named `main` counts: Rust names the thread

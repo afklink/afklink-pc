@@ -14,6 +14,7 @@ import {
   setLogLevel,
   setName,
 } from "../tauri";
+import { DisplayPowerRows } from "./DisplayPowerRows";
 import { FakerInputSettings } from "./FakerInputSettings";
 import { type GamePageOpen, gameOnlySection } from "./GamesSettings";
 import { HotkeysSettings } from "./HotkeysSettings";
@@ -75,10 +76,10 @@ const LOG_OPTION_LABELS: readonly (readonly [LogOption, TranslationKey])[] = [
 
 /**
  * Settings — behind the gear, and behind the main view's «Только игра» and «Управление в играх»
- * rows, which open it at their section. Its groups:
+ * rows and its «Обновить» beside «Версия устарела», which open it at their section. Its groups:
  *
- *   «Этот ПК»      the PC's name as the list of PCs shows it, the language, launch with Windows — what
- *                  an owner sets once;
+ *   «Этот ПК»      the PC's name as the list of PCs shows it, the language, launch with Windows, the
+ *                  monitor and sleep (`DisplayPowerRows`) — what an owner sets once;
  *   «Горячие клавиши»  the two system-wide combinations, «Прервать сеанс» and «Приостановить
  *                  доступ» (`HotkeysSettings`) — also set once, and about this PC as a whole;
  *   «Только игра»  the viewer sees the chosen game's window and nothing else, and input goes to the
@@ -103,6 +104,7 @@ export function SettingsView({
   onRefresh,
   focus = null,
   onOpenGame,
+  onOpenWholeScreen,
 }: {
   status: StatusDto;
   /** Re-read now — after a change, rather than waiting for the poll tick. */
@@ -110,32 +112,34 @@ export function SettingsView({
   /**
    * The section to show first: Settings opened from the main view's «Только игра» or «Управление
    * в играх» row, whose section here holds what the row does not (another game, the helper;
-   * «Удалить», «Проверить»).
+   * «Удалить», «Проверить»), or from «Обновить» beside «Версия устарела» («Обновления»).
    */
   focus?: SettingsFocus | null;
   /** A game's page from the list (list mode only: `gameOnlySection`). */
   onOpenGame: (open: GamePageOpen) => void;
+  /** «Кто видит весь экран» (list mode only). */
+  onOpenWholeScreen: () => void;
 }) {
   const t = useT();
   const thisPcId = useId();
   const logging = useLogging();
   const gameOnlyRef = useRef<HTMLDivElement>(null);
   const driverRef = useRef<HTMLDivElement>(null);
+  const updatesRef = useRef<HTMLDivElement>(null);
 
   // Once, on opening: the section scrolled to the top of the view's scrolling area — that area only,
   // not the page around it (`scrollIntoView` would move every scrolling ancestor).
   // biome-ignore lint/correctness/useExhaustiveDependencies: once, on mount
   useEffect(() => {
     if (focus === null) return;
-    const target = (focus === "gameOnly" ? gameOnlyRef : driverRef).current;
+    const sections = { gameOnly: gameOnlyRef, driver: driverRef, updates: updatesRef };
+    const target = sections[focus].current;
     const scroller = target?.closest("main");
     if (!target || !scroller) return;
     const offset = target.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
     scroller.scrollTop += offset - SECTION_AIR;
-    // biome-ignore lint/suspicious/noConsole: once per opening from a row, with where
-    console.debug(
-      `[settings] opened from the main view's row at ${focus}: scrolled ${Math.round(offset)} px`,
-    );
+    // biome-ignore lint/suspicious/noConsole: once per opening at a section, with where
+    console.debug(`[settings] opened at ${focus}: scrolled ${Math.round(offset)} px`);
   }, []);
 
   return (
@@ -148,23 +152,26 @@ export function SettingsView({
           <NameField status={status} onRefresh={onRefresh} />
           <LanguageRow />
           <AutostartRow status={status} onRefresh={onRefresh} />
+          <DisplayPowerRows status={status} onRefresh={onRefresh} />
         </Card>
       </section>
 
       <HotkeysSettings />
 
-      <div ref={gameOnlyRef}>{gameOnlySection(status.home, onOpenGame)}</div>
+      <div ref={gameOnlyRef}>{gameOnlySection(status, onOpenGame, onOpenWholeScreen)}</div>
       <div ref={driverRef}>
         <FakerInputSettings />
       </div>
-      <UpdatesSettings />
+      <div ref={updatesRef}>
+        <UpdatesSettings />
+      </div>
       <Diagnostics deviceId={status.device_id} logging={logging} />
     </div>
   );
 }
 
 /** A section Settings can be opened at (`SettingsView`'s `focus`). */
-export type SettingsFocus = "gameOnly" | "driver";
+export type SettingsFocus = "gameOnly" | "driver" | "updates";
 
 /** Air left above a section Settings opens at, so its heading does not touch the top row. */
 const SECTION_AIR = 4;

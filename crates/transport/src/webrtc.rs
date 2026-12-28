@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use afklink_protocol::{IceCandidate, PeerStage, CHANNEL_CURSOR, CHANNEL_INPUT};
+use afklink_protocol::{IceCandidate, PcRelay, PeerStage, CHANNEL_CURSOR, CHANNEL_INPUT};
 use anyhow::{Context, Result};
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::SdpOffer;
@@ -68,8 +68,14 @@ use crate::playout::{
     RELEASE_MIN_FLOOR_MS, RELEASE_RAMP_MS_PER_S,
 };
 use crate::shaper::LinkShaper;
+use crate::signaling::LinkHealth;
 use crate::socket::PeerSocket;
 use crate::stun;
+
+mod own_relay;
+use own_relay::Ways;
+mod way_hint;
+pub use way_hint::WayHint;
 
 /// One encoded H.264 frame (Annex-B) to send to the viewer.
 #[derive(Debug, Clone)]
@@ -452,12 +458,15 @@ pub enum PeerEnd {
     /// str0m closed the connection by itself with no goodbye from the viewer before it.
     RtcClosed,
     /// ICE lost the path and nothing brought it back within [`ICE_GRACE`]: no ICE restart from
-    /// the viewer, or one that did not find a path in its own window.
+    /// the viewer, or one that did not find a path in its own window. Or the PC's own relay died and
+    /// no way was left for a restart to find ([`PeerLoop::take_from_relay`]).
     IceTimeout,
     /// A re-offer ([`PeerSignal::Renegotiate`]) could not be applied.
     RestartFailed,
     /// The run loop failed on an error from str0m.
     Error,
+    /// Nobody can reach this PC, and it knows why. See [`WayHint`].
+    NoWay(WayHint),
 }
 
 impl PeerEnd {
@@ -473,7 +482,9 @@ impl PeerEnd {
     pub fn reason(self) -> &'static str {
         use afklink_protocol::end_reason;
         match self {
-            PeerEnd::Closed | PeerEnd::ViewerClosed | PeerEnd::RtcClosed => end_reason::PEER_CLOSED,
+            PeerEnd::Closed | PeerEnd::ViewerClosed | PeerEnd::RtcClosed | PeerEnd::NoWay(_) => {
+                end_reason::PEER_CLOSED
+            }
             PeerEnd::IceTimeout => end_reason::ICE_TIMEOUT,
             PeerEnd::RestartFailed => end_reason::ICE_RESTART_FAILED,
             PeerEnd::Error => end_reason::PEER_ERROR,
@@ -860,6 +871,14 @@ pub(crate) struct Tuning {
     pub mdns: MdnsResolver,
     /// A host-driven peer's hooks ([`spawn_host_peer`]); `None` for the agent's own peers.
     hooks: Option<HostHooks>,
+    /// The relay this peer may open for itself ([`own_relay`]); its address is checked already.
+    pc_relay: Option<PcRelay>,
+    /// The connection to the server that the offer came by.
+    server: Option<LinkHealth>,
+    /// [`way_hint::HINT_AFTER`], unless a test shortened it.
+    hint_after: Duration,
+    /// [`way_hint::route_to`] in production.
+    route_to: way_hint::RouteTo,
 }
 
 impl Default for Tuning {
@@ -874,6 +893,10 @@ impl Default for Tuning {
             relay_only_answer_budget: stun::RELAY_ONLY_ANSWER_BUDGET,
             mdns: MdnsResolver::Network,
             hooks: None,
+            pc_relay: None,
+            server: None,
+            hint_after: way_hint::HINT_AFTER,
+            route_to: way_hint::route_to,
         }
     }
 }
@@ -1815,17 +1838,22 @@ pub fn reanchor_bwe_probing(
 /// a relay-only viewer — and a mapping that arrives later is trickled as
 /// [`PeerEvent::LocalCandidate`].
 pub async fn spawn_peer(offer_sdp: &str, stun_servers: Vec<String>) -> Result<Peer> {
-    spawn_peer_with(offer_sdp, stun_servers, None).await
+    spawn_peer_with(offer_sdp, stun_servers, None, None, None).await
 }
 
 /// [`spawn_peer`], with the peer's socket behind the bench link shaper when `shaper` is given.
 ///
-/// `None` is exactly [`spawn_peer`]. With a shaper, every datagram this peer sends or receives —
+/// `None` for all is exactly [`spawn_peer`]. `server` is the connection the offer came by: without it
+/// no [`WayHint`] is ever said. `pc_relay` is the relay the server named for this PC:
+/// one not at a public address is refused here, or the server's word could point the PC at a machine
+/// of its own network. With a shaper, every datagram this peer sends or receives —
 /// str0m's and the srflx STUN transaction's — goes through the profile in force; see
 /// `crate::shaper`.
 pub async fn spawn_peer_with(
     offer_sdp: &str,
     stun_servers: Vec<String>,
+    pc_relay: Option<PcRelay>,
+    server: Option<LinkHealth>,
     shaper: Option<Arc<LinkShaper>>,
 ) -> Result<Peer> {
     let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
@@ -1833,9 +1861,20 @@ pub async fn spawn_peer_with(
         .context("bind udp socket")?;
     let tuning = Tuning {
         shaper,
+        pc_relay: pc_relay.filter(at_public_address),
+        server,
         ..Tuning::default()
     };
     spawn_peer_on(socket, offer_sdp, stun_servers, tuning).await
+}
+
+fn at_public_address(named: &PcRelay) -> bool {
+    let PcRelay { id, relay_ip, .. } = named;
+    let public = crate::relay::public(*relay_ip);
+    if !public {
+        tracing::warn!(id, %relay_ip, "own relay: refused, its address is not a public one");
+    }
+    public
 }
 
 /// [`spawn_peer`] on a socket the caller has bound, with what it would otherwise decide itself in
@@ -2072,9 +2111,9 @@ async fn spawn_peer_task(
     // for continues on the run loop — see `crate::stun` for the schedule and the incident behind
     // it, and `PeerLoop::drive_srflx`.
     let mut late_srflx = None;
-    // The mapping the `Rtc` has as a candidate, if any: a later discovery that finds the same one
-    // (after an ICE restart) has nothing to trickle.
-    let mut srflx_addr = None;
+    // The mappings the `Rtc` has as candidates: a discovery that finds one of them again (from
+    // another server, or after an ICE restart) has nothing to trickle.
+    let mut srflx_addrs = Vec::new();
     // What the viewer's offer itself carries. Usually nothing: the Mini App trickles, and its
     // candidates reach this peer only after the answer (the orchestrator hands them over once the
     // peer exists), so the offer is the only word on a relay-only viewer the first answer can have.
@@ -2090,6 +2129,7 @@ async fn spawn_peer_task(
     // When this offer's answer began waiting the relay-only budget for a srflx candidate, if it
     // did: the same offer sent again shares that one budget. See `PeerLoop::answer_hold`.
     let mut hold_clock = None;
+    let mut udp_heard = false;
     if host_addr.is_some() {
         tracing::debug!("the answer offers only the host socket's relayed address");
     } else if stun_servers.is_empty() {
@@ -2126,6 +2166,8 @@ async fn spawn_peer_task(
         let now = Instant::now();
         let attempts = probe.attempts();
         let elapsed_ms = probe.elapsed_ms(now);
+        let answered = found.is_some();
+        udp_heard = probe.heard;
         match found {
             Some(found) if is_own_address(found.addr, &own_ips) => tracing::info!(
                 mapped = %found.addr,
@@ -2145,7 +2187,7 @@ async fn spawn_peer_task(
                         found.server
                     );
                     if rtc.add_local_candidate(c).is_some() {
-                        srflx_addr = Some(found.addr);
+                        srflx_addrs.push(found.addr);
                     } else {
                         tracing::warn!(mapped = %found.addr, "str0m refused the srflx candidate as redundant");
                     }
@@ -2161,24 +2203,30 @@ async fn spawn_peer_task(
                  candidates only, and a viewer that can reach this PC only through its relay \
                  will not connect"
             ),
-            None => {
-                tracing::warn!(
-                    attempts,
-                    elapsed_ms,
-                    budget_ms = budget.as_millis() as u64,
-                    cause = probe.cause(),
-                    servers = %probe.describe(),
-                    "STUN: no srflx candidate within the answer's budget; answering with host \
-                     candidates only, retrying in the background, and trickling one if it arrives"
-                );
-                late_srflx = Some(LateSrflx {
-                    probe,
-                    lookups,
-                    sdp_mid: None,
-                    after: SRFLX_AFTER_ANSWER,
-                    restarts: 0,
-                });
-            }
+            None => tracing::warn!(
+                attempts,
+                elapsed_ms,
+                budget_ms = budget.as_millis() as u64,
+                cause = probe.cause(),
+                servers = %probe.describe(),
+                "STUN: no srflx candidate within the answer's budget; answering with host \
+                 candidates only, retrying in the background, and trickling one if it arrives"
+            ),
+        }
+        if !probe.is_finished(now) {
+            tracing::debug!(
+                answered,
+                servers = %probe.describe(),
+                "STUN: the servers yet to answer are asked on while the answer goes out; a \
+                 different mapping will be trickled"
+            );
+            late_srflx = Some(LateSrflx {
+                probe,
+                lookups,
+                sdp_mid: None,
+                after: SRFLX_AFTER_ANSWER,
+                restarts: 0,
+            });
         }
     }
 
@@ -2205,6 +2253,7 @@ async fn spawn_peer_task(
     if let Some(late) = late_srflx.as_mut() {
         late.sdp_mid = first_mid(&answer_sdp);
     }
+    let ways = Ways::new(tuning.pc_relay, first_mid(&answer_sdp));
 
     let outstanding_bytes = Arc::new(AtomicU32::new(0));
     let queued_media_bytes = Arc::new(AtomicU32::new(0));
@@ -2303,7 +2352,7 @@ async fn spawn_peer_task(
         host_ip,
         bound_port,
         own_ips,
-        srflx_addr,
+        srflx_addrs,
         link: LinkWatch::default(),
         graces: Graces {
             visible: tuning.ice_grace,
@@ -2319,6 +2368,11 @@ async fn spawn_peer_task(
         nominated: None,
         send_to: None,
         follow: FollowState::new(tuning.follow_viewer),
+        ways,
+        udp_heard,
+        server: tuning.server,
+        hint_due: Some(Instant::now() + tuning.hint_after),
+        route_to: tuning.route_to,
     };
     // The offer's mDNS hosts, which str0m kept as unused attributes: looked up like trickled ones,
     // their results coming back through the signal queue once the loop runs.
@@ -2520,7 +2574,7 @@ struct PeerLoop {
     egress: EgressMeter,
     /// A STUN transaction running on the loop: the one the answer could not wait for, or the one an
     /// ICE restart started — an ICE restart continues one still running rather than replacing it.
-    /// `None` in the ordinary case, where the answer already carries the srflx candidate. See
+    /// `None` once every server has answered or stopped, its time is up, or a path is up. See
     /// [`Self::drive_srflx`] and [`Self::start_srflx`].
     srflx: Option<LateSrflx>,
     /// The session's STUN servers ("host:port"), kept so an ICE restart can ask them again.
@@ -2530,10 +2584,10 @@ struct PeerLoop {
     bound_port: u16,
     /// This machine's addresses: a mapping onto one of them is not a NAT's and needs no candidate.
     own_ips: Vec<Ipv4Addr>,
-    /// The mapping the `Rtc` has as a local candidate, if any. str0m keeps local candidates across
-    /// an ICE restart, so the restart's answer already carries it, and a discovery that finds it
-    /// again has nothing to trickle.
-    srflx_addr: Option<SocketAddr>,
+    /// The mappings the `Rtc` has as local candidates, in the order found. str0m keeps local
+    /// candidates across an ICE restart, so the restart's answer already carries them, and a
+    /// discovery that finds one again has nothing to trickle.
+    srflx_addrs: Vec<SocketAddr>,
     /// The ICE path and its grace window. See [`LinkWatch`] and [`ICE_GRACE`].
     link: LinkWatch,
     /// [`ICE_GRACE`] and [`ICE_GRACE_HIDDEN`], unless a test shortened them.
@@ -2566,6 +2620,15 @@ struct PeerLoop {
     send_to: Option<SocketAddr>,
     /// Taking str0m off a send pair the viewer does not answer on. See [`Self::follow_viewer`].
     follow: FollowState,
+    /// The direct way and the PC's own relay. See [`own_relay`].
+    ways: Ways,
+    /// A datagram came on the UDP socket, whatever it was, but for a reply to the running STUN
+    /// discovery from an address that was not asked.
+    udp_heard: bool,
+    server: Option<LinkHealth>,
+    /// When [`Self::judge_hint`] looks at what keeps the viewer out; `None` once it has.
+    hint_due: Option<Instant>,
+    route_to: way_hint::RouteTo,
 }
 
 /// Where a srflx discovery on the run loop came from, for the log.
@@ -2729,6 +2792,15 @@ struct HoldClock {
 /// than this anyway (media frames arrive at 30-60 a second), so this only bounds the worst case.
 const SRFLX_DNS_POLL: Duration = Duration::from_millis(50);
 
+/// Addresses for a log line: `-` for none.
+fn addr_list(addrs: &[SocketAddr]) -> String {
+    if addrs.is_empty() {
+        return "-".to_string();
+    }
+    let addrs: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+    addrs.join(",")
+}
+
 /// The srflx candidate for a STUN mapping.
 ///
 /// The same line the answer has always carried — foundation, priority and all — whether it goes
@@ -2742,6 +2814,16 @@ fn srflx_candidate(mapped: SocketAddr, host_ip: Ipv4Addr, bound_port: u16) -> Re
         bound_port,
     );
     Candidate::from_sdp_string(&line).with_context(|| format!("bad srflx candidate line {line:?}"))
+}
+
+/// A local candidate as str0m took it, for the viewer. `mid` is the answer's first m-line.
+fn trickled(added: &Candidate, mid: Option<String>) -> IceCandidate {
+    IceCandidate {
+        candidate: added.to_sdp_string(),
+        sdp_mid: mid,
+        sdp_mline_index: Some(0),
+        username_fragment: added.ufrag().map(str::to_string),
+    }
 }
 
 /// Whether a datagram's first byte says RTP or RTCP (SRTP/SRTCP on the wire): RFC 7983's
@@ -3308,6 +3390,7 @@ impl PeerLoop {
         let served = self
             .serve(media_rx, &mut signal_rx, control_rx, close)
             .await;
+        self.end_ways();
         if let Some(hooks) = self.hooks.as_mut() {
             hooks.ended();
             self.socket.close_host().await;
@@ -3454,6 +3537,10 @@ impl PeerLoop {
             }
             self.watch_dtls(now);
             self.publish_path_if_due(now);
+            if self.judge_ways(now) {
+                self.rtc.handle_input(Input::Timeout(now))?;
+                continue;
+            }
             // str0m sending to a pair the viewer does not answer on, while the viewer is elsewhere:
             // take it off that pair. A move mutates the `Rtc`, so the next turn drains it first.
             if self.follow_viewer(now).await? {
@@ -3475,6 +3562,10 @@ impl PeerLoop {
                 );
                 self.rtc.disconnect();
                 return Ok(PeerEnd::IceTimeout);
+            }
+            if let Some(hint) = self.judge_hint(now).await {
+                self.rtc.disconnect();
+                return Ok(PeerEnd::NoWay(hint));
             }
             let wait = timeout.saturating_duration_since(now);
 
@@ -3577,6 +3668,12 @@ impl PeerLoop {
                 None => wait,
             };
 
+            // And the ways' next deadline: `judge_ways` at the top of the turn moves it on.
+            let ways = self.ways.due(self.start, self.dtls.ice_connected_at());
+            let wait = ways.map_or(wait, |(at, _)| wait.min(at.saturating_duration_since(now)));
+            let hint = self.hint_due;
+            let wait = hint.map_or(wait, |at| wait.min(at.saturating_duration_since(now)));
+
             // No floor on this wait.
             //
             // str0m's pacer releases **exactly one RTP packet per `handle_input`**. It gates
@@ -3613,6 +3710,7 @@ impl PeerLoop {
                     self.egress.woke_socket += 1;
                     match res {
                         Ok((n, source)) => {
+                            self.udp_heard |= self.srflx.is_none();
                             // A reply to the STUN transaction that outlived the answer is picked
                             // out before str0m, which would take it for one of its own checks and
                             // drop it. One `Option` test per datagram otherwise.
@@ -3625,33 +3723,16 @@ impl PeerLoop {
                                 tracing::trace!(%source, "datagram refused by the host's hooks");
                                 continue;
                             }
-                            let received = Instant::now();
-                            let datagram = &buf[..n];
-                            // Counted before str0m sees it, so a datagram it cannot parse is
-                            // counted too. See `crate::paths`.
-                            let noted =
-                                self.paths.note(Dir::In, None, source, datagram, received);
-                            if noted.kind == Kind::Dtls {
-                                self.note_dtls_datagram(Dir::In, source, n, noted, received);
-                            }
-                            match str0m::net::DatagramRecv::try_from(datagram) {
-                                Ok(contents) => {
-                                    let recv = Receive {
-                                        proto: Protocol::Udp,
-                                        source,
-                                        destination: self.local_addr,
-                                        contents,
-                                    };
-                                    self.rtc.handle_input(Input::Receive(received, recv))?;
-                                }
-                                Err(e) => {
-                                    // Per datagram, so trace; the count is on the path lines.
-                                    self.paths.unparsed(source);
-                                    tracing::trace!(%source, bytes = n, "skip datagram: {e:?}");
-                                }
-                            }
+                            self.receive(source, self.local_addr, &buf[..n], Instant::now())?;
                         }
                         Err(e) => tracing::warn!("udp recv: {e}"),
+                    }
+                }
+                from = self.ways.next() => {
+                    self.egress.woke_socket += 1;
+                    if let Some(end) = self.take_from_relay(from).await? {
+                        self.rtc.disconnect();
+                        return Ok(end);
                     }
                 }
                 Some(sample) = media_rx.recv() => {
@@ -3770,13 +3851,51 @@ impl PeerLoop {
         }
     }
 
-    /// End the peer on the orchestrator's word: tell the viewer, flush it, and report
-    /// [`PeerEnd::Closed`].
+    /// One datagram from the viewer, for str0m. `destination` is the address of the socket it came by:
+    /// str0m answers a check from there, and takes one only at an address it offered.
+    fn receive(
+        &mut self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        datagram: &[u8],
+        received: Instant,
+    ) -> Result<()> {
+        // Counted before str0m sees it, so a datagram it cannot parse is counted too. See
+        // `crate::paths`.
+        let noted = self.paths.note(Dir::In, None, source, datagram, received);
+        if noted.kind == Kind::Dtls {
+            // Only from where a check has come: a stray packet must not cost the second way.
+            let known = self.paths.path(source);
+            self.ways.direct_dtls |= destination == self.local_addr
+                && known.is_some_and(|p| p.evidence().first_heard.is_some());
+            self.note_dtls_datagram(Dir::In, source, datagram.len(), noted, received);
+        }
+        match str0m::net::DatagramRecv::try_from(datagram) {
+            Ok(contents) => {
+                let recv = Receive {
+                    proto: Protocol::Udp,
+                    source,
+                    destination,
+                    contents,
+                };
+                self.rtc.handle_input(Input::Receive(received, recv))?;
+            }
+            Err(e) => {
+                // Per datagram, so trace; the count is on the path lines.
+                self.paths.unparsed(source);
+                tracing::trace!(%source, bytes = datagram.len(), "skip datagram: {e:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// End the peer on the orchestrator's word, and report [`PeerEnd::Closed`]. The viewer is told
+    /// nothing here: it hears of the end from the server, or from its own ICE.
     async fn close_now(&mut self, why: &'static str) -> PeerEnd {
         tracing::debug!(why, "peer closing on the orchestrator's word");
         self.rtc.disconnect();
-        // One more drain to flush the DTLS close, then stop. An error here costs only the viewer
-        // hearing the close a little later, from ICE.
+        // Sends nothing: after `disconnect` str0m gives no output, a DTLS close_notify included
+        // (its `close` would).
         if let Err(e) = self.drain().await {
             tracing::debug!("drain after close failed: {e}");
         }
@@ -3896,6 +4015,7 @@ impl PeerLoop {
             // str0m flushed every pair and remote candidate: what the path book knew about this
             // generation's pairs, and every remote withdrawn from it, is history.
             self.paths.new_generation(Some(after.ufrag.clone()));
+            self.ways.new_generation(&after.ufrag);
             let withdrawn = std::mem::take(&mut self.follow.left);
             let hold_was = self.follow.hold.replace(Hold::SendPathAnswers);
             let moving = self.follow.moving.take();
@@ -4038,6 +4158,12 @@ impl PeerLoop {
         }
     }
 
+    /// Whether a viewer that has only relays can reach one of our candidates: a public host, or the
+    /// PC's own relay.
+    fn reachable(&self) -> bool {
+        self.public_host || self.ways.relay_open()
+    }
+
     /// Whether a re-offer's answer waits for the srflx discovery, and until when:
     /// `(since, deadline)`. `offer` is [`HOLD_RESTART`] or [`HOLD_RESENT`], for the log.
     ///
@@ -4055,7 +4181,7 @@ impl PeerLoop {
         offer: &'static str,
     ) -> Option<(Instant, Instant)> {
         let (mix, generation) = self.viewer_mix_now();
-        let need = srflx_need(mix, self.srflx_addr.is_some(), self.public_host);
+        let need = srflx_need(mix, !self.srflx_addrs.is_empty(), self.reachable());
         let running = self.srflx.as_ref();
         let Some(late) = running.filter(|_| need == SrflxNeed::Required) else {
             tracing::debug!(
@@ -4118,7 +4244,7 @@ impl PeerLoop {
             self.release_held_answer("budget").await;
         } else {
             let (mix, generation) = self.viewer_mix_now();
-            let need = srflx_need(mix, self.srflx_addr.is_some(), self.public_host);
+            let need = srflx_need(mix, !self.srflx_addrs.is_empty(), self.reachable());
             if need != SrflxNeed::Required {
                 tracing::debug!(
                     viewer_relays = mix.relay,
@@ -4144,10 +4270,11 @@ impl PeerLoop {
             ufrag = %held.ufrag,
             offer = held.offer,
             held_ms = now.saturating_duration_since(held.since).as_millis() as u64,
-            srflx = ?self.srflx_addr,
+            srflx = ?self.srflx_addrs,
             discovery_running = self.srflx.is_some(),
             "{} answer released (why=mapping_arrived: the candidate follows it at once; \
              why=budget: the discovery goes on and trickles a mapping if one comes; \
+             why=relay_opened: the candidate of the PC's own relay follows it at once; \
              why=viewer_not_relay_only: the viewer offered more than relays meanwhile)",
             held.offer
         );
@@ -4181,7 +4308,9 @@ impl PeerLoop {
         if self.stun_servers.is_empty() {
             tracing::debug!(
                 after,
-                "no STUN server in the session's ICE config: no srflx discovery after this"
+                direct_withdrawn = self.ways.direct_withdrawn,
+                "no STUN server in the session's ICE config, or the direct way is withdrawn: no \
+                 srflx discovery after this"
             );
             return;
         }
@@ -4201,7 +4330,7 @@ impl PeerLoop {
                     elapsed_ms = late.probe.elapsed_ms(now),
                     renewed_servers = renewed,
                     left_ms = late.probe.left_ms(now),
-                    current = ?self.srflx_addr,
+                    current = ?self.srflx_addrs,
                     "STUN: a srflx discovery is still running on this socket; continued into the \
                      restart's ICE generation (replies to its requests so far still count) and \
                      every server it has asked is asked again at once"
@@ -4225,7 +4354,7 @@ impl PeerLoop {
         tracing::info!(
             after,
             servers = self.stun_servers.len(),
-            current = ?self.srflx_addr,
+            current = ?self.srflx_addrs,
             "STUN: discovering the srflx mapping again on the same socket; a different one will be \
              trickled"
         );
@@ -4343,7 +4472,8 @@ impl PeerLoop {
                         after = late.after,
                         attempts = late.probe.attempts(),
                         elapsed_ms = late.probe.elapsed_ms(now),
-                        "path restored before a srflx mapping arrived; STUN retries stopped"
+                        offered = ?self.srflx_addrs,
+                        "path restored before every STUN server answered; STUN retries stopped"
                     );
                 }
                 // Whatever path came back — the same pair, or a restart's new one (which
@@ -4978,8 +5108,9 @@ impl PeerLoop {
     ///
     /// Called at the top of every turn while one is running, which before ICE connects is dozens
     /// of times a second; [`Self::srflx_wait`] makes sure the loop also wakes for it when nothing
-    /// else would. Stops for good on a mapping (see [`Self::take_srflx_reply`]), on `Connected`
-    /// or a restored path, or when the transaction's 19.75 s are up.
+    /// else would. Stops for good once every server has answered or stopped (see
+    /// [`Self::take_srflx_reply`]), on `Connected` or a restored path, or when the transaction's
+    /// 19.75 s are up.
     async fn drive_srflx(&mut self) {
         let Some(late) = self.srflx.as_mut() else {
             return;
@@ -4994,20 +5125,21 @@ impl PeerLoop {
             }
         }
         if late.probe.is_finished(now) {
-            match self.srflx_addr {
-                // A rediscovery after a restart that found nothing: the mapping already offered
-                // is all there is, which is not a new failure.
-                Some(current) => tracing::info!(
+            // A server that stayed silent where another answered, or a rediscovery after a restart
+            // that found nothing new: what is offered already is all there is, not a new failure.
+            if late.probe.has_answer() || !self.srflx_addrs.is_empty() {
+                tracing::info!(
                     after = late.after,
                     restarts = late.restarts,
                     attempts = late.probe.attempts(),
                     elapsed_ms = late.probe.elapsed_ms(now),
                     cause = late.probe.cause(),
                     servers = %late.probe.describe(),
-                    %current,
-                    "STUN: no fresh srflx mapping; the one already offered stays in use"
-                ),
-                None => tracing::warn!(
+                    current = ?self.srflx_addrs,
+                    "STUN: no further srflx mapping; what is already offered stays in use"
+                );
+            } else {
+                tracing::warn!(
                     after = late.after,
                     restarts = late.restarts,
                     attempts = late.probe.attempts(),
@@ -5016,7 +5148,7 @@ impl PeerLoop {
                     servers = %late.probe.describe(),
                     "STUN: gave up on a srflx candidate; a viewer that can reach this PC only \
                      through its relay cannot connect in this session"
-                ),
+                );
             }
             self.srflx = None;
         }
@@ -5035,18 +5167,30 @@ impl PeerLoop {
     }
 
     /// Whether a datagram was a reply to the running STUN transaction. A mapping is adopted on the
-    /// spot, which ends the transaction.
+    /// spot; the transaction goes on while another server has yet to answer.
     async fn take_srflx_reply(&mut self, source: SocketAddr, datagram: &[u8]) -> bool {
         let Some(late) = self.srflx.as_mut() else {
             return false;
         };
-        let (mapped, server) = match late.probe.handle_input(source, datagram) {
+        let input = late.probe.handle_input(source, datagram);
+        self.udp_heard |= late.probe.heard;
+        let (mapped, server) = match input {
             stun::Input::NotOurs => return false,
             stun::Input::Consumed => return true,
             stun::Input::Mapped { addr, server } => (addr, server),
         };
-        if let Some(late) = self.srflx.take() {
-            self.adopt_late_srflx(late, mapped, server).await;
+        if let Some(mut late) = self.srflx.take() {
+            late.probe.answered(server);
+            self.adopt_late_srflx(&late, mapped, server).await;
+            if late.probe.is_finished(Instant::now()) {
+                tracing::debug!(
+                    offered = ?self.srflx_addrs,
+                    servers = %late.probe.describe(),
+                    "STUN: no server is left to answer; the discovery ends"
+                );
+            } else {
+                self.srflx = Some(late);
+            }
         }
         true
     }
@@ -5056,7 +5200,7 @@ impl PeerLoop {
     ///
     /// The viewer's side of this already existed: it passes an agent's `ice` message to
     /// `addIceCandidate`, and buffers it if the answer has not been applied yet.
-    async fn adopt_late_srflx(&mut self, late: LateSrflx, mapped: SocketAddr, server: usize) {
+    async fn adopt_late_srflx(&mut self, late: &LateSrflx, mapped: SocketAddr, server: usize) {
         let now = Instant::now();
         let via = late.probe.server_name(server).to_string();
         let attempts = late.probe.attempts();
@@ -5080,14 +5224,14 @@ impl PeerLoop {
         // Already a local candidate, so already in the answer this discovery followed: str0m keeps
         // local candidates across an ICE restart. Re-adding it would make str0m replace it and
         // discard its pairs mid-check; trickling it would tell the viewer nothing new.
-        if self.srflx_addr == Some(mapped) {
+        if self.srflx_addrs.contains(&mapped) {
             tracing::info!(
                 %mapped,
                 %via,
                 attempts,
                 elapsed_ms,
                 after = late.after,
-                "STUN: the srflx mapping is unchanged and already offered; nothing to trickle"
+                "STUN: this srflx mapping is already offered; nothing to trickle"
             );
             return;
         }
@@ -5104,21 +5248,16 @@ impl PeerLoop {
             tracing::warn!(%mapped, "str0m refused the late srflx candidate as redundant");
             return;
         };
-        let ice = IceCandidate {
-            candidate: added.to_sdp_string(),
-            sdp_mid: late.sdp_mid.clone(),
-            sdp_mline_index: Some(0),
-            username_fragment: added.ufrag().map(str::to_string),
-        };
+        let ice = trickled(added, late.sdp_mid.clone());
         tracing::info!(
             attempts,
             elapsed_ms,
             after = late.after,
             restarts = late.restarts,
-            replaces = ?self.srflx_addr,
+            beside = ?self.srflx_addrs,
             "late srflx candidate {mapped} (via {via}); trickling it to the viewer"
         );
-        self.srflx_addr = Some(mapped);
+        self.srflx_addrs.push(mapped);
         if self
             .events
             .send(PeerEvent::LocalCandidate(ice))
@@ -5406,6 +5545,7 @@ impl PeerLoop {
                             .note(Dir::Out, Some(t.source), t.destination, &t.contents, at);
                     // Everything str0m sends but its STUN checks and replies goes to its send pair.
                     if noted.kind != Kind::Stun {
+                        self.ways.sent_from = Some(t.source);
                         self.note_send_path(t.destination, at);
                     }
                     if noted.kind == Kind::Dtls {
@@ -5416,6 +5556,10 @@ impl PeerLoop {
                             noted,
                             at,
                         );
+                    }
+                    if self.ways.is_relayed(Some(t.source)) {
+                        self.send_by_relay(&t, noted.kind);
+                        continue;
                     }
                     match self.socket.send_to(&t.contents, t.destination).await {
                         // The summary's `bytes_socket`/`bytes_relay`: what the socket took.
@@ -5465,7 +5609,8 @@ impl PeerLoop {
                     tracing::info!(
                         attempts = late.probe.attempts(),
                         elapsed_ms = late.probe.elapsed_ms(Instant::now()),
-                        "connected before a srflx candidate arrived; STUN retries stopped"
+                        offered = ?self.srflx_addrs,
+                        "connected before every STUN server answered; STUN retries stopped"
                     );
                 }
                 if self.events.send(PeerEvent::Connected).await.is_err() {
@@ -5820,7 +5965,11 @@ impl PeerLoop {
             describe_remote(&self.remote_candidates, destination);
         // Before `note_path_change` moves the count: the controller reads the kind when it sees
         // the count move. See [`Peer::path_kind`].
-        let kind = path_kind_of(&self.remote_candidates, destination);
+        let kind = if self.ways.is_relayed(Some(source)) {
+            PATH_KIND_RELAY
+        } else {
+            path_kind_of(&self.remote_candidates, destination)
+        };
         let was = self.path_kind.swap(kind, Ordering::Relaxed);
         tracing::debug!(
             why,
@@ -5832,7 +5981,7 @@ impl PeerLoop {
             why,
             local = %source,
             local_kind = self.local_kind(source),
-            local_srflx = %self.srflx_addr.map_or_else(|| "-".to_string(), |a| a.to_string()),
+            local_srflx = %addr_list(&self.srflx_addrs),
             remote = %destination,
             remote_kind = %remote_kind,
             remote_proto = %remote_proto,
@@ -5848,6 +5997,7 @@ impl PeerLoop {
     /// (a host candidate, or the base of the srflx one), or `unknown`.
     fn local_kind(&self, local: SocketAddr) -> &'static str {
         match local.ip() {
+            _ if self.ways.is_relayed(Some(local)) => "relay",
             IpAddr::V4(v4) if self.own_ips.contains(&v4) => "host",
             _ => "unknown",
         }
@@ -6178,7 +6328,7 @@ impl PeerLoop {
             why,
             local = %pair.0,
             local_kind = self.local_kind(pair.0),
-            local_srflx = %self.srflx_addr.map_or_else(|| "-".to_string(), |a| a.to_string()),
+            local_srflx = %addr_list(&self.srflx_addrs),
             remote = %pair.1,
             remote_kind = %remote_kind,
             remote_proto = %remote_proto,
@@ -6338,8 +6488,12 @@ impl PeerLoop {
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             // str0m sends from its one host base (`local_addr`): a srflx candidate on the same base
             // forms only pairs it prunes as redundant (`is-0.11.0/src/agent.rs:851-897`), so the
-            // pair's local end is the host candidate whenever there is a pair at all.
-            pair_local_kind: remote.map(|_| "host"),
+            // pair's local end is the host candidate whenever there is a pair at all — or the PC's own
+            // relay, when it sends from there.
+            pair_local_kind: remote.map(|_| match self.ways.is_relayed(self.ways.sent_from) {
+                true => "relay",
+                false => "host",
+            }),
             pair_remote_kind,
             relay_transport,
         }
@@ -7169,6 +7323,8 @@ fn local_ipv4s() -> Vec<Ipv4Addr> {
 
 #[cfg(test)]
 mod tests {
+    mod own_relay;
+
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -7805,7 +7961,20 @@ mod tests {
         api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
         api.add_channel(CHANNEL_INPUT.to_string());
         let (offer, _pending) = api.apply().expect("an offer");
-        offer.to_sdp_string()
+        let offer = offer.to_sdp_string();
+        if same_mids(&offer) {
+            return viewer_like_offer();
+        }
+        offer
+    }
+
+    /// Whether both m-lines of a str0m viewer's offer got one mid. str0m draws each at random, one of
+    /// 216 000, and does not compare the two; its viewer then refuses the answer. A browser numbers
+    /// them, and the agent makes no offers.
+    fn same_mids(offer: &str) -> bool {
+        let mut mids = offer.lines().filter(|l| l.starts_with("a=mid:"));
+        let first = mids.next().expect("the video's mid");
+        mids.any(|mid| mid == first)
     }
 
     /// The SDP line in the log answers "which codec, which extensions, which candidates" and never
@@ -7957,6 +8126,59 @@ mod tests {
             !matches!(next, Ok(Some(PeerEvent::LocalCandidate(_)))),
             "{next:?}"
         );
+        peer.closer.close();
+    }
+
+    /// A PC whose VPN lets some addresses past the tunnel shows each STUN server another mapping:
+    /// every distinct one reaches the viewer. The answer waits for the first only.
+    #[tokio::test]
+    async fn every_distinct_mapping_is_offered_and_only_the_first_is_waited_for() {
+        use crate::stun::test_server;
+        let addr = |s: &str| s.parse::<SocketAddr>().expect("addr");
+        let (tunnel, home) = (addr("203.0.113.8:40001"), addr("198.51.100.7:52000"));
+        let (prompt, _) = test_server::spawn(0, tunnel).await;
+        // Its first two requests are lost: it answers at 750 ms, after the answer went out.
+        let (late, _) = test_server::spawn(2, home).await;
+        // The first one's mapping again, later still, and a server that never answers.
+        let (same, asked_same) = test_server::spawn(2, tunnel).await;
+        let (dead, _) = test_server::spawn(u32::MAX, tunnel).await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let t0 = Instant::now();
+        let mut peer = spawn_peer_on(
+            socket,
+            &viewer_like_offer(),
+            [prompt, late, same, dead].map(|a| a.to_string()).to_vec(),
+            Tuning::default(),
+        )
+        .await
+        .expect("a peer");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "no server but the first is waited for: {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            peer.answer_sdp.contains("203.0.113.8 40001 typ srflx")
+                && !peer.answer_sdp.contains("198.51.100.7"),
+            "{}",
+            peer.answer_sdp
+        );
+        let mut trickled = Vec::new();
+        let until = tokio::time::Instant::now() + Duration::from_millis(1_600);
+        while let Ok(Some(event)) = tokio::time::timeout_at(until, peer.events.recv()).await {
+            if let PeerEvent::LocalCandidate(c) = event {
+                trickled.push(c);
+            }
+        }
+        assert_eq!(asked_same.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(trickled.len(), 1, "the other mapping, once: {trickled:?}");
+        assert!(
+            trickled[0]
+                .candidate
+                .contains(" 198.51.100.7 52000 typ srflx"),
+            "{trickled:?}"
+        );
+        assert_eq!(trickled[0].sdp_mid, first_mid(&peer.answer_sdp));
         peer.closer.close();
     }
 
@@ -8748,6 +8970,9 @@ mod tests {
         /// Datagrams larger than this, on their way to the viewer, are lost: a path that carries a
         /// STUN check and not a DTLS flight, as some VPNs seem to. `None` loses nothing.
         drop_in_over: Option<usize>,
+        /// Datagrams lost on the network, either way: by the agent's address they go to or come from,
+        /// and what they are.
+        lost: Option<Lost>,
         /// A second path that carries the viewer's checks to the agent and nothing back. See
         /// [`TestViewer::haunt`].
         ghost: Option<Ghost>,
@@ -8760,6 +8985,8 @@ mod tests {
         /// Video frames str0m handed the viewer whole (`Event::MediaData`).
         frames: u32,
     }
+
+    type Lost = Box<dyn FnMut(SocketAddr, crate::paths::Kind) -> bool>;
 
     /// A one-way path: an iPhone's srflx address behind its VPN, which delivers the phone's checks
     /// to the agent and nothing of the agent's to the phone.
@@ -8822,13 +9049,28 @@ mod tests {
             lite: bool,
             cursor: bool,
         ) -> (Self, String, SdpPendingOffer) {
+            Self::timed(socket, lite, cursor, None)
+        }
+
+        /// `timing`: how soon the viewer finds a pair dead, as the agent's own.
+        fn timed(
+            socket: UdpSocket,
+            lite: bool,
+            cursor: bool,
+            timing: Option<IceTiming>,
+        ) -> (Self, String, SdpPendingOffer) {
             let addr = socket.local_addr().expect("viewer addr");
-            let mut rtc = Rtc::builder()
+            let mut config = Rtc::builder()
                 .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
                 .clear_codecs()
                 .enable_h264(true)
-                .set_ice_lite(lite)
-                .build(Instant::now());
+                .set_ice_lite(lite);
+            if let Some(t) = timing {
+                config.set_initial_stun_rto(t.initial_rto);
+                config.set_max_stun_rto(t.max_rto);
+                config.set_max_stun_retransmits(t.retransmits);
+            }
+            let mut rtc = config.build(Instant::now());
             rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));
             let mut api = rtc.sdp_api();
             api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
@@ -8842,19 +9084,24 @@ mod tests {
                 })
             });
             let (offer, pending) = api.apply().expect("an offer");
+            let offer = offer.to_sdp_string();
+            if same_mids(&offer) {
+                return Self::timed(socket, lite, cursor.is_some(), timing);
+            }
             let viewer = Self {
                 rtc,
                 socket,
                 addr,
                 buf: vec![0; 2048],
                 drop_in_over: None,
+                lost: None,
                 ghost: None,
                 input,
                 cursor,
                 heard: Vec::new(),
                 frames: 0,
             };
-            (viewer, offer.to_sdp_string(), pending)
+            (viewer, offer, pending)
         }
 
         /// Write `text` on the viewer's `input` channel, as the Mini App sends `vis` or a move.
@@ -8962,6 +9209,10 @@ mod tests {
                                     let _ = ghost.socket.send_to(&t.contents, t.destination).await;
                                 }
                             }
+                            let kind = crate::paths::Kind::of(&t.contents);
+                            if self.lost.as_mut().is_some_and(|l| l(t.destination, kind)) {
+                                continue;
+                            }
                             // Candidates on TEST-NET addresses are unreachable by design.
                             let _ = self.socket.send_to(&t.contents, t.destination).await;
                         }
@@ -8987,6 +9238,10 @@ mod tests {
                         // Windows reports an ICMP port-unreachable as an error on the next receive.
                         let Ok((n, source)) = res else { continue };
                         if self.drop_in_over.is_some_and(|max| n > max) {
+                            continue;
+                        }
+                        let kind = crate::paths::Kind::of(&self.buf[..n]);
+                        if self.lost.as_mut().is_some_and(|l| l(source, kind)) {
                             continue;
                         }
                         let Ok(contents) = DatagramRecv::try_from(&self.buf[..n]) else {
@@ -9192,6 +9447,12 @@ mod tests {
         }
     }
 
+    const FAST_CHECKS: IceTiming = IceTiming {
+        initial_rto: Duration::from_millis(100),
+        max_rto: Duration::from_millis(300),
+        retransmits: 4,
+    };
+
     /// Loopback host candidates, so ICE between the two ends is deterministic on any machine.
     fn loopback(ice_grace: Duration, fast_checks: bool) -> Tuning {
         Tuning {
@@ -9201,17 +9462,17 @@ mod tests {
             host_ips: Some(vec![Ipv4Addr::LOCALHOST]),
             // Four unanswered checks 100..300 ms apart, then 300 ms: a dead path is noticed in
             // about 1.3 s instead of 20.
-            ice_timing: fast_checks.then_some(IceTiming {
-                initial_rto: Duration::from_millis(100),
-                max_rto: Duration::from_millis(300),
-                retransmits: 4,
-            }),
+            ice_timing: fast_checks.then_some(FAST_CHECKS),
             shaper: None,
             follow_viewer: true,
             relay_only_answer_budget: crate::stun::RELAY_ONLY_ANSWER_BUDGET,
             // No multicast from a test: a name nobody gave it fails at once.
             mdns: mdns_table(&[], Duration::ZERO).0,
             hooks: None,
+            pc_relay: None,
+            server: None,
+            hint_after: super::way_hint::HINT_AFTER,
+            route_to: |_| None,
         }
     }
 

@@ -369,6 +369,7 @@ pub(crate) mod tests {
         lost: 0,
         delivered: 0,
         episodes: 0,
+        layout: None,
     };
 
     /// Blocked sets the highlight, in memory and in config.json, and the live flag; neither is

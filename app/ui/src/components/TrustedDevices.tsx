@@ -4,11 +4,18 @@ import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from 
 
 import { useLanguage, useT } from "../i18n";
 import { dayKey, dayTitle, timeText } from "../lib/journal";
-import { devicesParty, partyQuestionGone } from "../lib/party";
+import {
+  devicesParty,
+  leaveNotes,
+  onlyPartyHolds,
+  partyQuestionGone,
+  type RevokeKey,
+} from "../lib/party";
 import { cn } from "../lib/utils";
 import {
   attemptAllow,
   attemptHide,
+  type BindingDto,
   confirmTrustedDevice,
   getTrusted,
   leaveParty,
@@ -313,13 +320,21 @@ const DEPENDENTS = {
 } as const satisfies Forms;
 
 /**
- * The main card's «Доступ» line: the topmost layer in force — or, in amber, that nobody connects
- * while the list is damaged and the mode is on (a damaged list's mode is the mode file's, on when it
- * says nothing: so «unknown» reads as on here).
+ * Nobody can connect: the list is damaged while the mode is on (a damaged list's mode is the mode
+ * file's, on when it says nothing: so «unknown» reads as on here). The one reading for the hero
+ * (`StatusHero`) and the «Доступ» line; false until the list has been read.
+ */
+export function listShutsEveryone(trusted: TrustedDto | null): boolean {
+  return trusted !== null && trusted.state === "damaged" && trusted.trusted_mode;
+}
+
+/**
+ * The main card's «Доступ» line: the topmost layer in force — or, in amber, why nobody can connect
+ * (`listShutsEveryone`), under the hero's «Подключение недоступно».
  */
 export function homeAccessLine(t: T, trusted: TrustedDto): { text: string; attention: boolean } {
-  if (trusted.state === "damaged" && trusted.trusted_mode) {
-    return { text: t("app.trustedHomeDamaged"), attention: true };
+  if (listShutsEveryone(trusted)) {
+    return { text: t("app.trustedHomeUnreadable"), attention: true };
   }
   return {
     text: trusted.trusted_mode ? t("app.trustedHomeOn") : t("app.trustedHomeBase"),
@@ -348,6 +363,8 @@ function failureText(t: T, code: TrustedError | "slow"): string | null {
       return t("app.trustedSaveFailed");
     case "no_owner_device":
       return t("app.trustedOnOwnerMissing");
+    case "own_device_undecided":
+      return t("app.trustedOnDecideOwn");
     default:
       return null;
   }
@@ -551,16 +568,15 @@ export function followList(asking: Asking, trusted: TrustedDto): Asking {
 
 /**
  * The «Включить…?» review again after a row's question asked from it ended: none over a damaged
- * or unread list; the list's token only while the window is clean and the row's question did not
- * close because a session came (`heldForGood`) — the review never takes a window it was not opened
- * in, it is held and asked again.
+ * or unread list; the list's token only while the window is clean, else it is held. Not called when
+ * the row's question closed because a session came: the review closes with it.
  */
-export function reviewAgain(trusted: TrustedDto | null, heldForGood: boolean): Asking | null {
+export function reviewAgain(trusted: TrustedDto | null): Asking | null {
   if (trusted === null || trusted.state === "damaged") return null;
   return {
     kind: "mode",
     on: true,
-    token: trusted.clean && !heldForGood ? trusted.token : null,
+    token: trusted.clean ? trusted.token : null,
     spent: false,
   };
 }
@@ -815,6 +831,15 @@ export function modeBlocked(trusted: TrustedDto | null): boolean {
   return trusted !== null && modeNeeds(trusted) !== null;
 }
 
+/**
+ * Whether the enable dialog's «Включить» waits for the owner's answer about his own devices
+ * (`app.trustedOnDecideOwn`), as the agent reads them. The switch itself stays offered
+ * (`modeNeeds`): the answers are given in its dialog, under «Владелец».
+ */
+export function modeUndecided(trusted: TrustedDto | null): boolean {
+  return trusted?.trusted_mode === false && trusted.owner_device === "needs_decision";
+}
+
 /** Says once per change why the switch is not offered. */
 function useModeNeedsLog(needs: ReturnType<typeof modeNeeds>) {
   useEffect(() => {
@@ -857,7 +882,7 @@ export function TrustedLayers({
             {t("app.trustedTitle")}
           </label>
           <p id={modeAbout} className="mt-0.5 text-balance text-hint text-muted">
-            {/* One note in both states: what the mode does, not whether it is on. */}
+            {/* One note in both states: what the mode does when on, and what it is for. */}
             {t("app.trustedAboutOn")}
           </p>
           {needs === null ? null : (
@@ -1186,6 +1211,8 @@ export type Asking =
       count: number;
       /** A party guest's: the party their devices came by, which the note names; null otherwise. */
       party: string | null;
+      /** That party is all that lets them in (`onlyPartyHolds`): leaving it closes the PC to them. */
+      partyOnly: boolean;
     }
   | {
       kind: "allow";
@@ -1240,12 +1267,20 @@ export interface TrustedPeopleView {
   /** The ids with a binding: who can connect at all. */
   bound: number[];
   /**
-   * The ids whose open row draws «Отвязать» (`AccessScreen` `unbindShown`, the row's own reading):
-   * «Удалить из доверенных?» names that button only for them (`untrustLines`).
+   * The ids whose open row draws «Отвязать» or «Убрать доступ» (`AccessScreen` `unbindShown`, the
+   * row's own reading) and whom no party holds here, with the button's words: «Удалить из
+   * доверенных?» names that button only for them (`untrustLines`).
    */
-  unbinds: number[];
+  unbinds: ReadonlyMap<number, RevokeKey>;
+  /** The bindings: who has personal access and which parties hold whom. */
+  bindings: readonly BindingDto[];
   /** The ids the bindings name the owner. */
   owners: number[];
+}
+
+/** The person's binding, or null: none. */
+function bindingOf(view: TrustedPeopleView, userId: number): BindingDto | null {
+  return view.bindings.find((b) => b.telegram_user_id === userId) ?? null;
 }
 
 /** A person in the review before the mode goes on. */
@@ -1260,9 +1295,9 @@ export interface ReviewPerson {
 
 /**
  * The review before the mode goes on (§10.2), by people: «Владелец» — every device of the owner,
- * confirmed or not; «Гости» — every guest's devices; «Пытались подключиться» — everyone with
- * attempts; «Ещё не подключались с ключом доступа» — the bound with no device, an owner by the
- * bindings among them (`wontConnect`).
+ * confirmed or not, and his attempts, what still needs his decision first (it holds «Включить»);
+ * «Гости» — every guest's devices; «Пытались подключиться» — everyone else with attempts. Who has
+ * no device at all is named over the review (`wontConnect`, `MissingLine`).
  */
 export function reviewOf(
   trusted: TrustedDto | null,
@@ -1271,13 +1306,12 @@ export function reviewOf(
   owner: ReviewPerson[];
   guests: ReviewPerson[];
   attempts: ReviewPerson[];
-  missing: string[];
 } {
   const owner: ReviewPerson[] = [];
   const guests: ReviewPerson[] = [];
   const attempts: ReviewPerson[] = [];
   if (trusted === null || trusted.state === "damaged") {
-    return { owner, guests, attempts, missing: [] };
+    return { owner, guests, attempts };
   }
   for (const p of trusted.people) {
     const id = p.telegram_user_id;
@@ -1288,11 +1322,20 @@ export function reviewOf(
       attempts: p.attempts ?? [],
       owner: view.owners.includes(id) || p.role === "owner",
     };
-    if (person.devices.length > 0) (person.owner ? owner : guests).push(person);
+    if (person.owner) {
+      if (person.devices.length + person.attempts.length > 0) owner.push(person);
+      continue;
+    }
+    if (person.devices.length > 0) guests.push(person);
     if (person.attempts.length > 0) attempts.push(person);
   }
-  const { missing } = wontConnect(trusted, view);
-  return { owner, guests, attempts, missing };
+  for (const p of owner) {
+    p.devices = [...p.devices].sort((a, b) => Number(b.unconfirmed) - Number(a.unconfirmed));
+  }
+  // Two owners (one by the bindings, one by a key here): the one with something undecided first.
+  const rank = (p: ReviewPerson) => (p.attempts.length > 0 ? 0 : p.devices[0]?.unconfirmed ? 1 : 2);
+  owner.sort((a, b) => rank(a) - rank(b));
+  return { owner, guests, attempts };
 }
 
 /** What the review's rows do: the list's own presses, each asking its own question. */
@@ -1367,13 +1410,6 @@ export function useTrustedQuestions(
   }, [locked]);
   /** `slow`: the list as it was when the write went on in the background; cleared once it moves. */
   const [slowFrom, setSlowFrom] = useState<string | null>(null);
-  /** A question closed because its window passed: «Сейчас идёт сеанс…» under the layers a while. */
-  const [heldClosed, setHeldClosed] = useState(false);
-  useEffect(() => {
-    if (!heldClosed) return;
-    const id = window.setTimeout(() => setHeldClosed(false), 15_000);
-    return () => window.clearTimeout(id);
-  }, [heldClosed]);
   /** The list as it is when an answer comes, not as it was at the press. */
   const trustedNow = useRef(trusted);
   trustedNow.current = trusted;
@@ -1482,32 +1518,30 @@ export function useTrustedQuestions(
   useEffect(() => {
     if (!fromReview || asking !== null || sending) return;
     setFromReview(false);
-    const again = reviewAgain(trusted, heldClosed);
+    const again = reviewAgain(trusted);
     if (again === null) return;
-    const said = heldClosed
-      ? "the row's question closed as a session came: held, no token"
-      : trusted?.clean
-        ? "clean, token taken"
-        : "not clean: held";
+    const said = trusted?.clean ? "clean, token taken" : "not clean: held";
     // biome-ignore lint/suspicious/noConsole: once per row question asked from the review
     console.debug(`[access] back to the «Включить…?» review (window ${said})`);
     setAsking(again);
-  }, [fromReview, asking, sending, trusted, heldClosed]);
+  }, [fromReview, asking, sending, trusted]);
 
   // A question held for good (no token taken as it opened, `session` answered, or the token moved)
-  // while no session is on any more: it cannot pass, and a reopen takes a fresh token — closed.
+  // while no session is on any more: it cannot pass, and a reopen takes a fresh token — closed,
+  // with nothing said, and the review a row's question was asked from does not come back: a window
+  // it was not opened in is taken only by a new press.
   useEffect(() => {
     if (asking === null || trusted === null || sending || !trusted.clean) return;
     const held = questionHold(asking, trusted);
     if (held === null) return;
     // biome-ignore lint/suspicious/noConsole: once per question overtaken by the window
     console.debug(
-      `[access] ${asking.kind} question closed: ${held}, and no session is on now — ask again for a fresh window`,
+      `[access] ${asking.kind} question closed: ${held}, and no session is on now — ask again for a fresh window${fromReview ? " (its «Включить…?» review closes with it)" : ""}`,
     );
     setAsking(null);
     setFailure(null);
-    setHeldClosed(true);
-  }, [asking, trusted, sending]);
+    setFromReview(false);
+  }, [asking, trusted, sending, fromReview]);
 
   /** A new press: the last presses' notes go, but «Устройство другого человека» (it still holds). */
   const freshNotes = () =>
@@ -1533,7 +1567,6 @@ export function useTrustedQuestions(
     console.debug(`[access] ${said}: asking`);
     freshNotes();
     setFailure(null);
-    setHeldClosed(false);
     setAsking(a);
   };
 
@@ -1549,10 +1582,10 @@ export function useTrustedQuestions(
     );
 
   const askRemove = (userId: number, device: TrustedDeviceDto) => {
-    const unbind = view.unbinds.includes(userId);
+    const unbind = view.unbinds.get(userId);
     open(
       { kind: "remove", userId, user: nameOf(userId), device },
-      `«Удалить из доверенных» pressed on #${userId}, key ${device.key_short} (${device.kind ?? "unknown"}, ${device.dependents} dependent(s)${device.in_session ? ", in a session now" : ""}${unbind ? ", the row has «Отвязать»" : ", no «Отвязать» on the row"})`,
+      `«Удалить из доверенных» pressed on #${userId}, key ${device.key_short} (${device.kind ?? "unknown"}, ${device.dependents} dependent(s)${device.in_session ? ", in a session now" : ""}${unbind ? `, the row has ${unbind}` : ", no «Отвязать» on the row"})`,
     );
   };
 
@@ -1582,10 +1615,13 @@ export function useTrustedQuestions(
   const askRemovePerson = (userId: number) => {
     const devices = devicesOf(trusted, userId);
     const count = devices?.length ?? 0;
-    const party = devicesParty(trusted, devices);
+    const binding = bindingOf(view, userId);
+    const held = devicesParty(trusted, devices, binding);
+    const party = held?.party ?? null;
+    const partyOnly = held !== null && onlyPartyHolds(binding, held.party_id);
     open(
-      { kind: "person", userId, user: nameOf(userId), count, party },
-      `«Удалить все устройства» pressed on #${userId} (${count} device(s)${party === null ? "" : ", a party guest: the party's note"})`,
+      { kind: "person", userId, user: nameOf(userId), count, party, partyOnly },
+      `«Удалить все устройства» pressed on #${userId} (${count} device(s)${party === null ? "" : `, a party guest: the party's note, ${partyOnly ? "nothing else holds them" : "something else holds them too"}`})`,
     );
   };
 
@@ -1892,12 +1928,7 @@ export function useTrustedQuestions(
     repair,
     repairing,
     repairNotice: repairFailure === null ? null : failureText(t, repairFailure),
-    notice:
-      slowFrom !== null
-        ? t("app.trustedSaveSlow")
-        : heldClosed
-          ? t("app.trustedBusySession")
-          : null,
+    notice: slowFrom !== null ? t("app.trustedSaveSlow") : null,
     dialog,
   };
 }
@@ -1983,7 +2014,8 @@ function questionDialog(
       return (
         <RemoveDialog
           asking={asking}
-          unbind={view.unbinds.includes(asking.userId)}
+          unbind={view.unbinds.get(asking.userId) ?? null}
+          binding={bindingOf(view, asking.userId)}
           trusted={trusted}
           {...props}
         />
@@ -1999,7 +2031,14 @@ function questionDialog(
         />
       );
     case "person":
-      return <RemovePersonDialog asking={asking} {...props} />;
+      return (
+        <RemovePersonDialog
+          asking={asking}
+          mode={trusted?.trusted_mode ?? false}
+          named={leaveNamed(trusted)}
+          {...props}
+        />
+      );
     case "allow":
       return (
         <AllowDialog
@@ -2018,7 +2057,9 @@ function questionDialog(
     case "reset":
       return <ResetDialog trusted={trusted} {...props} />;
     case "party":
-      return <PartyLeaveDialog asking={asking} {...props} />;
+      return (
+        <PartyLeaveDialog asking={asking} trusted={trusted} bindings={view.bindings} {...props} />
+      );
   }
 }
 
@@ -2035,7 +2076,7 @@ interface QuestionProps {
  * action (`hold`: a session is on) or how the last press went. The action waits (`aria-disabled`,
  * focus kept) while its command runs and while held.
  */
-function Question({
+export function Question({
   title,
   lines,
   action,
@@ -2073,7 +2114,9 @@ function Question({
         role="status"
         className={cn(
           "text-body empty:hidden",
-          failure !== null && failure !== "session" ? "text-danger" : "text-attention",
+          failure !== null && failure !== "session" && failure !== "own_device_undecided"
+            ? "text-danger"
+            : "text-attention",
         )}
       >
         {said}
@@ -2114,11 +2157,11 @@ function Question({
 }
 
 /**
- * «Включить…?» shows who will not connect through the review sections (`ReviewSections`), under
- * the owner-device warning when there is none. Both actions wait while a session locks changes;
- * turning on also observes the question's clean-window token.
+ * «Включить…?» says what the mode does and, right under it, who will not connect (`MissingLine`);
+ * then the owner-device warning when there is none, and the review (`ReviewSections`). Both actions
+ * wait while a session locks changes; turning on also observes the question's clean-window token.
  */
-function ModeDialog({
+export function ModeDialog({
   on,
   trusted,
   view,
@@ -2137,9 +2180,10 @@ function ModeDialog({
   const { locale } = useLanguage();
   const { missing, owners, unconfirmed } = wontConnect(on ? trusted : null, view);
   const blocked = modeBlocked(trusted);
+  const undecided = modeUndecided(trusted);
   useModeLog(
     on,
-    { missing: missing.length, owners, blocked },
+    { missing: missing.length, owners, blocked, undecided },
     unconfirmed.length,
     trusted?.clean ?? false,
     locale,
@@ -2155,12 +2199,17 @@ function ModeDialog({
       />
     );
   }
-  const lines: ReactNode[] = [t("app.trustedOnNote")];
+  // One line to the question, so the review under it keeps its place when the names come or go.
+  const lines: ReactNode[] = [
+    <div key="note" className="flex flex-col gap-2">
+      <p>{t("app.trustedOnNote")}</p>
+      <MissingLine names={missing} />
+    </div>,
+  ];
   // No confirmed owner-role device here (it went while the dialog was open, or an older list never
   // had one): «Включить» waits, and says what to do. The agent's reading (`owner_device`), not
   // worked out here. With one — anyone's — the switch is open, and an owner by the bindings with
-  // no device of his own is named once, with the others who will not connect (the review's
-  // «Ещё не подключались с ключом доступа»).
+  // no device of his own is named once, with the others who will not connect (`MissingLine`).
   if (blocked) {
     lines.push(
       <div>
@@ -2179,18 +2228,32 @@ function ModeDialog({
       lines={lines}
       action={t("app.trustedOnAction")}
       actionVariant="primary"
-      hold={hold}
+      hold={hold ?? (undecided ? t("app.trustedOnDecideOwn") : null)}
       gated={blocked}
       {...props}
     />
   );
 }
 
+/** «Не подключится, пока нет доверенного устройства: …»: who will not; nothing when all have one. */
+export function MissingLine({ names }: { names: string[] }) {
+  const t = useT();
+  const [only] = names;
+  if (only === undefined) return null;
+  return (
+    <p className="text-balance text-attention">
+      {names.length === 1
+        ? t("app.trustedOnMissingOne", { name: only })
+        : t("app.trustedOnMissingMany", { names: names.join(", ") })}
+    </p>
+  );
+}
+
 /**
  * The review's sections under «Включить…?»'s intro, each under its heading and only when it has
- * someone: the owner's devices, the guests', the attempts, then who has no device at all. Every
- * row has the list's own actions — «Подтвердить» / «Удалить», «Разрешить» / «Скрыть» — which ask
- * their own question and bring the review back after it; a session locks them as it locks the list.
+ * someone: the owner's attempts and devices, the guests' devices, the others' attempts. Every row
+ * has the list's own actions — «Подтвердить» / «Удалить», «Разрешить» / «Скрыть» — which ask their
+ * own question and bring the review back after it; a session locks them as it locks the list.
  */
 function ReviewSections({
   trusted,
@@ -2204,13 +2267,36 @@ function ReviewSections({
   review: ReviewActions;
 }) {
   const t = useT();
-  const { owner, guests, attempts, missing } = reviewOf(trusted, view);
-  const devicesOfPeople = (people: ReviewPerson[]) =>
-    people.map((p) => (
-      <div key={p.id}>
-        <p className="mb-1 truncate text-hint text-muted" title={p.name}>
-          {p.name}
-        </p>
+  const { owner, guests, attempts } = reviewOf(trusted, view);
+  const lastTried = owner.findLast((p) => p.attempts.length > 0);
+  const about = <p className="text-balance text-hint text-muted">{t("app.trustedAttemptAbout")}</p>;
+  const personRows = (p: ReviewPerson, show: { devices?: boolean; attempts?: boolean }) => (
+    <div key={p.id}>
+      <p className="mb-1 truncate text-hint text-muted" title={p.name}>
+        {p.name}
+      </p>
+      {show.attempts ? (
+        <PersonAttempts
+          attempts={p.attempts}
+          notes={review.notes.filter((n) => n.userId === p.id)}
+          locked={locked}
+          busy={review.busy}
+          full={review.full}
+          removable={p.devices.length === 0 && !p.owner}
+          about={false}
+          onAllow={(a) => review.onAllow(p.id, a)}
+          onHide={(a) => review.onHide(p.id, a)}
+          onRemoveAttempts={() => review.onRemoveAttempts(p.id)}
+        />
+      ) : null}
+      {p === lastTried ? (
+        <div className="mb-2 flex flex-col gap-1">
+          {/* Said once in the dialog, at the end of its last attempts. */}
+          {attempts.length === 0 ? about : null}
+          <p className="text-balance text-hint text-muted">{t("app.trustedOnHideOwn")}</p>
+        </div>
+      ) : null}
+      {show.devices && p.devices.length > 0 ? (
         <PersonDevices
           devices={p.devices}
           mode
@@ -2221,48 +2307,25 @@ function ReviewSections({
           onConfirm={(d) => review.onConfirm(p.id, d)}
           onAddDevice={() => undefined}
         />
-      </div>
-    ));
-  const [onlyMissing] = missing;
+      ) : null}
+    </div>
+  );
   return (
     <div className="flex flex-col gap-3">
       {owner.length > 0 ? (
-        <ReviewSection title={t("app.trustedOnOwner")}>{devicesOfPeople(owner)}</ReviewSection>
+        <ReviewSection title={t("app.trustedOnOwner")}>
+          {owner.map((p) => personRows(p, { devices: true, attempts: true }))}
+        </ReviewSection>
       ) : null}
       {guests.length > 0 ? (
-        <ReviewSection title={t("app.trustedOnGuests")}>{devicesOfPeople(guests)}</ReviewSection>
+        <ReviewSection title={t("app.trustedOnGuests")}>
+          {guests.map((p) => personRows(p, { devices: true }))}
+        </ReviewSection>
       ) : null}
       {attempts.length > 0 ? (
         <ReviewSection title={t("app.trustedOnAttempts")}>
-          {attempts.map((p) => (
-            <div key={p.id}>
-              <p className="mb-1 truncate text-hint text-muted" title={p.name}>
-                {p.name}
-              </p>
-              <PersonAttempts
-                attempts={p.attempts}
-                notes={review.notes.filter((n) => n.userId === p.id)}
-                locked={locked}
-                busy={review.busy}
-                full={review.full}
-                removable={p.devices.length === 0 && !p.owner}
-                about={false}
-                onAllow={(a) => review.onAllow(p.id, a)}
-                onHide={(a) => review.onHide(p.id, a)}
-                onRemoveAttempts={() => review.onRemoveAttempts(p.id)}
-              />
-            </div>
-          ))}
-          <p className="text-balance text-hint text-muted">{t("app.trustedAttemptAbout")}</p>
-        </ReviewSection>
-      ) : null}
-      {onlyMissing !== undefined ? (
-        <ReviewSection title={t("app.trustedOnNoKey")}>
-          <p className="text-balance text-attention">
-            {missing.length === 1
-              ? t("app.trustedOnMissingOne", { name: onlyMissing })
-              : t("app.trustedOnMissingMany", { names: missing.join(", ") })}
-          </p>
+          {attempts.map((p) => personRows(p, { attempts: true }))}
+          {about}
         </ReviewSection>
       ) : null}
     </div>
@@ -2282,9 +2345,9 @@ function ReviewSection({ title, children }: { title: string; children: ReactNode
 /**
  * Who will not connect once the mode is on: people with access and no device at all — an owner by
  * the bindings among them (`owners` counts those, for the log) — and the unconfirmed devices of
- * the others. Nothing without a list.
+ * the others. Nothing without a list, or with a damaged one: it names nobody.
  */
-function wontConnect(
+export function wontConnect(
   trusted: TrustedDto | null,
   view: TrustedPeopleView,
 ): {
@@ -2295,7 +2358,7 @@ function wontConnect(
   const missing: string[] = [];
   let owners = 0;
   const unconfirmed: { user: string; device: TrustedDeviceDto }[] = [];
-  if (trusted === null) return { missing, owners, unconfirmed };
+  if (trusted === null || trusted.state === "damaged") return { missing, owners, unconfirmed };
   for (const id of view.bound) {
     const devices = devicesOf(trusted, id) ?? [];
     const user = view.names.get(id) ?? `#${id}`;
@@ -2311,7 +2374,12 @@ function wontConnect(
 /** What «Включить…?» says, once per change («Выключить…?» says nothing to count). */
 function useModeLog(
   on: boolean,
-  { missing, owners, blocked }: { missing: number; owners: number; blocked: boolean },
+  {
+    missing,
+    owners,
+    blocked,
+    undecided,
+  }: { missing: number; owners: number; blocked: boolean; undecided: boolean },
   unconfirmed: number,
   clean: boolean,
   locale: Locale,
@@ -2320,46 +2388,81 @@ function useModeLog(
     if (!on) return;
     const ownersSaid = blocked
       ? "no confirmed owner device here — «Включить» held"
-      : "the switch open";
+      : undecided
+        ? "an own device of the owner's undecided — «Включить» held"
+        : "the switch open";
     // biome-ignore lint/suspicious/noConsole: once per change of the question's lines
     console.debug(
       `[access] «Включить…?»: ${missing} person(s) without a device (${owners} of them owner(s) by the bindings), ${ownersSaid}, ${unconfirmed} unconfirmed device(s), clean ${clean ? "yes" : "no — «Включить» held"} (${locale})`,
     );
-  }, [on, missing, owners, blocked, unconfirmed, clean, locale]);
+  }, [on, missing, owners, blocked, undecided, unconfirmed, clean, locale]);
+}
+
+/** «Чтобы закрыть доступ совсем…», by the button it names. */
+const CUT_OFF = {
+  "app.revokeAccess": "app.trustedUntrustCutOff",
+  "app.removeAccess": "app.trustedUntrustCutOffRemove",
+} as const satisfies Record<RevokeKey, TranslationKey>;
+
+/** «Убрать ПК из пати» carries the party's name: the PC is in several (`PartyCard`'s `named`). */
+export function leaveNamed(trusted: TrustedDto | null): boolean {
+  return (trusted?.parties?.length ?? 0) > 1;
+}
+
+/**
+ * A party's device: with nothing else to let its person in, the note names the button that leaves the
+ * party, as the party's card draws it now (`leaveNamed`).
+ */
+function partyUntrustNote(
+  t: T,
+  trusted: TrustedDto | null,
+  binding: BindingDto | null,
+  partyId: string,
+  values: { user: string; device: string; party: string },
+): string {
+  if (!onlyPartyHolds(binding, partyId)) return t("app.trustedUntrustNotePartyShort", values);
+  const key = leaveNamed(trusted)
+    ? "app.trustedUntrustNoteParty"
+    : "app.trustedUntrustNotePartyOne";
+  return t(key, values);
 }
 
 /**
  * What «Удалить из доверенных?» says about `d` of `who`: the note for the mode — on: the owner's
  * (`app.trustedUntrustNoteOwn`) when the device's person is the owner on this PC (the core's reading,
  * `allowGivesOwner`), else the guest's (`app.trustedUntrustNote`) and, only when the person's row
- * draws «Отвязать» (`who.unbind`: `TrustedPeopleView.unbinds`, the row's `unbindShown`),
- * `app.trustedUntrustCutOff` right under it; off:
+ * draws «Отвязать» or «Убрать доступ» and no party holds them (`who.unbind`:
+ * `TrustedPeopleView.unbinds`, the row's `unbindShown`), the line naming that button right under it
+ * (`app.trustedUntrustCutOff*`); off:
  * `app.trustedUntrustNoteObserve` — then «Сеанс с него прервётся сразу» while `d` is in a session, the
  * dependents' count, and their sessions' line while one of them is — all but the note in both modes.
+ * A device a party's leader let in: the party's note, which names «Убрать ПК из пати» only when that
+ * party is all that lets the person in (`who.binding`, `onlyPartyHolds`).
  * `chain`: what the list names of the dependents.
  */
 export function untrustLines(
   t: T,
   locale: Locale,
   trusted: TrustedDto | null,
-  who: { userId: number; user: string; unbind: boolean },
+  who: { userId: number; user: string; unbind: RevokeKey | null; binding?: BindingDto | null },
   d: TrustedDeviceDto,
 ): { lines: string[]; chain: { found: number; live: boolean } } {
   const mode = trusted?.trusted_mode ?? false;
   const values = { user: who.user, device: deviceName(t, d) };
   const own = allowGivesOwner(trusted, who.userId);
-  // A party's device: the note names the party, and «Убрать ПК из пати» closes the PC to them.
   const party = d.source === "party" ? partyName(trusted?.parties, d.party_id) : null;
   const lines = !mode
     ? [t("app.trustedUntrustNoteObserve", values)]
     : own
       ? [t("app.trustedUntrustNoteOwn", values)]
       : party !== null
-        ? [t("app.trustedUntrustNoteParty", { ...values, party })]
-        : [
-            t("app.trustedUntrustNote", values),
-            ...(who.unbind ? [t("app.trustedUntrustCutOff")] : []),
-          ];
+        ? [
+            partyUntrustNote(t, trusted, who.binding ?? null, d.party_id ?? "", {
+              ...values,
+              party,
+            }),
+          ]
+        : [t("app.trustedUntrustNote", values), ...(who.unbind ? [t(CUT_OFF[who.unbind])] : [])];
   // The sessions end at once in both modes (the agent's sweep ends every session a removed key
   // signed): said whenever one is live.
   if (d.in_session) lines.push(t("app.trustedUntrustLive"));
@@ -2381,12 +2484,14 @@ export function untrustLines(
 function RemoveDialog({
   asking,
   unbind,
+  binding,
   trusted,
   ...props
 }: {
   asking: Extract<Asking, { kind: "remove" }>;
-  /** The person's row draws «Отвязать» now (`TrustedPeopleView.unbinds`). */
-  unbind: boolean;
+  /** The button that ends the access on the person's row now, or null (`TrustedPeopleView.unbinds`). */
+  unbind: RevokeKey | null;
+  binding: BindingDto | null;
   trusted: TrustedDto | null;
 } & QuestionProps) {
   const t = useT();
@@ -2397,7 +2502,7 @@ function RemoveDialog({
     t,
     locale,
     trusted,
-    { userId: asking.userId, user: asking.user, unbind },
+    { userId: asking.userId, user: asking.user, unbind, binding },
     d,
   );
   const own = allowGivesOwner(trusted, asking.userId);
@@ -2499,18 +2604,25 @@ function attemptsOf(trusted: TrustedDto | null, id: number): { at: number }[] {
 }
 
 /**
- * «Убрать ПК из пати "Орлы"?»: what happens to the party's guests here, «Убрать» in red. Held, as
- * every trust question, while a session other than a confirmed owner's is on (`locked`).
+ * «Убрать ПК из пати "Орлы"?»: what happens to the party's guests here (`leaveNotes`), «Убрать» in
+ * red. Held, as every trust question, while a session other than a confirmed owner's is on
+ * (`locked`).
  */
 function PartyLeaveDialog({
   asking,
+  trusted,
+  bindings,
   ...props
-}: { asking: Extract<Asking, { kind: "party" }> } & QuestionProps) {
+}: {
+  asking: Extract<Asking, { kind: "party" }>;
+  trusted: TrustedDto | null;
+  bindings: readonly BindingDto[];
+} & QuestionProps) {
   const t = useT();
   return (
     <Question
       title={t("app.partyLeaveTitle", { party: asking.party })}
-      lines={[t("app.partyLeaveNote")]}
+      lines={leaveNotes(t, trusted, bindings, asking.partyId)}
       action={t("app.partyLeaveAction")}
       actionVariant="destructive"
       {...props}
@@ -2519,23 +2631,56 @@ function PartyLeaveDialog({
 }
 
 /**
+ * What «Удалить все устройства?» says: for a party guest that the devices will not come back through
+ * the party — or, with the mode off, that they still connect through it — and, when that party is
+ * all that lets them in, that leaving it closes the PC to them. `named`: that button carries the
+ * party's name now (`leaveNamed`).
+ */
+export function removePersonNote(
+  t: T,
+  asking: Extract<Asking, { kind: "person" }>,
+  mode: boolean,
+  named: boolean,
+): string {
+  const { user, count, party, partyOnly } = asking;
+  if (party === null) return t("app.trustedRemovePersonNote", { user, count });
+  if (partyOnly) {
+    if (named) {
+      const key = mode
+        ? "app.trustedRemovePersonNoteParty"
+        : "app.trustedRemovePersonNotePartyObserve";
+      return t(key, { user, party });
+    }
+    const key = mode
+      ? "app.trustedRemovePersonNotePartyOne"
+      : "app.trustedRemovePersonNotePartyObserveOne";
+    return t(key, { user });
+  }
+  const key = mode
+    ? "app.trustedRemovePersonNotePartyShort"
+    : "app.trustedRemovePersonNotePartyObserveShort";
+  return t(key, { user });
+}
+
+/**
  * «Удалить все устройства?» for a person with no access left, or a party guest's under a party's
- * card — then the note says they will not come back through the party
- * (`app.trustedRemovePersonNoteParty`).
+ * card (`removePersonNote`).
  */
 function RemovePersonDialog({
   asking,
+  mode,
+  named,
   ...props
-}: { asking: Extract<Asking, { kind: "person" }> } & QuestionProps) {
+}: {
+  asking: Extract<Asking, { kind: "person" }>;
+  mode: boolean;
+  named: boolean;
+} & QuestionProps) {
   const t = useT();
   return (
     <Question
       title={t("app.trustedRemovePersonTitle")}
-      lines={[
-        asking.party === null
-          ? t("app.trustedRemovePersonNote", { user: asking.user, count: asking.count })
-          : t("app.trustedRemovePersonNoteParty", { user: asking.user, party: asking.party }),
-      ]}
+      lines={[removePersonNote(t, asking, mode, named)]}
       action={t("app.trustedRemovePersonAction")}
       actionVariant="destructive"
       {...props}

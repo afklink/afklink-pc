@@ -90,7 +90,7 @@ const HEADER_READ: u64 = 4096;
 /// `report.json`. The game's settings too, so a report says whether «Только игра» or the game
 /// helper was on: a switch that is off is not in the file at all, as config.json writes it —
 /// absent is off. The paths in them go with the account's folder masked ([`CONFIG_PATHS`]).
-pub(crate) const CONFIG_FIELDS: [&str; 15] = [
+pub(crate) const CONFIG_FIELDS: [&str; 17] = [
     "device_id",
     "server_url",
     "name",
@@ -100,6 +100,8 @@ pub(crate) const CONFIG_FIELDS: [&str; 15] = [
     "autostart",
     "log_level",
     "auto_update",
+    "dark_screen",
+    "keep_awake",
     "game_only",
     "game_only_for_guests",
     "game",
@@ -2131,6 +2133,7 @@ mod tests {
             "device_id": "d",
             "game_only": true,
             "game_only_for_guests": true,
+            "whole_screen_guests": [5_000_000_002_i64],
             "game_helper": true,
             "game": {
                 "exe_path": r"C:\Users\Иван Петров\Games\Scryde\ScrydeGame.bin",
@@ -2141,8 +2144,10 @@ mod tests {
             "game_launch_learned": "c:/USERS/ivan/AppData/Local/Scryde/Launcher.exe",
             "input_not_reaching": true,
         });
-        let (mut kept, left_out) = whitelist_config(&config);
-        assert_eq!(left_out, ["input_not_reaching"]);
+        let (mut kept, mut left_out) = whitelist_config(&config);
+        left_out.sort();
+        // The list's name is said, never whose accounts are on it.
+        assert_eq!(left_out, ["input_not_reaching", "whole_screen_guests"]);
         assert_eq!(
             mask_config_paths(&mut kept),
             ["game.exe_path", "game_launch_learned"]

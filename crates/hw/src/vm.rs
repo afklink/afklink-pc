@@ -3,10 +3,10 @@
 //! Four strings are looked at (the System Information maker and product, type 1, and the BIOS
 //! vendor and version, type 0), trimmed and lowercased, each against the words hypervisors and the clouds
 //! built on them write there by default. A match only sends the PC to an admin's review (the server's
-//! `device_hw.vm`); nothing is refused by it. So each rule is one a real PC's firmware does not use:
+//! `device_hw.vm`); nothing is refused by the flag. So each rule is one a real PC's firmware does not use:
 //! «Microsoft Corporation» alone is a Surface, «Virtual Machine» is Hyper-V; «Phoenix» is VMware's
 //! old BIOS and a thousand laptops', so it is not here. A hypervisor told to write a real maker's
-//! strings is not caught, and need not be: the fingerprint is a fact, not a gate.
+//! strings is not caught, and need not be: the flag is a fact, not a gate.
 
 use crate::smbios::Smbios;
 

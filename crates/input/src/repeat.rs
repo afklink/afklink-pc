@@ -268,7 +268,8 @@ impl Repeater {
 
 /// Where the worker presses a key again.
 pub(crate) trait Sink: Send + Sync {
-    /// Press `key` again if it is still held, and say whether it was. It must check and press under
+    /// Press `key` again if it is still held and may land where it would go now; false ends the repeat
+    /// (a turn may be skipped without that). It must check and press under
     /// the same lock every release takes to remove the key from the ledger (see the module docs).
     fn repeat(&self, key: Vk) -> bool;
 }
@@ -384,7 +385,9 @@ impl Engine {
             if let Some(key) = state.machine.fire(now) {
                 // Under the repeat lock, so a stop cannot slip between the decision and the press.
                 if !self.sink.repeat(key) {
-                    state.machine.stop("key no longer held", now);
+                    state
+                        .machine
+                        .stop("key no longer held, or kept from where it would land", now);
                 }
             }
         }

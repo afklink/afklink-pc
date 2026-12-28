@@ -60,17 +60,28 @@
       },
       "input_path": "hid",
       "input_blocked_n": 0,
+      "layout_follow": {
+        "by_request": 6,
+        "by_hotkey": 2,
+        "no_layout": 1,
+        "not_switched": 3,
+        "dropped": 0
+      },
       "capture_mode": "game_only",
       "driver": "installed",
       "dropped_rate": 1328,
       "bytes_socket": 5650000,
       "bytes_relay": 2100000,
+      "pc_relay": "tls",
       "quality_profile": "default.v1",
       "quality_profile_source": "server",
       "key_verdict": "admit_refused",
       "key_detail": "endorse_signer_revoked",
       "key_admit": "endorse",
-      "key_mode": "observe"
+      "key_mode": "observe",
+      "display_off_at_connect": true,
+      "display_wake_ms": 840,
+      "dark_s": 12.5
     }
   }
 }

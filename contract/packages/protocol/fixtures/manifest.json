@@ -19,6 +19,18 @@
           "variant": "agent_hello"
         },
         {
+          "file": "agent-to-server/agent_hello_hw_parts.json",
+          "variant": "agent_hello"
+        },
+        {
+          "file": "agent-to-server/agent_hello_stun_all.json",
+          "variant": "agent_hello"
+        },
+        {
+          "file": "agent-to-server/agent_hello_pc_relay.json",
+          "variant": "agent_hello"
+        },
+        {
           "file": "agent-to-server/agent_auth.json",
           "variant": "agent_auth"
         },
@@ -63,6 +75,18 @@
           "variant": "grant_token"
         },
         {
+          "file": "agent-to-server/pause_state.json",
+          "variant": "pause_state"
+        },
+        {
+          "file": "agent-to-server/pause_state_closed.json",
+          "variant": "pause_state"
+        },
+        {
+          "file": "agent-to-server/pause_state_off.json",
+          "variant": "pause_state"
+        },
+        {
           "file": "agent-to-server/party_ack.json",
           "variant": "party_ack"
         },
@@ -83,6 +107,10 @@
           "variant": "unbind"
         },
         {
+          "file": "agent-to-server/access_reset.json",
+          "variant": "access_reset"
+        },
+        {
           "file": "agent-to-server/owner_request.json",
           "variant": "owner_request"
         },
@@ -99,11 +127,27 @@
           "variant": "ice"
         },
         {
+          "file": "agent-to-server/sdp_on_pause.json",
+          "variant": "sdp"
+        },
+        {
           "file": "agent-to-server/session_end.json",
           "variant": "session_end"
         },
         {
           "file": "agent-to-server/session_end_key.json",
+          "variant": "session_end"
+        },
+        {
+          "file": "agent-to-server/session_end_windows_old.json",
+          "variant": "session_end"
+        },
+        {
+          "file": "agent-to-server/session_end_vpn.json",
+          "variant": "session_end"
+        },
+        {
+          "file": "agent-to-server/session_end_pc_network.json",
           "variant": "session_end"
         },
         {
@@ -151,8 +195,20 @@
           "variant": "agent_event"
         },
         {
+          "file": "agent-to-server/agent_event_pause.json",
+          "variant": "agent_event"
+        },
+        {
+          "file": "agent-to-server/agent_event_game_line.json",
+          "variant": "agent_event"
+        },
+        {
           "file": "agent-to-server/secure_desktop_ongoing.json",
           "variant": "secure_desktop_ongoing"
+        },
+        {
+          "file": "agent-to-server/agent_event_pairing_panel.json",
+          "variant": "agent_event"
         }
       ]
     },
@@ -186,6 +242,18 @@
           "variant": "agent_ready"
         },
         {
+          "file": "server-to-agent/agent_ready_pause_state.json",
+          "variant": "agent_ready"
+        },
+        {
+          "file": "server-to-agent/agent_ready_game_line.json",
+          "variant": "agent_ready"
+        },
+        {
+          "file": "server-to-agent/agent_ready_way.json",
+          "variant": "agent_ready"
+        },
+        {
           "file": "server-to-agent/agent_ready_party_guests.json",
           "variant": "agent_ready"
         },
@@ -196,6 +264,14 @@
         {
           "file": "server-to-agent/party_leave.json",
           "variant": "party_leave"
+        },
+        {
+          "file": "server-to-agent/access_reset_done.json",
+          "variant": "access_reset_done"
+        },
+        {
+          "file": "server-to-agent/access_reset_done_failed.json",
+          "variant": "access_reset_done"
         },
         {
           "file": "server-to-agent/pairing_code.json",
@@ -228,6 +304,14 @@
         {
           "file": "server-to-agent/binding_removed.json",
           "variant": "binding_removed"
+        },
+        {
+          "file": "server-to-agent/guest_reasons.json",
+          "variant": "guest_reasons"
+        },
+        {
+          "file": "server-to-agent/guest_reasons_personal_ended.json",
+          "variant": "guest_reasons"
         },
         {
           "file": "server-to-agent/owner_changed.json",
@@ -267,6 +351,10 @@
         },
         {
           "file": "server-to-agent/session_request_nonce.json",
+          "variant": "session_request"
+        },
+        {
+          "file": "server-to-agent/session_request_pc_relay.json",
           "variant": "session_request"
         },
         {
@@ -326,6 +414,14 @@
         },
         {
           "file": "viewer-to-server/connect_free.json",
+          "variant": "connect"
+        },
+        {
+          "file": "viewer-to-server/connect_idle.json",
+          "variant": "connect"
+        },
+        {
+          "file": "viewer-to-server/connect_replaces.json",
           "variant": "connect"
         },
         {
@@ -468,7 +564,23 @@
           "variant": "session_end"
         },
         {
+          "file": "server-to-viewer/session_end_windows_old.json",
+          "variant": "session_end"
+        },
+        {
+          "file": "server-to-viewer/session_end_vpn.json",
+          "variant": "session_end"
+        },
+        {
+          "file": "server-to-viewer/session_end_pc_network.json",
+          "variant": "session_end"
+        },
+        {
           "file": "server-to-viewer/pair_accepted.json",
+          "variant": "pair_accepted"
+        },
+        {
+          "file": "server-to-viewer/pair_accepted_key.json",
           "variant": "pair_accepted"
         },
         {
@@ -489,6 +601,14 @@
         },
         {
           "file": "server-to-viewer/devices_changed.json",
+          "variant": "devices_changed"
+        },
+        {
+          "file": "server-to-viewer/devices_changed_pause.json",
+          "variant": "devices_changed"
+        },
+        {
+          "file": "server-to-viewer/devices_changed_holder.json",
           "variant": "devices_changed"
         },
         {
@@ -524,8 +644,28 @@
           "variant": "session_end"
         },
         {
+          "file": "server-to-viewer/session_end_superseded_self.json",
+          "variant": "session_end"
+        },
+        {
+          "file": "server-to-viewer/session_end_superseded_owner.json",
+          "variant": "session_end"
+        },
+        {
           "file": "server-to-viewer/party_changed.json",
           "variant": "party_changed"
+        },
+        {
+          "file": "server-to-viewer/pause_notice.json",
+          "variant": "pause_notice"
+        },
+        {
+          "file": "server-to-viewer/pause_notice_unreachable.json",
+          "variant": "pause_notice"
+        },
+        {
+          "file": "server-to-viewer/uac_notice.json",
+          "variant": "uac_notice"
         },
         {
           "file": "server-to-viewer/device_add_opened.json",
@@ -565,6 +705,10 @@
         },
         {
           "file": "server-to-viewer/error.json",
+          "variant": "error"
+        },
+        {
+          "file": "server-to-viewer/error_back_soon.json",
           "variant": "error"
         }
       ]
@@ -722,6 +866,10 @@
           "variant": "hb"
         },
         {
+          "file": "agent-to-viewer/heartbeat_game_none.json",
+          "variant": "hb"
+        },
+        {
           "file": "agent-to-viewer/heartbeat_restarting.json",
           "variant": "hb"
         },
@@ -811,6 +959,10 @@
         },
         {
           "file": "agent-to-viewer/heartbeat_places_launching.json",
+          "variant": "hb"
+        },
+        {
+          "file": "agent-to-viewer/heartbeat_places_gave_up.json",
           "variant": "hb"
         },
         {
@@ -933,6 +1085,18 @@
           "variant": "secure_desktop_ended"
         },
         {
+          "file": "product-events/pause_changed.json",
+          "variant": "pause_changed"
+        },
+        {
+          "file": "product-events/pairing_panel_closed.json",
+          "variant": "pairing_panel_closed"
+        },
+        {
+          "file": "product-events/game_line.json",
+          "variant": "game_line"
+        },
+        {
           "file": "product-events/client_error.json",
           "variant": "client_error"
         },
@@ -1027,6 +1191,66 @@
         {
           "file": "product-events/engagement_opt_out.json",
           "variant": "engagement_opt_out"
+        },
+        {
+          "file": "product-events/pause_notice_decided.json",
+          "variant": "pause_notice_decided"
+        },
+        {
+          "file": "product-events/pause_entered.json",
+          "variant": "pause_entered"
+        },
+        {
+          "file": "product-events/connect_busy_refused.json",
+          "variant": "connect_busy_refused"
+        },
+        {
+          "file": "product-events/party_exit_opened.json",
+          "variant": "party_exit_opened"
+        },
+        {
+          "file": "product-events/party_leader_named.json",
+          "variant": "party_leader_named"
+        },
+        {
+          "file": "product-events/party_leader_confirmed.json",
+          "variant": "party_leader_confirmed"
+        },
+        {
+          "file": "product-events/party_member_left.json",
+          "variant": "party_member_left"
+        },
+        {
+          "file": "product-events/party_device_asked.json",
+          "variant": "party_device_asked"
+        },
+        {
+          "file": "product-events/party_device_answered.json",
+          "variant": "party_device_answered"
+        },
+        {
+          "file": "product-events/get_program.json",
+          "variant": "get_program"
+        },
+        {
+          "file": "product-events/web_login_hint_shown.json",
+          "variant": "web_login_hint_shown"
+        },
+        {
+          "file": "product-events/invite_waiting_shown.json",
+          "variant": "invite_waiting_shown"
+        },
+        {
+          "file": "product-events/invite_resent.json",
+          "variant": "invite_resent"
+        },
+        {
+          "file": "product-events/personal_access_removed.json",
+          "variant": "personal_access_removed"
+        },
+        {
+          "file": "product-events/party_pc_removed.json",
+          "variant": "party_pc_removed"
         }
       ]
     },
@@ -1072,6 +1296,22 @@
           "variant": null
         },
         {
+          "file": "rest/devices_response_paused.json",
+          "variant": null
+        },
+        {
+          "file": "rest/devices_response_holder.json",
+          "variant": null
+        },
+        {
+          "file": "rest/devices_response_waiting.json",
+          "variant": null
+        },
+        {
+          "file": "rest/pause_ask_response.json",
+          "variant": null
+        },
+        {
           "file": "rest/party_create_request.json",
           "variant": null
         },
@@ -1101,6 +1341,14 @@
         },
         {
           "file": "rest/party_key_card_request.json",
+          "variant": null
+        },
+        {
+          "file": "rest/party_device_request.json",
+          "variant": null
+        },
+        {
+          "file": "rest/party_device_response.json",
           "variant": null
         },
         {
@@ -1160,6 +1408,18 @@
           "variant": null
         },
         {
+          "file": "rest/party_view_paused.json",
+          "variant": null
+        },
+        {
+          "file": "rest/party_view_strict.json",
+          "variant": null
+        },
+        {
+          "file": "rest/party_view_admission_ended.json",
+          "variant": null
+        },
+        {
           "file": "rest/parties_response.json",
           "variant": null
         },
@@ -1192,6 +1452,10 @@
           "variant": null
         },
         {
+          "file": "rest/diagnostics_viewer_auto_report.json",
+          "variant": null
+        },
+        {
           "file": "rest/diagnostics_receipt.json",
           "variant": null
         },
@@ -1208,7 +1472,11 @@
           "variant": null
         },
         {
-          "file": "rest/viewer_download.json",
+          "file": "rest/viewer_send_file.json",
+          "variant": null
+        },
+        {
+          "file": "rest/viewer_get_program.json",
           "variant": null
         },
         {
@@ -1221,6 +1489,18 @@
         },
         {
           "file": "rest/viewer_key_confirm.json",
+          "variant": null
+        },
+        {
+          "file": "rest/viewer_party_exit.json",
+          "variant": null
+        },
+        {
+          "file": "rest/viewer_invite_waiting.json",
+          "variant": null
+        },
+        {
+          "file": "rest/viewer_invite_resent.json",
           "variant": null
         },
         {
@@ -1320,6 +1600,10 @@
           "variant": null
         },
         {
+          "file": "rest/owner_request_answer_request_replaced.json",
+          "variant": null
+        },
+        {
           "file": "rest/owner_request_answer_response.json",
           "variant": null
         },
@@ -1333,6 +1617,10 @@
         },
         {
           "file": "rest/invite_create_request.json",
+          "variant": null
+        },
+        {
+          "file": "rest/invite_create_request_bot.json",
           "variant": null
         },
         {
@@ -1364,7 +1652,15 @@
           "variant": null
         },
         {
+          "file": "rest/device_guests_response_reasons.json",
+          "variant": null
+        },
+        {
           "file": "rest/guest_remove_response.json",
+          "variant": null
+        },
+        {
+          "file": "rest/guest_remove_response_kept.json",
           "variant": null
         },
         {
@@ -1477,6 +1773,14 @@
         },
         {
           "file": "rest/admin_block_response.json",
+          "variant": null
+        },
+        {
+          "file": "rest/admin_block_request_flagged.json",
+          "variant": null
+        },
+        {
+          "file": "rest/admin_block_reach_response.json",
           "variant": null
         },
         {

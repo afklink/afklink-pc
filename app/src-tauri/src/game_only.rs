@@ -6,22 +6,28 @@
 //! switches its capture within a tenth of a second (`afklink_core::pipeline::Supervisor`) — and is
 //! saved to config.json.
 //!
-//! «Только для гостей» (`set_game_only_for_guests`) narrows the mode to guests' sessions: whose
-//! session is whose is the role the server gave each viewer's binding, decided per session in
-//! `afklink_core::game_access` — never anything the viewer says.
+//! «Кто видит весь экран» (`set_whole_screen`, and `set_game_only_for_guests` for the owner alone)
+//! takes the owner and the people he chose out of the mode: whose session is whose is the account and
+//! role the server or the session's key gave, decided per session in `afklink_core::game_access` —
+//! never anything the viewer says.
 //!
 //! The game stays bound while the mode is off. The list's `edit_game` removes any game, the only one
 //! too: the list is then empty, as on a fresh install, and with the mode on a viewer it applies to
 //! gets black frames, never the desktop — the mode is not switched off by the removal. When no game
-//! needs the game helper after a removal, the helper is removed with it.
+//! needs the game helper after a removal, the helper is removed with it; while others do, it is set
+//! up for them first. Windows' prompt declined, or a setup that failed, leaves the list as it was.
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::State;
 
-use afklink_core::config::{GameEdit, GameEntry, GamesRead, Refused};
+use afklink_core::config::{change_game_line, GameEdit, GameEntry, GamesRead, Refused};
 use afklink_core::game::GameBinding;
 use afklink_core::{AgentControl, Config};
 use afklink_game_helper::{check_class, check_path, file_name};
+use afklink_protocol::metrics::{AgentEventKind, GameLine, GameLineAct};
 
 use crate::fakerinput_setup::{DriverRead, DriverState};
 use crate::game_helper::{self, GameHelper, GameLaunchDto, HelperDto};
@@ -42,9 +48,13 @@ pub struct GameOnlyDto {
     /// The mode is on: every session it applies to shows the game's window only (black while it
     /// cannot be shown), never the desktop.
     enabled: bool,
-    /// «Только для гостей» (`Config::game_only_for_guests`): the mode applies to guests' sessions
-    /// only, the owner's get the whole desktop (`afklink_core::game_access`).
+    /// «Только для гостей» (`Config::game_only_for_guests`): the mode does not apply to the owner's
+    /// sessions, they get the whole desktop (`afklink_core::game_access`).
     for_guests: bool,
+    /// The accounts the owner chose to see the whole screen (`Config::whole_screen_guests`), whether
+    /// or not the window shows them.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    whole_screen_guests: BTreeSet<i64>,
     /// The bound game; `None` with the mode on is black frames only.
     game: Option<GameDto>,
     /// «Запускать игру автоматически» (`game_helper`).
@@ -171,6 +181,7 @@ pub(crate) fn dto(control: &AgentControl, helper: &GameHelper) -> GameOnlyDto {
     GameOnlyDto {
         enabled,
         for_guests: control.game_only_for_guests(),
+        whole_screen_guests: control.whole_screen_guests(),
         game: game.map(|g| GameDto {
             exe_name: g.shown_name().to_string(),
             exe_path: g.exe_path,
@@ -251,9 +262,9 @@ pub(crate) fn add_in(
 /// Change the game with id `game` (`AgentControl::edit_game`); the rule and the launch exe are not
 /// among the changes the window can send: they run the helper's setup (`set_game_rule`,
 /// `choose_game_launch`). Only saved: when the change moves what the helper's record lists,
-/// Settings asks for «Разрешить» (`game_helper::mismatch`). A removal may remove the helper too,
-/// behind Windows' prompt (`GameHelper::remove_game`): off the window's thread, main window only.
-/// Refused as [`add_game`].
+/// Settings asks for «Разрешить» (`game_helper::mismatch`). A removal may set the helper up again or
+/// remove it, behind Windows' prompt (`GameHelper::remove_game`): off the window's thread, main
+/// window only. Refused as [`add_game`]; a removal also with `remove_declined` or `remove_failed`.
 #[tauri::command]
 pub async fn edit_game(
     window: tauri::WebviewWindow,
@@ -308,7 +319,7 @@ pub(crate) fn edit_in(
         served(places)?;
     }
     if edit == GameEdit::Remove {
-        helper.remove_game(game, owner).map_err(refusal)?;
+        helper.remove_game(game, owner)?;
         return Ok(dto(control, helper));
     }
     control
@@ -388,6 +399,90 @@ pub fn set_game_only_for_guests(
     }
     helper.evaluate("«Только для гостей» switched");
     dto(&control, &helper)
+}
+
+/// A person's switch on «Кто видит весь экран» (`AgentControl::set_whole_screen`), the owner's too:
+/// in force at once and saved; answers as [`set_game_only`]. `refused` when turned on for someone
+/// with no access to this PC now.
+#[tauri::command]
+pub fn set_whole_screen(
+    window: tauri::WebviewWindow,
+    control: State<'_, AgentControl>,
+    helper: State<'_, GameHelper>,
+    telegram_user_id: i64,
+    on: bool,
+) -> Result<GameOnlyDto, String> {
+    game_helper::local_window(&window)?;
+    tracing::info!(target: SYSTEM_TARGET, telegram_user_id, on, "«Кто видит весь экран» switched");
+    control
+        .set_whole_screen(telegram_user_id, on)
+        .map_err(refusal)?;
+    helper.evaluate("«Кто видит весь экран» switched");
+    Ok(dto(&control, &helper))
+}
+
+/// The main view's line (`home::GameNote`; `game`: the game it names) came on screen, or was
+/// answered: its cross takes the mark or the offer away for good, its button the offer only. Counted.
+#[tauri::command]
+pub async fn game_line(
+    control: State<'_, AgentControl>,
+    line: GameLine,
+    act: GameLineAct,
+    game: Option<String>,
+) -> Result<(), String> {
+    let config = control.config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        line_act(&config, line, act, game.as_deref().unwrap_or_default());
+        afklink_core::agent_events::record(AgentEventKind::GameLine { line, act });
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// What `act` on `line` changes of the game with id `game`.
+fn line_act(config: &Mutex<Config>, line: GameLine, act: GameLineAct, game: &str) {
+    tracing::info!(
+        target: SYSTEM_TARGET,
+        line = line.as_str(),
+        act = act.as_str(),
+        "the main view's line about a game"
+    );
+    match (line, act) {
+        (GameLine::Closed | GameLine::Failed, GameLineAct::Dismissed) => {
+            change_game_line(config, "the line's cross", |c| c.clear_game_mark(game));
+        }
+        (GameLine::Offer, GameLineAct::Pressed | GameLineAct::Dismissed) => {
+            change_game_line(config, "the offer to launch it answered", |c| {
+                c.settle_launch_offer(game)
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Whether two or more windows of the launcher of the game with id `game` are open now, so the viewer
+/// gets black in its place: read for the game's page while it is open. False without a launcher in
+/// use, and when the windows are not read.
+#[tauri::command]
+pub async fn launcher_has_many_windows(
+    control: State<'_, AgentControl>,
+    game: String,
+) -> Result<bool, String> {
+    let config = control.config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let launcher = afklink_core::lock(&config)
+            .game_by_id(&game)
+            .and_then(|(_, g)| g.launcher().cloned());
+        let Some(launcher) = launcher else {
+            return false;
+        };
+        let mut source = afklink_capture::window_source();
+        let many = afklink_core::game::launcher_has_many(&launcher, &mut *source);
+        tracing::debug!(target: SYSTEM_TARGET, ?many, "a launcher's windows counted for its game's page");
+        many == Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// The visible windows the owner can bind, with the app each belongs to.
@@ -588,6 +683,49 @@ mod tests {
     fn a_refusal_is_a_code() {
         assert_eq!(refusal(Refused::InList("g1".into())), "in_list:g1");
         assert_eq!(refusal(Refused::Other("a cap")), "refused");
+    }
+
+    /// The main view's line changes only what it is about: the cross takes the mark, the offer's
+    /// button and cross the offer, each of the game named; every other act changes nothing.
+    #[test]
+    fn a_line_changes_only_what_it_is_about() {
+        use afklink_core::config::GameMarkKind;
+        use GameLineAct::{Dismissed, Pressed, Shown};
+        let dir = std::env::temp_dir().join(format!("afklink-game-line-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let mut config = Config::load_or_create_at(dir.join("config.json")).expect("a config");
+        let mut add = |exe: &str| config.add_game(GameBinding::new(exe, "W")).expect("added");
+        let (a, b) = (add(r"C:\A\a.exe"), add(r"C:\B\b.exe"));
+        assert!(config.mark_game(&a, GameMarkKind::Closed, 1));
+        let config = Mutex::new(config);
+        let state = || {
+            let c = afklink_core::lock(&config);
+            let offers = |id: &str| c.game_by_id(id).is_some_and(|(_, g)| g.offers_launch());
+            (c.game_mark().is_some(), offers(&a), offers(&b))
+        };
+        for (line, act, game) in [
+            (GameLine::Closed, Shown, &a),
+            (GameLine::Closed, Pressed, &a),
+            (GameLine::Failed, Pressed, &a),
+            (GameLine::Closed, Pressed, &b),
+            (GameLine::Failed, Pressed, &b),
+            (GameLine::Closed, Dismissed, &b),
+            (GameLine::Failed, Dismissed, &b),
+            (GameLine::Offer, Shown, &a),
+            (GameLine::Permission, Shown, &a),
+            (GameLine::Permission, Pressed, &a),
+            (GameLine::Permission, Dismissed, &a),
+        ] {
+            line_act(&config, line, act, game);
+            assert_eq!(state(), (true, true, true), "{line:?} {act:?}");
+        }
+        line_act(&config, GameLine::Closed, Dismissed, "");
+        assert_eq!(state(), (true, true, true), "no game named");
+        line_act(&config, GameLine::Offer, Pressed, &b);
+        assert_eq!(state(), (true, true, false));
+        line_act(&config, GameLine::Closed, Dismissed, &a);
+        assert_eq!(state(), (false, true, false));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The list as Settings shows it: ids, names, rules and windows in the owner's order.

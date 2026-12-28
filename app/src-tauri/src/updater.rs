@@ -829,8 +829,8 @@ pub(crate) struct UpdateStatusDto {
     unavailable: Option<&'static str>,
     /// `config.auto_update`.
     auto: bool,
-    /// `idle`, `checking`, `up_to_date`, `available`, `downloading`, `after_session`, `later`,
-    /// `installing`, `check_failed`, `download_failed` or `rolled_back`.
+    /// `idle`, `checking`, `up_to_date`, `available`, `downloading`, `after_session`,
+    /// `after_pause`, `later`, `installing`, `check_failed`, `download_failed` or `rolled_back`.
     state: &'static str,
     /// The version the state is about, when it is about one.
     latest: Option<String>,
@@ -881,7 +881,12 @@ fn status_dto(
             version,
             defer: Defer::Session,
         } => ("after_session", Some(version), None, false),
-        // Offline, a driver operation, a pairing prompt, another update's watchdog, the PC paused.
+        // The owner's own «Возобновить» is what it waits for.
+        Phase::Ready {
+            version,
+            defer: Defer::Paused,
+        } => ("after_pause", Some(version), None, false),
+        // Offline, a driver operation, a pairing prompt, another update's watchdog.
         Phase::Ready { version, .. } => ("later", Some(version), None, false),
         Phase::Installing { version } => ("installing", Some(version), None, true),
         Phase::CheckFailed => ("check_failed", None, Some(Action::RetryCheck), false),
@@ -1509,7 +1514,7 @@ mod tests {
             (Defer::Maintenance, "later", None),
             (Defer::InFlight, "later", None),
             // Paused: «Установить» would not help, so it is not offered.
-            (Defer::Paused, "later", None),
+            (Defer::Paused, "after_pause", None),
             (Defer::AutoOff, "available", Some("install")),
         ] {
             let d = dto(Phase::Ready {

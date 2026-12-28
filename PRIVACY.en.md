@@ -7,9 +7,9 @@ A short version is in the [README](README.en.md#privacy). Русская вер�
 - the PC ID and public key. On every connection the PC signs the server's challenge with its
   key; the private key stays on the PC;
 - the app version, build commit and channel, and how the previous run ended;
-- a hardware fingerprint: a SHA-256 hash of the Windows MachineGuid, the SMBIOS UUID and the
-  system disk's serial number (the values themselves are not sent), and whether the PC looks
-  like a virtual machine;
+- to identify the device: SHA-256 hashes of the Windows MachineGuid, the SMBIOS UUID and the
+  system disk's serial number (the values themselves are not sent), and whether the PC looks like
+  a virtual machine;
 - the PC's name (the Windows computer name until you change it);
 - pairing: requests for a pairing code, your answers to access requests, removed access;
 - what is needed to set up a connection: the session description and network addresses;
@@ -26,7 +26,8 @@ A short version is in the [README](README.en.md#privacy). Русская вер�
   connections;
 - an automatic report after a crash, a long loss of connection, a failed session or a hang: the
   tail of the log, at most the last half hour and 200 KB, at most three a day. Lines that name a
-  keyboard key or shortcut are left out and your user folder is masked. With the log level set
+  keyboard key or shortcut are left out and your user folder is masked. It can contain the
+  names and Telegram IDs of people who connected. With the log level set
   to “Off”, nothing is sent;
 - if the app cannot start because the WebView2 Runtime is missing: one report with the PC ID,
   app version, channel and commit, the Windows build and the error code;
@@ -34,11 +35,11 @@ A short version is in the [README](README.en.md#privacy). Русская вер�
 
 ## Between the PC and your device
 
-Video, input and the clipboard (only when the viewer turns clipboard sync on) go directly
+Video, input and the clipboard (the viewer can turn clipboard sync on or off) go directly
 between the PC and the viewer's device, or through the AFKLink TURN relay when there is no
 direct path. WebRTC encrypts all of it (DTLS-SRTP for video, DTLS for data channels), and the
-relay only forwards encrypted packets. The AFKLink server passes the connection setup between
-the two sides and decides who may connect, so it is part of the trust boundary: see
+relay only forwards encrypted packets. The AFKLink server passes the connection setup between the
+two sides. With “Trusted devices” on, the PC itself decides which device to let in: see
 [SECURITY.md](SECURITY.md#trust-model).
 
 ## What stays on the PC

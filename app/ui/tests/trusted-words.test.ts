@@ -7,7 +7,7 @@
 import { describe, expect, test } from "bun:test";
 import { translator } from "@afklink/i18n/pc";
 
-import { unbindShown } from "../src/components/AccessScreen";
+import { opens, unbindShown } from "../src/components/AccessScreen";
 import {
   type Asking,
   commandFor,
@@ -19,6 +19,7 @@ import {
   sourceText,
   untrustLines,
 } from "../src/components/TrustedDevices";
+import type { RevokeKey } from "../src/lib/party";
 import type { OwnerRequestDto, TrustedDeviceDto, TrustedDto } from "../src/tauri";
 
 const ru = translator("ru");
@@ -115,7 +116,7 @@ describe("sourceText", () => {
 describe("untrustLines", () => {
   const root = device({ dependents: 1, in_session: true });
   const child = device({ key_id: "B".repeat(43), by_key_id: root.key_id, in_session: true });
-  const miron = (unbind: boolean) => ({ userId: 5, user: "Мирон", unbind });
+  const miron = (unbind: RevokeKey | null) => ({ userId: 5, user: "Мирон", unbind });
   const owned = (mode: boolean, devices: TrustedDeviceDto[]): TrustedDto => {
     const l = list(mode, devices);
     return { ...l, people: l.people.map((p) => ({ ...p, role: "owner" as const })) };
@@ -126,14 +127,26 @@ describe("untrustLines", () => {
     "Сеансы с этих устройств тоже прервутся сразу",
   ];
   test("mode on, the owner's device: the owner's note, never «Отвязать»'s line", () => {
-    const { lines } = untrustLines(ru, "ru", owned(true, [root, child]), miron(true), root);
+    const { lines } = untrustLines(
+      ru,
+      "ru",
+      owned(true, [root, child]),
+      miron("app.revokeAccess"),
+      root,
+    );
     expect(lines).toEqual([
       "«Telegram на iPhone» больше не подключится. Чтобы вернуть его, нажми «Начать привязку» на этом ПК или добавь его с другого доверенного устройства, если оно есть",
       ...sessions,
     ]);
   });
   test("mode on, a bound guest: the guest's note, then «Отвязать»'s line, then the sessions", () => {
-    const { lines } = untrustLines(ru, "ru", list(true, [root, child]), miron(true), root);
+    const { lines } = untrustLines(
+      ru,
+      "ru",
+      list(true, [root, child]),
+      miron("app.revokeAccess"),
+      root,
+    );
     expect(lines).toEqual([
       "Мирон больше не подключится с «Telegram на iPhone». Вернуть его Мирон сможет с другого своего доверенного устройства, если оно есть",
       "Чтобы закрыть доступ совсем, нажми «Отвязать»",
@@ -143,7 +156,7 @@ describe("untrustLines", () => {
       en,
       "en",
       list(true, [device()]),
-      { ...miron(true), user: "Yolk" },
+      { ...miron("app.revokeAccess"), user: "Yolk" },
       device(),
     );
     expect(en1.lines).toEqual([
@@ -151,15 +164,25 @@ describe("untrustLines", () => {
       "To cut them off completely, click “Unpair”",
     ]);
   });
+  test("the line quotes the row's own button: «Убрать доступ»", () => {
+    const { lines } = untrustLines(
+      ru,
+      "ru",
+      list(true, [device()]),
+      miron("app.removeAccess"),
+      device(),
+    );
+    expect(lines).toContain(`Чтобы закрыть доступ совсем, нажми «${ru("app.removeAccess")}»`);
+  });
   test("mode on, a person with devices and no binding: the guest's note alone", () => {
-    const { lines } = untrustLines(ru, "ru", list(true, [device()]), miron(false), device());
+    const { lines } = untrustLines(ru, "ru", list(true, [device()]), miron(null), device());
     expect(lines).toEqual([
       "Мирон больше не подключится с «Telegram на iPhone». Вернуть его Мирон сможет с другого своего доверенного устройства, если оно есть",
     ]);
   });
   test("mode off: the observe note, and the session lines still (sessions end in both modes)", () => {
     for (const people of [list(false, [root, child]), owned(false, [root, child])]) {
-      const { lines } = untrustLines(ru, "ru", people, miron(true), root);
+      const { lines } = untrustLines(ru, "ru", people, miron("app.revokeAccess"), root);
       expect(lines).toEqual([
         "Пока «Доверенные устройства» выключены, Мирон сможет подключаться с «Telegram на iPhone». После включения его придётся добавить заново",
         ...sessions,
@@ -169,7 +192,7 @@ describe("untrustLines", () => {
       en,
       "en",
       list(false, [device()]),
-      { ...miron(false), user: "Yolk" },
+      { ...miron(null), user: "Yolk" },
       device(),
     );
     expect(plain.lines).toEqual([
@@ -196,8 +219,13 @@ describe("«Отвязать»'s line follows the row's «Отвязать» (un
   });
   /** The dialog's lines for the person's row, read through the row's own condition. */
   const linesFor = (r: Parameters<typeof unbindShown>[0], people: TrustedDto) =>
-    untrustLines(ru, "ru", people, { userId: 5, user: "Мирон", unbind: unbindShown(r) }, device())
-      .lines;
+    untrustLines(
+      ru,
+      "ru",
+      people,
+      { userId: 5, user: "Мирон", unbind: unbindShown(r) ? "app.revokeAccess" : null },
+      device(),
+    ).lines;
 
   test("a bound guest: the row has «Отвязать», the dialog names it", () => {
     expect(unbindShown(row())).toBe(true);
@@ -210,6 +238,26 @@ describe("«Отвязать»'s line follows the row's «Отвязать» (un
     const sent: OwnerRequestDto = { ...asked, stage: "asked", owner_asked: false };
     expect(unbindShown(row({ request: sent }))).toBe(true);
     expect(linesFor(row({ request: sent }), list(true, [device()]))).toContain(cutOff);
+  });
+  test("a guest only through parties has no «Убрать доступ», whatever else the row has", () => {
+    const r = row({ via: "party", role: "guest", devices: [device()] });
+    expect(unbindShown(r)).toBe(false);
+    expect(linesFor(r, list(true, [device()]))).not.toContain(cutOff);
+    // A personal reason too, and the owner: the button stays.
+    expect(unbindShown(row({ via: null, role: "guest" }))).toBe(true);
+    expect(unbindShown(row({ via: "party", role: "owner" }))).toBe(true);
+  });
+  test("a guest only through parties: the row opens only for what can be done", () => {
+    const only = { via: "party", devices: null } as const;
+    // «Сделать владельцем» is left.
+    expect(opens(row({ ...only, role: "guest" }))).toBe(true);
+    // No role to give it by, no device, no attempt: nothing.
+    expect(opens(row({ ...only, role: null }))).toBe(false);
+    expect(opens(row({ ...only, role: null, devices: [device()] }))).toBe(true);
+    // «Отменить запрос».
+    expect(opens(row({ ...only, role: null, request: asked }))).toBe(true);
+    // A personal binding always opens.
+    expect(opens(row({ role: null, devices: null }))).toBe(true);
   });
   test("not bound (devices only): no «Отвязать», no line", () => {
     const r = row({ bound: false, noAccess: true });
@@ -282,7 +330,7 @@ describe("restore and reset go only through their question", () => {
         what: `remove_trusted_device #5 key ${d.key_short}`,
       });
       const p = commandFor(
-        { kind: "person", userId: 7001, user: "Вера", count: 2, party: null },
+        { kind: "person", userId: 7001, user: "Вера", count: 2, party: null, partyOnly: false },
         list(mode, []),
       );
       expect(p).toEqual({

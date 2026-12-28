@@ -196,6 +196,10 @@ pub enum Kind {
     /// A party member's first device joined the PC's trusted devices by the leader's grant
     /// (party spec §5.4): the person, the device, the party.
     PartyGuest,
+    /// The paused PC let the owner's confirmed device in («Подключение во время паузы»): the
+    /// person and the device, beside the session's own entry. A build older than this kind drops
+    /// the line when it reads the file, and only that line.
+    PausedEntry,
 }
 
 impl Kind {
@@ -219,6 +223,7 @@ impl Kind {
             Self::PartyLeft => "party_left",
             Self::PartyLeader => "party_leader",
             Self::PartyGuest => "party_guest",
+            Self::PausedEntry => "paused_entry",
         }
     }
 }
@@ -259,7 +264,7 @@ pub struct Entry {
     /// Sessions: when the entry was last written while the session ran, Unix ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<i64>,
-    /// [`Kind::DeviceUntrusted`]: the device it is about. Absent from every other entry, and from
+    /// [`Kind::DeviceUntrusted`], [`Kind::PausedEntry`]: the device it is about. Absent from every other entry, and from
     /// lines older builds wrote (which still load).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_device: Option<TrustedDevice>,
@@ -294,6 +299,17 @@ pub struct TrustedDevice {
     pub kind: String,
     pub platform: String,
     pub source: String,
+}
+
+impl TrustedDevice {
+    /// As the list has the key's device now.
+    pub fn of(r: &crate::viewer_keys::KeyRecord) -> Self {
+        Self {
+            kind: r.kind.as_str().to_string(),
+            platform: r.platform.as_str().to_string(),
+            source: r.source.as_str().to_string(),
+        }
+    }
 }
 
 /// The device a session came from, by its Telegram platform — what the window names it («iPhone»,
@@ -552,6 +568,8 @@ struct Live {
 struct Waiting {
     id: String,
     until: i64,
+    /// That end was the viewer's goodbye.
+    goodbye: bool,
 }
 
 #[derive(Debug, Default)]
@@ -854,6 +872,7 @@ impl Journal {
         inner.waiting.push(Waiting {
             id: session_id.to_string(),
             until,
+            goodbye: reason == VIEWER_LEFT,
         });
         tracing::debug!(
             session = session_id,
@@ -871,13 +890,18 @@ impl Journal {
     /// takes it in place of its own, keeping its end time; unless it says nothing more —
     /// `server_ended`, or `unknown_session` (the backend did not have the session any more: the
     /// agent's own end got there first).
-    pub fn session_ended_by_server(&self, session_id: &str, reason: &str, now_ms: i64) {
+    ///
+    /// True when it came within the wait after the viewer's goodbye ([`VIEWER_LEFT`]); once per
+    /// session, as the wait is taken with it.
+    pub fn session_ended_by_server(&self, session_id: &str, reason: &str, now_ms: i64) -> bool {
         let mut inner = lock(&self.inner);
         if inner.close_live(session_id, reason, now_ms) {
-            return;
+            return false;
         }
+        let mut after_goodbye = false;
         match inner.take_wait(session_id) {
             Some(wait) if now_ms <= wait.until => {
+                after_goodbye = wait.goodbye;
                 inner.take_server_reason(session_id, reason, now_ms)
             }
             Some(wait) => tracing::debug!(
@@ -890,6 +914,7 @@ impl Journal {
             None => inner.no_open_entry(session_id, reason, now_ms),
         }
         inner.let_go_of_waits(now_ms);
+        after_goodbye
     }
 
     /// An event about `person` ([`Kind::Granted`], [`Kind::Invited`], [`Kind::Revoked`] or
@@ -955,8 +980,8 @@ impl Journal {
 
     /// A trusted devices' event, written after the change is in the list's file:
     /// [`Kind::TrustedOn`] / [`Kind::TrustedOff`] with no person (`None`: `user` 0, an empty name)
-    /// and no device, [`Kind::DeviceUntrusted`], [`Kind::DeviceAdded`] and [`Kind::KeyRestored`]
-    /// with the person and the device, the `Declined*` kinds and [`Kind::OtherDeviceAttempt`]
+    /// and no device, [`Kind::DeviceUntrusted`], [`Kind::DeviceAdded`], [`Kind::KeyRestored`] and
+    /// [`Kind::PausedEntry`] with the person and the device, the `Declined*` kinds and [`Kind::OtherDeviceAttempt`]
     /// with the person. Any other kind,
     /// or a device event without its person or device, is not written (`warn`).
     pub fn trusted_event(
@@ -968,7 +993,7 @@ impl Journal {
     ) {
         let fits = match kind {
             Kind::TrustedOn | Kind::TrustedOff => person.is_none() && device.is_none(),
-            Kind::DeviceUntrusted | Kind::DeviceAdded | Kind::KeyRestored => {
+            Kind::DeviceUntrusted | Kind::DeviceAdded | Kind::KeyRestored | Kind::PausedEntry => {
                 person.is_some() && device.is_some()
             }
             Kind::DeclinedNoKey
@@ -2697,7 +2722,7 @@ mod tests {
         );
 
         // The backend's relay of the viewer's reason, a tenth of a second later.
-        j.session_ended_by_server("s1", "viewer_closed", gone + 100);
+        assert!(j.session_ended_by_server("s1", "viewer_closed", gone + 100));
         let e = j.last().expect("entry");
         assert_eq!(e.entry.reason.as_deref(), Some("viewer_closed"));
         assert_eq!(e.ending, None);
@@ -2705,7 +2730,7 @@ mod tests {
         assert_eq!(reason_on_disk(&tmp, "s1").as_deref(), Some("viewer_closed"));
 
         // A second word from the backend is not waited for any more.
-        j.session_ended_by_server("s1", "viewer_signaling_lost", gone + 200);
+        assert!(!j.session_ended_by_server("s1", "viewer_signaling_lost", gone + 200));
         assert_eq!(j.last().and_then(|v| v.ending), None);
 
         drop(j);
@@ -2742,11 +2767,8 @@ mod tests {
         // After the wait: a «lost» reason does not count any more.
         j.session_started(&start("s3", "Вера"), T0 + 4 * MIN);
         j.session_ended_by_peer("s3", VIEWER_LEFT, T0 + 5 * MIN);
-        j.session_ended_by_server(
-            "s3",
-            "viewer_signaling_lost",
-            T0 + 5 * MIN + SERVER_REASON_WAIT_MS + 1,
-        );
+        let late = T0 + 5 * MIN + SERVER_REASON_WAIT_MS + 1;
+        assert!(!j.session_ended_by_server("s3", "viewer_signaling_lost", late));
         let e = j.last().expect("entry");
         assert_eq!(e.entry.reason.as_deref(), Some(VIEWER_LEFT));
         assert_eq!(e.ending, None);
@@ -2760,7 +2782,8 @@ mod tests {
         j.session_started(&start("s1", "Вера"), T0);
         j.session_ended_by_peer("s1", "peer_closed", T0 + MIN);
         assert_eq!(j.last().and_then(|v| v.ending), Some(Ending::Lost));
-        j.session_ended_by_server("s1", "viewer_ended", T0 + MIN + 300);
+        let after_goodbye = j.session_ended_by_server("s1", "viewer_ended", T0 + MIN + 300);
+        assert!(!after_goodbye, "nobody said goodbye");
         let e = j.last().expect("entry");
         assert_eq!(e.entry.reason.as_deref(), Some("viewer_ended"));
         assert_eq!(e.ending, None);
@@ -2797,7 +2820,7 @@ mod tests {
     fn the_backends_word_first_closes_the_entry_and_the_peers_end_after_is_nothing() {
         let j = Journal::open(None, T0);
         j.session_started(&start("s1", "Вера"), T0);
-        j.session_ended_by_server("s1", "viewer_media_stalled", T0 + MIN);
+        assert!(!j.session_ended_by_server("s1", "viewer_media_stalled", T0 + MIN));
         j.session_ended_by_peer("s1", VIEWER_LEFT, T0 + MIN + 100);
         let e = j.last().expect("entry");
         assert_eq!(e.entry.reason.as_deref(), Some("viewer_media_stalled"));

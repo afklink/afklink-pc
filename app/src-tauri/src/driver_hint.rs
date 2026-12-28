@@ -11,8 +11,8 @@
 //! full stops, a line each: `TOAST_LINE_BREAK` in `afklink_i18n`) — at most once a session
 //! ([`DriverToast`]), while the agent says the viewer's presses are blocked
 //! (`AgentState::input_blocked`), and only while the main window is not on screen ([`Presence`]):
-//! whoever looks at the window sees the red row already. Pressing the toast opens nothing
-//! (`toast_identity`: no `CustomActivator` is registered), so the text says where to go. Held back
+//! whoever looks at the window sees the red row already. Pressing the toast opens the main window
+//! (`toast`); the text says where to go all the same, for whoever comes back to it later. Held back
 //! because the window is on screen, it goes out later in the same session if the window leaves the
 //! screen while the presses are still blocked.
 //!

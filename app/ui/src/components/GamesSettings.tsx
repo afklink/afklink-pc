@@ -1,19 +1,20 @@
 import type { TranslationKey } from "@afklink/i18n/pc";
 import { ChevronRight, Plus } from "lucide-react";
-import { useEffect, useId, useState } from "react";
-import { useT } from "../i18n";
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import { useLanguage, useT } from "../i18n";
 import { cn } from "../lib/utils";
+import { wholeScreenCaption } from "../lib/whole-screen";
 import {
   addGame,
+  type BindingDto,
   type GameEntryDto,
   type GameHelperDto,
   type GameOnlyDto,
   getGameOnly,
-  type HomeDto,
+  type StatusDto,
   setGameOnly,
-  setGameOnlyForGuests,
 } from "../tauri";
-import { ForGuestsRow, GameOnlySettings, helperStatus } from "./GameOnlySettings";
+import { GameOnlySettings, helperStatus } from "./GameOnlySettings";
 import { WindowPicker } from "./GamePicker";
 import { Button } from "./ui/button";
 import { Card, Row } from "./ui/card";
@@ -38,11 +39,15 @@ export interface GamePageOpen {
  * switch), else today's single-game section, untouched — its commands, none of the list's. A plain
  * function, not a component: without `places` the tree is today's, nothing new mounted.
  */
-export function gameOnlySection(home: HomeDto, onOpenGame: (open: GamePageOpen) => void) {
+export function gameOnlySection(
+  { home, ...people }: Pick<StatusDto, "home" | "bindings" | "bindings_known">,
+  onOpenGame: (open: GamePageOpen) => void,
+  onOpenWholeScreen: () => void,
+) {
   return home.places === undefined ? (
     <GameOnlySettings home={home} />
   ) : (
-    <GamesSettings onOpenGame={onOpenGame} />
+    <GamesSettings people={people} onOpenGame={onOpenGame} onOpenWholeScreen={onOpenWholeScreen} />
   );
 }
 
@@ -152,25 +157,61 @@ export function settle(
 }
 
 /**
- * The games list: each row shows a name (`GameName`) and caption (`gameCaption`) and opens
- * its page; «Добавить игру» (the window picker), disabled at a
- * cap with the cap's line under it. Under them, as in the single-game section, the mode's switch in
- * the list's words and «Только для гостей». Read when Settings opens, nothing under the heading
+ * The section's state, `null` before the first answer. Read again when who has access changes
+ * (accounts and roles, not every status poll): someone who left and came back is off the list of who
+ * sees the whole screen. A read's answer counts only while nothing newer has come: a later read
+ * begun, or a command's answer put through the returned setter.
+ */
+export function useGameOnly(bindings: BindingDto[]) {
+  const [dto, setDto] = useState<GameOnlyDto | null>(null);
+  const latest = useRef(0);
+  const answered = useCallback((next: GameOnlyDto) => {
+    latest.current += 1;
+    setDto(next);
+  }, []);
+  const access = bindings.map((b) => `${b.telegram_user_id}:${b.role}`).join();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `access` is what re-reads it
+  useEffect(() => {
+    latest.current += 1;
+    const read = latest.current;
+    getGameOnly().then(
+      (next) => {
+        if (read === latest.current) {
+          setDto(next);
+          return;
+        }
+        // biome-ignore lint/suspicious/noConsole: once per late read
+        console.debug(`[games] read ${read} dropped: ${latest.current} is newer`);
+      },
+      (e: unknown) => console.warn(`[ipc] get_game_only failed: ${String(e)}`),
+    );
+  }, [access]);
+  return [dto, answered] as const;
+}
+
+/**
+ * The games list: each row shows a name (`GameName`) and caption (`gameCaption`) and opens its
+ * page; «Добавить игру» (the window picker), disabled at a cap with the cap's line under it. Under
+ * them, as in the single-game section, the mode's switch in the list's words and «Кто видит весь
+ * экран», which opens the page of the people. Read when Settings opens, nothing under the heading
  * before that answers; every change's answer replaces the state.
  */
-function GamesSettings({ onOpenGame }: { onOpenGame: (open: GamePageOpen) => void }) {
+function GamesSettings({
+  people,
+  onOpenGame,
+  onOpenWholeScreen,
+}: {
+  people: Pick<StatusDto, "bindings" | "bindings_known">;
+  onOpenGame: (open: GamePageOpen) => void;
+  onOpenWholeScreen: () => void;
+}) {
   const t = useT();
+  const { locale } = useLanguage();
   const titleId = useId();
   const switchId = useId();
   const aboutId = useId();
-  const [dto, setDto] = useState<GameOnlyDto | null>(null);
+  const [dto, setDto] = useGameOnly(people.bindings);
   const [picking, setPicking] = useState(false);
-
-  useEffect(() => {
-    getGameOnly().then(setDto, (e: unknown) =>
-      console.warn(`[ipc] get_game_only failed: ${String(e)}`),
-    );
-  }, []);
 
   const answer = (next: GameOnlyDto, listedAt: number | null) => {
     setDto(next);
@@ -182,8 +223,8 @@ function GamesSettings({ onOpenGame }: { onOpenGame: (open: GamePageOpen) => voi
 
   const games = dto?.games ?? [];
   const enabled = dto?.enabled ?? false;
-  const forGuests = dto?.for_guests ?? false;
   const cap = addGameCap(games);
+  const whoSees = dto && wholeScreenCaption(t, locale, dto, people);
 
   return (
     <section aria-labelledby={titleId}>
@@ -191,7 +232,8 @@ function GamesSettings({ onOpenGame }: { onOpenGame: (open: GamePageOpen) => voi
         {t("app.gameOnlyTitle")}
       </h2>
       {dto === null ? null : (
-        <Card>
+        // `overflow-hidden`: the last row's hover tint keeps the plate's corners.
+        <Card className="overflow-hidden">
           <GamesList dto={dto} onOpenGame={onOpenGame} />
           <Row density="option">
             <Button
@@ -223,12 +265,14 @@ function GamesSettings({ onOpenGame }: { onOpenGame: (open: GamePageOpen) => voi
               onCheckedChange={(on) => void settle(`set_game_only(${on})`, setGameOnly(on), answer)}
             />
           </Row>
-          <ForGuestsRow
-            on={forGuests}
-            disabled={!forGuests && !enabled}
-            onToggle={(on) =>
-              void settle(`set_game_only_for_guests(${on})`, setGameOnlyForGuests(on), answer)
-            }
+          <OpeningRow
+            // Indented under the mode's switch, as its dependent option.
+            className="ml-4"
+            label={t("app.wholeScreenTitle")}
+            name={t("app.wholeScreenTitle")}
+            caption={whoSees ? { text: whoSees, tone: "text-muted" } : null}
+            disabled={!enabled || !people.bindings_known}
+            onOpen={onOpenWholeScreen}
           />
         </Card>
       )}
@@ -245,6 +289,58 @@ function GamesSettings({ onOpenGame }: { onOpenGame: (open: GamePageOpen) => voi
   );
 }
 
+/**
+ * A row that opens a page: a name, its caption, an arrow — a game's, and «Кто видит весь экран».
+ * Disabled, it stays in place with the arrow and the name in the disabled ink, its caption saying
+ * why.
+ */
+function OpeningRow({
+  className,
+  label,
+  name,
+  caption,
+  disabled = false,
+  onOpen,
+}: {
+  className?: string;
+  /** The name in words. */
+  label: string;
+  /** The name as shown. */
+  name: ReactNode;
+  caption: { text: string; tone: string } | null;
+  disabled?: boolean;
+  onOpen: () => void;
+}) {
+  const captionId = useId();
+  return (
+    <Row density="flush" className={className}>
+      <button
+        type="button"
+        aria-label={label}
+        aria-describedby={caption ? captionId : undefined}
+        title={label}
+        disabled={disabled}
+        className="group/open flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition-colors enabled:hover:bg-white/4 focus-visible:-outline-offset-2 disabled:cursor-default"
+        onClick={onOpen}
+      >
+        <span className="min-w-0">
+          <span className="block truncate text-body text-ink group-disabled/open:text-disabled">
+            {name}
+          </span>
+          {caption ? (
+            <span id={captionId} className={cn("mt-0.5 block truncate text-hint", caption.tone)}>
+              {caption.text}
+            </span>
+          ) : null}
+        </span>
+        <span className="shrink-0 p-2 text-muted group-disabled/open:text-disabled">
+          <ChevronRight size={16} aria-hidden="true" />
+        </span>
+      </button>
+    </Row>
+  );
+}
+
 export function GamesList({
   dto,
   onOpenGame,
@@ -253,7 +349,6 @@ export function GamesList({
   onOpenGame: (open: GamePageOpen) => void;
 }) {
   const t = useT();
-  const captionId = useId();
   const games = dto.games ?? [];
   return (
     <>
@@ -263,38 +358,15 @@ export function GamesList({
           <p className="mt-0.5 text-hint text-danger">{t("app.gameOnlyNoGame")}</p>
         ) : null}
       </Row>
-      {games.map((game, at) => {
-        const caption = gameCaption(t, dto.helper, game);
-        return (
-          <Row key={game.id} density="flush">
-            <button
-              type="button"
-              aria-label={game.name ?? game.exe_name}
-              aria-describedby={caption ? `${captionId}-${at}` : undefined}
-              title={game.name ?? game.exe_name}
-              className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-white/4 focus-visible:-outline-offset-2"
-              onClick={() => onOpenGame({ at, dto })}
-            >
-              <span className="min-w-0">
-                <span className="block truncate text-body text-ink">
-                  <GameName game={game} />
-                </span>
-                {caption ? (
-                  <span
-                    id={`${captionId}-${at}`}
-                    className={cn("mt-0.5 block truncate text-hint", caption.tone)}
-                  >
-                    {caption.text}
-                  </span>
-                ) : null}
-              </span>
-              <span className="shrink-0 p-2 text-muted">
-                <ChevronRight size={16} aria-hidden="true" />
-              </span>
-            </button>
-          </Row>
-        );
-      })}
+      {games.map((game, at) => (
+        <OpeningRow
+          key={game.id}
+          label={game.name ?? game.exe_name}
+          name={<GameName game={game} />}
+          caption={gameCaption(t, dto.helper, game)}
+          onOpen={() => onOpenGame({ at, dto })}
+        />
+      ))}
     </>
   );
 }

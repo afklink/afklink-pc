@@ -160,7 +160,8 @@ pub trait StillSource: Send + Sync {
     /// Whether the PC's input is on the ordinary desktop now, else why not
     /// (`crate::secure_desktop::ordinary`, by this process's watcher).
     fn ordinary_desktop(&self) -> Result<(), &'static str> {
-        crate::secure_desktop::ordinary(crate::secure_desktop::installed(), Instant::now())
+        use crate::secure_desktop::{installed, ordinary, ANSWERS_WITHIN};
+        ordinary(installed(), Instant::now(), ANSWERS_WITHIN)
     }
 }
 

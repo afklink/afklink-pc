@@ -10,13 +10,22 @@
 //! result is the agent vanishing from the owner's PC until they walk over and restart it
 //! — the one failure mode a remote-access tool cannot afford.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// Lock a state mutex, taking the data even if a previous holder panicked.
 ///
 /// Use this instead of `lock().unwrap()` for any mutex guarding observable state.
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// [`lock`] for a caller that must not wait: `None` while another thread holds it.
+pub fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 #[cfg(test)]
@@ -37,5 +46,8 @@ mod tests {
         .join();
         assert!(m.lock().is_err(), "the mutex should be poisoned");
         assert_eq!(*lock(&m), 7, "the value is unchanged and must be readable");
+        assert_eq!(try_lock(&m).as_deref(), Some(&7));
+        let _held = lock(&m);
+        assert!(try_lock(&m).is_none(), "held: not waited for");
     }
 }

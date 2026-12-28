@@ -8,7 +8,8 @@ import { Button } from "./ui/button";
 /**
  * «Прервать сеанс» in the hero, under the status line (who is in control, their handle, for how
  * long) — the action on the people that line names. Mounted by the main view only while someone is
- * connected or connecting and the PC is not paused.
+ * connected or connecting — on a paused PC too, where it is the owner's own device: ended here, that
+ * device cannot come back until «Возобновить».
  *
  * The sessions end and the way in stays open: the guest may connect again, the viewer reads «Сеанс
  * прерван владельцем». A normal action, so the kit's `secondary`, not the kill switch's danger

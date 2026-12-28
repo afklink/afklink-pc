@@ -35,12 +35,13 @@
 //! main thread runs `get_status`, which takes the same lock.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow};
 
+use afklink_core::display_power::DisplayPower;
 use afklink_core::{AgentControl, PersonName};
 use afklink_i18n::{Locale, NativeText};
 
@@ -1024,9 +1025,9 @@ pub fn setup_window(app: &AppHandle, locale: Locale) {
 }
 
 /// The first build of Windows 11.
-const WINDOWS_11_BUILD: u32 = 22_000;
+pub(crate) const WINDOWS_11_BUILD: u32 = 22_000;
 
-/// This Windows' build (`CurrentBuild`); also read by `capture_guard`.
+/// This Windows' build (`CurrentBuild`).
 #[cfg(windows)]
 pub(crate) fn windows_build() -> Result<u32, String> {
     use winreg::enums::HKEY_LOCAL_MACHINE;
@@ -1256,6 +1257,9 @@ fn apply_change(
                 replaced = replaced.as_deref().unwrap_or("-"),
                 "pairing prompt raised"
             );
+            if let Some(display) = app.try_state::<Arc<DisplayPower>>() {
+                display.show("a new device asks for access", Instant::now());
+            }
             if app.get_webview_window(WINDOW).is_some() {
                 tracing::debug!(
                     %request_id,

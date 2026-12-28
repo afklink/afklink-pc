@@ -13,9 +13,9 @@ import {
   sessionMeta,
   timeText,
 } from "../lib/journal";
-import { revokeStaysLine } from "../lib/party";
+import { journalRevokeKey, type RevokeKey, revokeStays } from "../lib/party";
 import { cn } from "../lib/utils";
-import { type BindingDto, getJournal, type JournalEntryDto, type TrustedPartyDto } from "../tauri";
+import { type BindingDto, getJournal, type JournalEntryDto, type TrustedDto } from "../tauri";
 import { RevokeConfirm } from "./AccessScreen";
 import { SendLogsDialog, useSendLogs } from "./SendLogs";
 import { deviceName, sourceText } from "./TrustedDevices";
@@ -34,10 +34,10 @@ const POLL_MS = 2000;
  * name and the time; under them, small, «iPhone · 1 ч 12 мин · Связь потеряна · Только игра»), an
  * event in one muted line («Вера · Доступ выдан»). Wherever a line is too long, the name gives way —
  * with its full self in a tooltip — and the time and the event stay whole. A session's entry opens
- * on a press, with what can be done from it: «Отвязать» while the person still has access (the
- * access list's confirmation), and «Отправить логи» while its log is kept — the Diagnostics dialog,
- * this session's log first. An entry with neither does not open. Under everything, «Хранится только
- * на этом ПК, 90 дней».
+ * on a press, with what can be done from it: «Убрать доступ» while the guest still has personal
+ * access, «Отвязать» on the owner (the access list's confirmation), and «Отправить логи» while its
+ * log is kept — the Diagnostics dialog, this session's log first. An entry with neither does not
+ * open. Under everything, «Хранится только на этом ПК, 90 дней».
  *
  * Read when the screen opens and every `POLL_MS` while it is open and the window on screen; Rust
  * words the durations in the window's language.
@@ -48,16 +48,16 @@ const POLL_MS = 2000;
  */
 export function JournalScreen({
   bindings,
-  parties = [],
+  trusted = null,
   ownerRequestBusy,
   onChanged,
 }: {
   bindings: BindingDto[];
   /**
-   * The parties the PC is in (`TrustedDto.parties`): «Отвязать?» of someone a party also holds here
-   * says they stay a guest through it, as in «Доступ» (`revokeStaysLine`).
+   * The PC's trusted devices and parties: «Убрать доступ?» of someone a party also holds here says
+   * what goes and what stays, as in «Доступ» (`revokeStays`).
    */
-  parties?: readonly TrustedPartyDto[];
+  trusted?: TrustedDto | null;
   /** A request to the owner is in flight on this PC (`StatusDto.owner_request_busy`). */
   ownerRequestBusy: boolean;
   /** Re-read the status now, after a revoke. */
@@ -84,7 +84,7 @@ export function JournalScreen({
   const live = entries.filter((e) => e.live);
   const days = byDay(entries);
   const sessions = entries.some((e) => e.kind === "session");
-  const bound = new Set(bindings.map((b) => b.telegram_user_id));
+  const bound = new Map(bindings.map((b) => [b.telegram_user_id, journalRevokeKey(b)]));
   const owner = bindings.find((b) => b.role === "owner")?.telegram_user_id ?? null;
 
   const toggle = (id: string) => {
@@ -145,12 +145,12 @@ export function JournalScreen({
                     key={e.id}
                     entry={e}
                     time={timeText(locale, e.at_ms)}
-                    bound={bound.has(e.telegram_user_id)}
+                    revokes={bound.get(e.telegram_user_id) ?? null}
                     owner={owner === e.telegram_user_id}
-                    stays={revokeStaysLine(
+                    stays={revokeStays(
                       t,
-                      parties,
-                      bindings.find((b) => b.telegram_user_id === e.telegram_user_id)?.parties,
+                      trusted,
+                      bindings.find((b) => b.telegram_user_id === e.telegram_user_id) ?? null,
                       e.name,
                     )}
                     ownerRequestBusy={ownerRequestBusy}
@@ -263,7 +263,7 @@ function PairFace({ face, pair }: { face: Face; pair: Face[] }) {
 function SessionItem({
   entry,
   time,
-  bound,
+  revokes,
   owner,
   stays,
   ownerRequestBusy,
@@ -278,12 +278,12 @@ function SessionItem({
 }: {
   entry: JournalEntryDto;
   time: string;
-  /** The person still has access: «Отвязать» is offered. */
-  bound: boolean;
+  /** The person still has access: the words of the button that ends it; null: no button. */
+  revokes: RevokeKey | null;
   /** The person is the PC's owner, so «Отвязать» waits for the owner's confirmation. */
   owner: boolean;
-  /** A party of this PC also holds the person here: «Отвязать?»'s line (`revokeStaysLine`). */
-  stays: string | null;
+  /** A party also holds the person here: the question's lines (`revokeStays`). */
+  stays: readonly string[];
   /** A request to the owner is in flight: the owner's «Отвязать» is held, in place. */
   ownerRequestBusy: boolean;
   open: boolean;
@@ -296,16 +296,14 @@ function SessionItem({
   buttonRef: (el: HTMLButtonElement | null) => void;
 }) {
   const t = useT();
-  const actions = bound || entry.logs;
-  const revoke: Face = {
+  const actions = revokes !== null || entry.logs;
+  const revoke: Face | null = revokes && {
     key: "revoke",
     icon: <Unlink aria-hidden="true" />,
-    label: t("app.revokeAccess"),
+    label: t(revokes),
   };
   const logs: Face = { key: "logs", icon: <Send aria-hidden="true" />, label: t("app.sendLogs") };
-  const pair = [bound ? revoke : null, entry.logs ? logs : null].filter(
-    (f): f is Face => f !== null,
-  );
+  const pair = [revoke, entry.logs ? logs : null].filter((f): f is Face => f !== null);
   const lines = (
     <>
       <span className="flex items-center gap-2.5">
@@ -349,9 +347,10 @@ function SessionItem({
       {open && actions ? (
         // `pb-2.5`: the block's bottom as far under the buttons as its top is over the name.
         <div className="animate-slide-up px-4 pb-2.5">
-          {confirming ? (
+          {confirming && revokes !== null ? (
             <RevokeConfirm
               telegramUserId={entry.telegram_user_id}
+              label={revokes}
               owner={owner}
               held={owner && ownerRequestBusy}
               stays={stays}
@@ -360,7 +359,7 @@ function SessionItem({
             />
           ) : (
             <div className="flex flex-wrap gap-2">
-              {bound ? (
+              {revoke ? (
                 <Button
                   size="sm"
                   variant="danger"
@@ -398,7 +397,9 @@ function TrustedItem({ entry: e, time }: { entry: JournalEntryDto; time: string 
   if (e.kind === "session") return null;
   const d = e.trusted_device ?? null;
   // The journal names no confirming device: an endorsed one goes without its source.
-  const source = d ? sourceText(t, d.source, undefined, e.party) : null;
+  // An entry on pause is about the device coming in, not about how it was once trusted.
+  const source =
+    d && e.kind !== "paused_entry" ? sourceText(t, d.source, undefined, e.party) : null;
   const meta = d ? [deviceName(t, d), source].filter((p) => p !== null).join(" · ") : null;
   const party = isPartyKind(e.kind) ? partyParts(t, e.kind, e.party ?? "", e.name) : null;
   return (

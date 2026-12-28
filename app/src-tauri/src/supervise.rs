@@ -879,6 +879,9 @@ mod tests {
             first_name: None,
             connected: true,
             connected_at: Some(std::time::Instant::now()),
+            owner_device: false,
+            device: None,
+            on_pause: false,
         };
         let state = Mutex::new(afklink_core::AgentState {
             connected: true,

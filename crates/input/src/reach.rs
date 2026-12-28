@@ -28,8 +28,10 @@
 //! through. Nothing per press at `debug`.
 
 use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use afklink_core::sync::{lock, try_lock};
 use afklink_core::traits::{DriverPresence, InputReach};
 use afklink_protocol::InputMessage;
 
@@ -259,6 +261,7 @@ impl ReachWatch {
             lost: self.lost,
             delivered: self.delivered,
             episodes: self.episodes,
+            layout: None,
         }
     }
 
@@ -322,9 +325,61 @@ impl ReachWatch {
     }
 }
 
+/// The last reading of something behind a lock that may be held for long.
+#[derive(Default)]
+pub(crate) struct LastRead<T>(Mutex<T>);
+
+impl<T: Copy> LastRead<T> {
+    /// What it reads now, said by whoever has just changed it, still under its lock.
+    pub(crate) fn set(&self, now: T) {
+        *lock(&self.0) = now;
+    }
+
+    /// `read` of what `of` guards; while another thread holds `of`, the last reading instead.
+    pub(crate) fn read<S>(
+        &self,
+        what: &'static str,
+        of: &Mutex<S>,
+        read: impl FnOnce(&S) -> T,
+    ) -> T {
+        let mut last = lock(&self.0);
+        match try_lock(of) {
+            Some(now) => *last = read(&now),
+            None => tracing::debug!(what, "input reach: busy, the last reading of it stands"),
+        }
+        *last
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whoever holds the lock (a call into the driver that does not return), the reading does not
+    /// wait; with the lock free again it is a fresh one.
+    #[test]
+    fn a_busy_lock_leaves_the_last_reading() {
+        let (last, slot) = (LastRead::default(), Mutex::new(1));
+        let read = || last.read("test", &slot, |n| *n);
+        assert_eq!(read(), 1);
+        std::thread::scope(|s| {
+            let mut held = lock(&slot);
+            *held = 2;
+            let (told, answer) = std::sync::mpsc::channel();
+            s.spawn(move || told.send(read()));
+            let busy = answer.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            assert_eq!(busy, Ok(1), "it did not wait");
+            // Said by the one who holds the lock: known at once.
+            let mut held = lock(&slot);
+            *held = 3;
+            last.set(3);
+            let busy = s.spawn(read).join();
+            drop(held);
+            assert_eq!(busy.ok(), Some(3));
+        });
+        assert_eq!(read(), 3);
+    }
 
     const L2: Option<&str> = Some("ScrydeGame.bin");
 

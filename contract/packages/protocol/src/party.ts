@@ -100,6 +100,14 @@ export type PartyAckResult = (typeof PARTY_ACK_RESULTS)[number];
 export const CONNECT_BUSY_HOLDERS = ["owner", "guest"] as const;
 export type ConnectBusyHolder = (typeof CONNECT_BUSY_HOLDERS)[number];
 
+/**
+ * Who took a session that ended `superseded` (`session_end.taken_by`): `self` — the same account's
+ * newer connect (another tab, the phone, another device), `owner` or `guest` — another account, by its
+ * role on the PC at that connect.
+ */
+export const SESSION_TAKEN_BY = ["self", "owner", "guest"] as const;
+export type SessionTakenBy = (typeof SESSION_TAKEN_BY)[number];
+
 /** `party_requests.kind` on the leader's card: a new person, or a member's new device. */
 export const PARTY_REQUEST_KINDS = ["new", "new_device"] as const;
 export type PartyRequestKind = (typeof PARTY_REQUEST_KINDS)[number];
@@ -131,6 +139,29 @@ export type PartyEnterVerdict = (typeof PARTY_ENTER_VERDICTS)[number];
 export const PARTY_PEEK_VERDICTS = ["open", ...PARTY_ENTER_VERDICTS] as const;
 export type PartyPeekVerdict = (typeof PARTY_PEEK_VERDICTS)[number];
 
+/**
+ * Why a member's device calls `POST …/requests` (`PartyDeviceRequest.intent`):
+ *
+ *   ask     the person pressed «Попросить лидера»: files a request anew after a decline too
+ *   look    only to learn what became of the request: nothing written, nobody told
+ *
+ * Absent: the party's screen was opened (and every client older than the field) — a first request is
+ * filed, a declined one stays declined.
+ */
+export const PARTY_DEVICE_INTENTS = ["ask", "look"] as const;
+export type PartyDeviceIntent = (typeof PARTY_DEVICE_INTENTS)[number];
+
+/**
+ * Where the device stands in the party (`PartyDeviceResponse.outcome`):
+ *
+ *   accepted  its key is accepted: nothing to ask
+ *   waiting   a request waits for the leader
+ *   declined  the leader declined the last one
+ *   none      no request (`look` only)
+ */
+export const PARTY_DEVICE_OUTCOMES = ["accepted", "waiting", "declined", "none"] as const;
+export type PartyDeviceOutcome = (typeof PARTY_DEVICE_OUTCOMES)[number];
+
 /** The leader's answer to a request (`POST …/requests/<rid>`). */
 export const PARTY_REQUEST_ANSWERS = ["accept", "decline"] as const;
 export type PartyRequestAnswer = (typeof PARTY_REQUEST_ANSWERS)[number];
@@ -158,7 +189,8 @@ export function partyPath(partyId: string): string {
 /**
  * The routes under one party. `admission`: `POST` opens the admission (`PartyAdmissionResponse`),
  * `DELETE` closes it. `admissionShare`: `POST {token}` the admission's card for `shareMessage`
- * (`PartyAdmissionShareResponse`), asked again on every tap. `requests`: `POST` a member's new device. `request(rid)`: `POST` the leader's
+ * (`PartyAdmissionShareResponse`), asked again on every tap. `requests`: `POST` a member's new device
+ * (`PartyDeviceResponse`). `request(rid)`: `POST` the leader's
  * answer (`PartyRequestAnswerResponse`).
  * `grants`: `POST` the leader's grants. `pcs`: `POST` add a PC with its join. `pcJoin(id)`: `POST` a
  * new join for a PC already in the party. `pc(id)`: `DELETE` the PC leaves. `member(uid)`: `DELETE`

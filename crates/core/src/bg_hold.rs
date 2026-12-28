@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use afklink_protocol::InputMessage;
 use tokio::sync::Notify;
 
+use crate::display_power::{SessionDisplay, WatchShare};
 use crate::quality::{QualityController, QualityTarget, Rung};
 use crate::sync::lock;
 
@@ -228,6 +229,8 @@ pub struct BgHold {
     phase: AtomicU8,
     /// Wakes the heartbeat on a hold's start and end, so `bg_hold` reaches the viewer at once.
     changed: Notify,
+    /// Told of a hold's start and end: a hidden page is nobody watching (`crate::display_power`).
+    watch: Option<Arc<WatchShare>>,
 }
 
 impl std::fmt::Debug for BgHold {
@@ -258,6 +261,26 @@ impl BgHold {
             }),
             phase: AtomicU8::new(VISIBLE),
             changed: Notify::new(),
+            watch: None,
+        }
+    }
+
+    /// The session's share of the PC's display and sleep, told of every hold.
+    #[must_use]
+    pub fn with_watch(mut self, watch: Option<Arc<WatchShare>>) -> Self {
+        self.watch = watch;
+        self
+    }
+
+    /// The display in the session's summary, where the app keeps it.
+    pub fn display(&self, now: Instant) -> Option<SessionDisplay> {
+        self.watch.as_ref()?.display(now)
+    }
+
+    /// Under the phase's lock, so the share follows the phase: a note under a leaf lock, no wait.
+    fn tell_watch(&self, held: bool, now: Instant) {
+        if let Some(watch) = &self.watch {
+            watch.held(held, now);
         }
     }
 
@@ -415,6 +438,7 @@ impl BgHold {
         inner.holds += 1;
         let holds = inner.holds;
         self.phase.store(HELD, Ordering::SeqCst);
+        self.tell_watch(true, now);
         drop(inner);
         self.target.set_bg_hold(true);
         self.changed.notify_one();
@@ -470,6 +494,7 @@ impl BgHold {
         // Published at once, from the message's own task: the supervisor starts the capture again
         // on its next look (a tenth of a second at most), not on the control task's next tick.
         self.target.set_bg_hold(false);
+        self.tell_watch(false, now);
         self.changed.notify_one();
     }
 
@@ -969,6 +994,28 @@ mod tests {
         assert_eq!(bg.take_ended(), None);
         assert_eq!(bg.totals(at(t0, 700_000)), (600_000, 1));
         assert_eq!(bg.current(at(t0, 700_000)), None);
+    }
+
+    /// The PC's display is watched through the grace, not through the hold, and again from its end,
+    /// whatever ends it.
+    #[test]
+    fn a_held_session_does_not_watch_the_display_until_its_page_is_back() {
+        let power = crate::display_power::DisplayPower::new(false, false);
+        let session = power.session();
+        let (bg, _target, t0) = cell();
+        let bg = bg.with_watch(Some(session.0.clone()));
+        session.0.connected(t0);
+        for resume in [None, Some(Trigger::Keyframe)] {
+            bg.on_vis(true, None, t0);
+            assert_eq!(power.watching(), 1, "the grace");
+            bg.poll(at(t0, 10_000), None).expect("held");
+            assert_eq!(power.watching(), 0);
+            match resume {
+                None => bg.on_vis(false, None, at(t0, 20_000)),
+                Some(trigger) => bg.on_trigger(trigger, at(t0, 20_000)),
+            }
+            assert_eq!(power.watching(), 1, "{resume:?}");
+        }
     }
 
     /// A shorter hide changes nothing: the page back within the grace, or the viewer active in it,

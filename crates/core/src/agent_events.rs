@@ -1,6 +1,8 @@
 //! What happened on the PC outside any session, for the server: `agent_event` (a process started,
 //! the last one crashed, an update ended, the input driver's installer ended, the owner changed a
-//! setting, a secure-desktop episode ended). Kept in a queue on disk until a connection took them.
+//! setting, a secure-desktop episode ended, the PC paused or resumed, the window's pairing panel
+//! closed, the main view's line about a game shown or answered). Kept in a queue on disk until a
+//! connection took them.
 //!
 //! The queue is `agent_events.json` in the data directory ([`crate::paths::afklink_dir`]:
 //! `%APPDATA%\AFKLink`, or the CLI's `--data-dir`), beside `run_state.json`, rewritten whole on
@@ -16,7 +18,8 @@
 //!
 //! - **Only to a server that takes the kind.** `secure_desktop_ended` goes only on a connection whose
 //!   `agent_ready` said `secure_desktop`; on any other it is dropped from the queue rather than sent
-//!   ([`EventQueue::due`]), so an older server never answers it `bad_message`.
+//!   ([`EventQueue::due`]), so an older server never answers it `bad_message`. `pause_changed` by
+//!   `agent_ready.pause_state` and `game_line` by `agent_ready.game_line`, the same ([`Takes`]).
 //! - **Only after `agent_ready`.** The orchestrator sends the queue on a connection whose handshake
 //!   is done ([`crate::Agent`], `connect_and_serve`), again when something is queued while it is
 //!   up, and on its tick for what the budget held back. A server older than the message answers
@@ -535,27 +538,27 @@ impl EventQueue {
     /// that connection, as far as the budget allows, marked as sent at `now` on a connection held
     /// to `silence_limit` (`afklink_transport::LinkHealth::silence_limit`).
     ///
-    /// `secure_desktop`: the connection's `agent_ready` said it takes `secure_desktop_ended`. On one
-    /// that did not (an older server, which would answer `bad_message`), such events are never sent:
-    /// they leave the queue here, as the contract has it ("the agent drops a finished episode's
-    /// event rather than queue it for such a server"), so they neither reach it nor wait in the
-    /// queue's bound for a server that may never come.
+    /// `takes`: the kinds the connection's `agent_ready` said it takes. On one that did not (an older
+    /// server, which would answer `bad_message`), such events are never sent: they leave the queue
+    /// here, as the contract has it ("the agent drops a finished episode's event rather than queue
+    /// it for such a server"), so they neither reach it nor wait in the queue's bound for a server
+    /// that may never come.
     pub fn due(
         &self,
         link: u64,
         now: Instant,
         now_ms: u64,
         silence_limit: Duration,
-        secure_desktop: bool,
+        takes: Takes,
     ) -> Vec<AgentEvent> {
         let mut inner = lock(&self.inner);
-        if !secure_desktop {
+        if takes != Takes::ALL {
             let before = inner.file.events.len();
             let Inner {
                 file, in_flight, ..
             } = &mut *inner;
             file.events.retain(|s| {
-                let keep = !matches!(s.event.event, AgentEventKind::SecureDesktopEnded { .. });
+                let keep = takes.kind(&s.event.event);
                 if !keep {
                     in_flight.remove(&s.id);
                 }
@@ -566,9 +569,10 @@ impl EventQueue {
                 tracing::info!(
                     link,
                     dropped,
+                    ?takes,
                     waiting = inner.file.events.len(),
-                    "agent events: this connection's server does not take secure_desktop_ended (an \
-                     older one); those events are dropped, not sent"
+                    "agent events: this connection's server does not take secure_desktop_ended, \
+                     pause_changed or game_line (an older one); those events are dropped, not sent"
                 );
                 self.write(&mut inner, "dropped for the server");
             }
@@ -829,6 +833,43 @@ fn props_line(e: &AgentEventKind) -> String {
             session_id.as_deref().unwrap_or("-"),
             game_only.map_or_else(|| "-".to_string(), |g| g.to_string())
         ),
+        AgentEventKind::PauseChanged { paused, source } => {
+            format!("paused={paused} source={}", source.as_str())
+        }
+        AgentEventKind::PairingPanelClosed { end, code } => {
+            format!("end={} code={}", end.as_str(), code.as_str())
+        }
+        AgentEventKind::GameLine { line, act } => {
+            format!("line={} act={}", line.as_str(), act.as_str())
+        }
+    }
+}
+
+/// The kinds only a newer server takes, as a connection's `agent_ready` said ([`EventQueue::due`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Takes {
+    /// `agent_ready.secure_desktop`: `secure_desktop_ended`.
+    pub secure_desktop: bool,
+    /// `agent_ready.pause_state`: `pause_changed`.
+    pub pause_state: bool,
+    /// `agent_ready.game_line`: `game_line`.
+    pub game_line: bool,
+}
+
+impl Takes {
+    pub const ALL: Self = Self {
+        secure_desktop: true,
+        pause_state: true,
+        game_line: true,
+    };
+
+    fn kind(self, event: &AgentEventKind) -> bool {
+        match event {
+            AgentEventKind::SecureDesktopEnded { .. } => self.secure_desktop,
+            AgentEventKind::PauseChanged { .. } => self.pause_state,
+            AgentEventKind::GameLine { .. } => self.game_line,
+            _ => true,
+        }
     }
 }
 
@@ -1038,11 +1079,20 @@ mod tests {
             Recorded::Queued { pending: 2, .. }
         ));
         // A connection that takes it: both go.
-        let sent = q.due(1, t0, 1_789_600_401_000, SHORT, true);
+        let sent = q.due(1, t0, 1_789_600_401_000, SHORT, Takes::ALL);
         assert_eq!(sent.len(), 2);
         assert_eq!(q.link_down(1), 2);
         // An older server's: only the setting, and the episode's event is gone for good.
-        let sent = q.due(2, t0, 1_789_600_402_000, SHORT, false);
+        let sent = q.due(
+            2,
+            t0,
+            1_789_600_402_000,
+            SHORT,
+            Takes {
+                secure_desktop: false,
+                ..Takes::ALL
+            },
+        );
         assert_eq!(sent, [setting(1_789_600_300_000, true)]);
         assert_eq!(q.pending(), 1);
         drop(q);
@@ -1053,7 +1103,55 @@ mod tests {
             "on disk too"
         );
         q.claim();
-        assert_eq!(q.due(3, t0, 1_789_600_403_000, SHORT, true).len(), 1);
+        assert_eq!(q.due(3, t0, 1_789_600_403_000, SHORT, Takes::ALL).len(), 1);
+    }
+
+    /// `pause_changed` goes only to a server that takes it, whatever it says of the other kinds.
+    #[test]
+    fn a_pause_never_reaches_a_server_that_does_not_take_it() {
+        let q = EventQueue::in_memory();
+        let pause = AgentEvent {
+            at: 1_789_600_500_000,
+            event: AgentEventKind::PauseChanged {
+                paused: true,
+                source: afklink_protocol::metrics::PauseSource::Tray,
+            },
+        };
+        q.record(pause.clone());
+        q.record(secure_desktop(1_789_600_400_000));
+        let t0 = Instant::now();
+        assert_eq!(q.due(1, t0, 1_789_600_501_000, SHORT, Takes::ALL).len(), 2);
+        q.link_down(1);
+        let old = Takes {
+            pause_state: false,
+            ..Takes::ALL
+        };
+        let sent = q.due(2, t0, 1_789_600_502_000, SHORT, old);
+        assert_eq!(sent, [secure_desktop(1_789_600_400_000)]);
+        assert!(!q.waiting().contains(&pause), "dropped, not kept");
+    }
+
+    /// `game_line` the same.
+    #[test]
+    fn a_game_line_never_reaches_a_server_that_does_not_take_it() {
+        use afklink_protocol::metrics::{GameLine, GameLineAct};
+        let q = EventQueue::in_memory();
+        let line = AgentEvent {
+            at: 1_789_600_600_000,
+            event: AgentEventKind::GameLine {
+                line: GameLine::Closed,
+                act: GameLineAct::Pressed,
+            },
+        };
+        q.record(line.clone());
+        q.record(setting(1_789_600_300_000, true));
+        let old = Takes {
+            game_line: false,
+            ..Takes::ALL
+        };
+        let sent = q.due(1, Instant::now(), 1_789_600_601_000, SHORT, old);
+        assert_eq!(sent, [setting(1_789_600_300_000, true)]);
+        assert!(!q.waiting().contains(&line), "dropped, not kept");
     }
 
     /// Queued on disk, still there for the next process, sent on its connection with the `at` it
@@ -1076,7 +1174,7 @@ mod tests {
         ));
         // Sent on a connection that ends at once: still waiting.
         let t0 = Instant::now();
-        assert_eq!(q.due(1, t0, 1_789_600_301_000, SHORT, true).len(), 2);
+        assert_eq!(q.due(1, t0, 1_789_600_301_000, SHORT, Takes::ALL).len(), 2);
         assert_eq!(q.link_down(1), 2);
         drop(q);
 
@@ -1084,7 +1182,7 @@ mod tests {
         let q = EventQueue::open(&d);
         assert_eq!(q.pending(), 2);
         q.claim();
-        let sent = q.due(1, t0, 1_789_600_400_000, SHORT, true);
+        let sent = q.due(1, t0, 1_789_600_400_000, SHORT, Takes::ALL);
         let ats: Vec<u64> = sent.iter().map(|e| e.at).collect();
         assert_eq!(
             ats,
@@ -1092,7 +1190,8 @@ mod tests {
             "the same `at`, in order"
         );
         assert!(
-            q.due(1, t0, 1_789_600_400_000, SHORT, true).is_empty(),
+            q.due(1, t0, 1_789_600_400_000, SHORT, Takes::ALL)
+                .is_empty(),
             "not twice on one connection"
         );
         let soon = t0 + Duration::from_secs(5);
@@ -1134,7 +1233,7 @@ mod tests {
         ));
         // Delivered, then recorded again by the same process: still once.
         let t0 = Instant::now();
-        q.due(7, t0, 2_000, SHORT, true);
+        q.due(7, t0, 2_000, SHORT, Takes::ALL);
         q.confirm(
             7,
             t0 + SHORT + CONFIRM_MARGIN,
@@ -1178,16 +1277,19 @@ mod tests {
         }
         let t0 = Instant::now();
         let now_ms = 1_789_600_000_000;
-        assert_eq!(q.due(1, t0, now_ms, SHORT, true).len(), 40);
+        assert_eq!(q.due(1, t0, now_ms, SHORT, Takes::ALL).len(), 40);
         q.link_down(1);
         // The same forty again on the next connection: only twenty fit the hour.
         assert_eq!(
-            q.due(2, t0, now_ms + 1_000, SHORT, true).len(),
+            q.due(2, t0, now_ms + 1_000, SHORT, Takes::ALL).len(),
             SEND_BUDGET - 40
         );
         // An hour on, room again.
         q.link_down(2);
-        assert_eq!(q.due(3, t0, now_ms + 3_601_000, SHORT, true).len(), 40);
+        assert_eq!(
+            q.due(3, t0, now_ms + 3_601_000, SHORT, Takes::ALL).len(),
+            40
+        );
     }
 
     /// Events go out the moment a connection is up, and its path dies a second later. The pump
@@ -1201,7 +1303,7 @@ mod tests {
         q.record(setting(1_000, true));
         q.record(driver(2_000));
         let t0 = Instant::now();
-        assert_eq!(q.due(1, t0, 1_789_600_000_000, LONG, true).len(), 2);
+        assert_eq!(q.due(1, t0, 1_789_600_000_000, LONG, Takes::ALL).len(), 2);
         // The path dies a second after the send: the last word heard.
         let dead = up(t0 + Duration::from_secs(1), LONG);
         for after in [5u64, 30, 45, 49, 60, 120] {
@@ -1220,7 +1322,7 @@ mod tests {
         // The next connection is healthy: its pings are judged fast ten seconds in (the limit
         // drops to 20 s) and keep coming. The limit at the send (45 s) still governs.
         let t1 = t0 + Duration::from_secs(60);
-        assert_eq!(q.due(2, t1, 1_789_600_060_000, LONG, true).len(), 2);
+        assert_eq!(q.due(2, t1, 1_789_600_060_000, LONG, Takes::ALL).len(), 2);
         let pinging = |at: u64| up(t1 + Duration::from_secs(at), SHORT);
         assert_eq!(q.confirm(2, t1 + Duration::from_secs(25), pinging(24)), 0);
         assert_eq!(q.confirm(2, t1 + Duration::from_secs(49), pinging(48)), 0);
@@ -1238,7 +1340,7 @@ mod tests {
         let q = EventQueue::in_memory();
         q.record(setting(1_000, true));
         let t0 = Instant::now();
-        q.due(1, t0, 1_789_600_000_000, SHORT, true);
+        q.due(1, t0, 1_789_600_000_000, SHORT, Takes::ALL);
         let late = t0 + SHORT + CONFIRM_MARGIN;
         let just_before = t0 + HEARD_AFTER - Duration::from_millis(1);
         assert_eq!(q.confirm(1, late, up(just_before, SHORT)), 0);

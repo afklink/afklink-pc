@@ -94,6 +94,37 @@ impl std::fmt::Debug for TurnCreds {
     }
 }
 
+/// `session_request.pc_relay` (`pcRelaySchema`): the TURN relay this PC may open for itself, over TCP
+/// or TLS, when its UDP does not reach the viewer. Printed like [`TurnCreds`], without its secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PcRelay {
+    /// The relay's name in the server's table, for the log.
+    pub id: String,
+    #[serde(flatten)]
+    pub creds: TurnCreds,
+    /// The one address the relay is reached at and hands out.
+    pub relay_ip: std::net::Ipv4Addr,
+}
+
+/// [`PcRelay`] as it came, for the agent to read: one it cannot read costs this field, not the
+/// `session_request`. Never printed: it carries a credential.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PcRelayWire(serde_json::Value);
+
+impl PcRelayWire {
+    /// `None` when it is not what the contract says. Why is not told: serde's words quote the value.
+    pub fn read(self) -> Option<PcRelay> {
+        serde_json::from_value(self.0).ok()
+    }
+}
+
+impl std::fmt::Debug for PcRelayWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PcRelayWire(<hidden>)")
+    }
+}
+
 /// `RTCIceCandidateInit` as it travels over the wire.
 ///
 /// Strict on the server side: no extra properties, so this is a bounded shape and
@@ -219,6 +250,37 @@ mod tests {
         assert!(shown.contains("turn:turn.example:3478"), "{shown}");
         assert!(!shown.contains("s3cr3t-hmac"), "{shown}");
         assert!(!shown.contains("1727190000:viewer"), "{shown}");
+    }
+
+    #[test]
+    fn a_relay_of_the_pcs_own_hides_its_secrets_and_a_bad_one_reads_as_none() {
+        let good = serde_json::json!({
+            "id": "eu1",
+            "urls": ["turns:turn.example:443?transport=tcp"],
+            "username": "1727190000:s:pc",
+            "credential": "s3cr3t-hmac",
+            "relay_ip": "203.0.113.7",
+        });
+        let wire = PcRelayWire(good.clone());
+        let shown = format!("{wire:?} {:?}", wire.clone().read().expect("reads"));
+        assert!(
+            shown.contains("eu1") && shown.contains("203.0.113.7"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("s3cr3t") && !shown.contains("1727190000"),
+            "{shown}"
+        );
+        let with = |field: &str, value: serde_json::Value| {
+            let mut bad = good.clone();
+            bad[field] = value;
+            PcRelayWire(bad).read()
+        };
+        assert!(with("relay_ip", "2001:db8::1".into()).is_none());
+        assert!(with("relay_ip", "turn.example".into()).is_none());
+        assert!(with("urls", 7.into()).is_none());
+        assert!(with("credential", serde_json::Value::Null).is_none());
+        assert!(PcRelayWire("s3cr3t".into()).read().is_none());
     }
 
     #[test]

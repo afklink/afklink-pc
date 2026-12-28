@@ -36,9 +36,11 @@
 //!   suspend and resume messages besides, which modern-standby systems send only to those who ask.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 #[cfg(windows)]
 use std::sync::OnceLock;
 
+use afklink_core::display_power::DisplayPower;
 use afklink_core::GoodbyeReason;
 #[cfg(windows)]
 use afklink_core::{AgentControl, GOODBYE_BUDGET};
@@ -50,6 +52,8 @@ const WM_POWERBROADCAST: u32 = 0x0218;
 const PBT_APMSUSPEND: usize = 0x0004;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+#[cfg(windows)]
+const PBT_POWERSETTINGCHANGE: usize = 0x8013;
 const ENDSESSION_CLOSEAPP: u32 = 0x0000_0001;
 const ENDSESSION_CRITICAL: u32 = 0x4000_0000;
 const ENDSESSION_LOGOFF: u32 = 0x8000_0000;
@@ -171,12 +175,15 @@ pub(crate) fn exit_reason() -> GoodbyeReason {
 /// The agent the window's procedure answers for. Set once, by [`start`].
 #[cfg(windows)]
 static CONTROL: OnceLock<AgentControl> = OnceLock::new();
+/// Told of the display's state, sleep and resume (`afklink_core::display_power`), never waited for.
+#[cfg(windows)]
+static DISPLAY: OnceLock<Arc<DisplayPower>> = OnceLock::new();
 
 /// Hear Windows from now on, on a thread of its own; `control` says the goodbyes and welcomes back.
 /// Failing to (which only a broken system does) is logged and costs only the goodbyes.
 #[cfg(windows)]
-pub(crate) fn start(control: AgentControl) {
-    if CONTROL.set(control).is_err() {
+pub(crate) fn start(control: AgentControl, display: Arc<DisplayPower>) {
+    if CONTROL.set(control).is_err() || DISPLAY.set(display).is_err() {
         tracing::warn!("system events: started twice; the first listener stays");
         return;
     }
@@ -192,7 +199,7 @@ pub(crate) fn start(control: AgentControl) {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn start(_control: afklink_core::AgentControl) {
+pub(crate) fn start(_control: afklink_core::AgentControl, _display: Arc<DisplayPower>) {
     tracing::debug!("system events: not on Windows; nothing to listen to");
 }
 
@@ -232,6 +239,13 @@ fn handle(event: SystemEvent) {
                 "PBT_APMRESUMESUSPEND: someone is at the PC"
             }
         ),
+    }
+    if let Some(display) = DISPLAY.get() {
+        match event {
+            SystemEvent::Suspending => display.suspending(),
+            SystemEvent::Resumed { .. } => display.resumed(std::time::Instant::now()),
+            _ => {}
+        }
     }
     // The run state's word for it (`afklink_core::run_state`), first — the process may not live to
     // the exit's own record: a session ending is this process's `os_shutdown` from its first word;
@@ -295,7 +309,10 @@ mod win {
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Power::RegisterSuspendResumeNotification;
+    use windows::Win32::System::Power::{
+        RegisterPowerSettingNotification, RegisterSuspendResumeNotification, POWERBROADCAST_SETTING,
+    };
+    use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
         TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, MSG, WNDCLASSW, WS_EX_NOACTIVATE, WS_POPUP,
@@ -305,12 +322,25 @@ mod win {
 
     const CLASS: PCWSTR = w!("AFKLinkSystemEvents");
 
+    /// The display's state from a `PBT_POWERSETTINGCHANGE` that is about it: on (dimmed is on), or off.
+    fn display_on(lparam: LPARAM) -> Option<bool> {
+        // SAFETY: for this message Windows passes a live POWERBROADCAST_SETTING, or nothing.
+        let setting = unsafe { (lparam.0 as *const POWERBROADCAST_SETTING).as_ref() }?;
+        (setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE).then_some(setting.Data[0] != 0)
+    }
+
     unsafe extern "system" fn window_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == super::WM_POWERBROADCAST && wparam.0 == super::PBT_POWERSETTINGCHANGE {
+            if let (Some(on), Some(display)) = (display_on(lparam), super::DISPLAY.get()) {
+                display.display(on, std::time::Instant::now());
+            }
+            return LRESULT(1);
+        }
         if let Some(event) = classify(msg, wparam.0, lparam.0) {
             handle(event);
             // WM_QUERYENDSESSION: TRUE, the session may end. WM_POWERBROADCAST: TRUE, the documented
@@ -384,6 +414,17 @@ mod win {
                  broadcast is still heard on ordinary sleep"
             ),
         }
+        // SAFETY: as above; the setting's id is read during the call.
+        let registered = unsafe {
+            RegisterPowerSettingNotification(
+                HANDLE(hwnd.0),
+                &GUID_CONSOLE_DISPLAY_STATE,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        };
+        if let Err(e) = registered {
+            tracing::warn!("system events: the display's state will not be told ({e})");
+        }
         tracing::info!(
             "system events: listening for the end of the Windows session, sleep and resume (the \
              goodbye to the backend)"
@@ -412,6 +453,81 @@ mod win {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::mpsc::{channel, Receiver, Sender};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use afklink_core::display_power::{spawn, DisplayPower, Keep, Pc};
+
+        use super::super::{DISPLAY, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, WM_POWERBROADCAST};
+        use super::*;
+
+        /// Tells of each hold on the PC's sleep asked for or let go.
+        struct Holds(Sender<bool>);
+
+        impl Pc for Holds {
+            fn ordinary_desktop(&mut self) -> Result<(), &'static str> {
+                Ok(())
+            }
+            fn on_battery(&mut self) -> bool {
+                false
+            }
+            fn hold(&mut self, kind: Keep, on: bool) -> Result<(), String> {
+                if kind == Keep::Awake {
+                    let _ = self.0.send(on);
+                }
+                Ok(())
+            }
+            fn wake_display(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn darken(&mut self) -> Result<Box<dyn std::any::Any>, String> {
+                Err("not in this test".into())
+            }
+        }
+
+        /// The window hears `event` with `lparam`.
+        fn power_broadcast(event: usize, lparam: LPARAM) {
+            // SAFETY: the procedure answers this message itself; `lparam` is what it carries.
+            let answer =
+                unsafe { window_proc(HWND::default(), WM_POWERBROADCAST, WPARAM(event), lparam) };
+            assert_eq!(answer, LRESULT(1));
+        }
+
+        /// The display's state, a sleep and the waking reach `display_power` from the window.
+        #[test]
+        fn the_displays_state_sleep_and_waking_are_told_to_the_display_power() {
+            let power = DisplayPower::new(false, true);
+            assert!(DISPLAY.set(Arc::clone(&power)).is_ok());
+
+            for (state, off) in [(0, true), (1, false)] {
+                let setting = POWERBROADCAST_SETTING {
+                    PowerSetting: GUID_CONSOLE_DISPLAY_STATE,
+                    DataLength: 4,
+                    Data: [state],
+                };
+                let at = std::ptr::from_ref(&setting) as isize;
+                power_broadcast(super::super::PBT_POWERSETTINGCHANGE, LPARAM(at));
+                let session = power.session();
+                session.0.connected(Instant::now());
+                let seen = session.0.display(Instant::now()).expect("live");
+                assert_eq!(seen.off_at_connect, Some(off));
+            }
+
+            let next = |holds: &Receiver<bool>| holds.recv_timeout(Duration::from_secs(10));
+            let (tell, holds) = channel();
+            let person = Arc::clone(afklink_core::person_at_pc::process());
+            spawn(power, person, || Box::new(Holds(tell)));
+            assert_eq!(next(&holds), Ok(true), "kept awake by the setting");
+            power_broadcast(PBT_APMSUSPEND, LPARAM(0));
+            assert_eq!(next(&holds), Ok(false), "let go for the sleep");
+            power_broadcast(PBT_APMRESUMEAUTOMATIC, LPARAM(0));
+            assert_eq!(next(&holds), Ok(true), "held again after it");
         }
     }
 }
@@ -529,6 +645,7 @@ mod tests {
         assert_eq!(WM_ENDSESSION, wm::WM_ENDSESSION);
         assert_eq!(WM_POWERBROADCAST, wm::WM_POWERBROADCAST);
         assert_eq!(PBT_APMSUSPEND as u32, wm::PBT_APMSUSPEND);
+        assert_eq!(PBT_POWERSETTINGCHANGE as u32, wm::PBT_POWERSETTINGCHANGE);
         assert_eq!(PBT_APMRESUMESUSPEND as u32, wm::PBT_APMRESUMESUSPEND);
         assert_eq!(PBT_APMRESUMEAUTOMATIC as u32, wm::PBT_APMRESUMEAUTOMATIC);
         assert_eq!(ENDSESSION_CLOSEAPP, wm::ENDSESSION_CLOSEAPP);

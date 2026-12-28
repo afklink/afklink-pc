@@ -20,15 +20,34 @@
 //!   [`PRIMARY_API_HOST`]: a development or hand-set server has no alternative, and everything here
 //!   then always says primary.
 //!
+//! # Home
+//!
+//! Which way goes first depends on where the PC is ([`Home`]), and the server says it: a sign-in
+//! that carries `agent_ready.way: "ru"` is a PC in Russia, one that carries no word is not (or the
+//! server is older than the word). `entry.json` remembers it.
+//!
+//! - **ru**: the RU entry first, always and without a time limit. When it has failed
+//!   ([`STRIKES_TO_SWITCH`] counted strikes, or a decisive failure), one try through the primary;
+//!   whatever that connection ends with, the RU entry again. While the agent sits on the primary
+//!   the orchestrator checks the RU entry without signing in ([`Entry::ru_to_return`]) and comes
+//!   back as soon as it answers ([`Entry::ru_answers`]). After a primary that worked the RU entry
+//!   starts with one strike counted already: a PC it does not reach gets the primary back after one
+//!   failure, not after another [`RU_STRIKE_SPACING`] offline at every break.
+//! - **unknown** (the first start, an unreadable file, one written before homes were): the same
+//!   order, until the first sign-in says which home it is.
+//! - **other**: the primary first, the RU entry when it fails, for [`RU_HOLD`] — the rules on
+//!   [`Entry`]. A PC that signed in through the RU entry only because its home was unknown goes to
+//!   the primary at its next attempt.
+//!
 //! # How it is used
 //!
 //! The reconnect loop asks [`Entry::next_attempt`] before each attempt, reports an authenticated
-//! connection with [`Entry::connected`] and every ending with [`Entry::record`], weighed by
+//! connection with [`Entry::connected`] (and the server's word) and every ending with [`Entry::record`], weighed by
 //! [`classify_failure`] or [`classify_end`]. [`Weight`] holds the table of what each ending counts
 //! as; [`Entry`] holds the switching rules; [`Entry::http_order`] gives HTTP callers their order.
-//! The choice of the RU entry survives restarts in `entry.json` ([`FILE_NAME`]).
+//! The home and the choice of the RU entry survive restarts in `entry.json` ([`FILE_NAME`]).
 //!
-//! # When the primary's name does not resolve
+//! # When the primary's name does not resolve (home other)
 //!
 //! A name that does not resolve, or no route, on the primary says nothing about the path (this PC
 //! may be offline), so it is no strike. But a provider's DNS may fail or poison only the
@@ -48,7 +67,7 @@
 //! nothing here touches the disk on the caller's thread except [`Entry::open`]'s one read at start.
 //! The choice is made under the state's lock; a change to `entry.json` is only handed, still under
 //! it (so changes reach the file in the order they were decided), to the record's own thread
-//! (`afklink-entry`, started with the first change) through a one-op slot: a change not yet begun
+//! (`afklink-entry`, started with the first change) through a one-change slot: a change not yet begun
 //! is replaced by a newer one, since only the last decides what the file holds. Nobody waits for
 //! that thread; its result is logged where it ends. A change handed while the thread has been
 //! inside the last one for [`SLOW_WRITE`] or more says so at warn (a disk that does not answer),
@@ -57,16 +76,17 @@
 //!
 //! A change still pending or in progress when the process exits may never reach the disk: the
 //! entry's drop does not wait for the thread, and Tauri's exit may not run it at all. That is the
-//! same as a failed write, and either way the next start works: a lost removal lets it begin on the
-//! RU entry within its hold, a lost record lets it try the primary first. No exit waits for the
-//! disk on purpose.
+//! same as a failed write, and either way the next start works: the file holds what it held, or
+//! nothing, and the first sign-in says the home again. No exit waits for the disk on purpose.
 
+use crate::reconnect::STABLE_AFTER;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use afklink_transport::signaling::{
-    ConnectFailed, ConnectFailure, ConnectStage, EndCause, HandshakeSilent, LinkEnd,
+    ConnectFailed, ConnectFailure, ConnectStage, EndCause, HandshakeBroken, HandshakeSilent,
+    LinkEnd,
 };
 use afklink_transport::HandshakeRefused;
 use serde::{Deserialize, Serialize};
@@ -77,7 +97,8 @@ pub const PRIMARY_API_HOST: &str = "api.afklink.app";
 /// The RU entry's name for what agents call: DNS-only to the Moscow box, the same paths.
 pub const RU_API_HOST: &str = "api.ru.afklink.app";
 
-/// How long the RU entry is kept after the primary failed before the primary is tried again.
+/// How long the RU entry is kept after the primary failed before the primary is tried again (home
+/// other).
 pub const RU_HOLD: Duration = Duration::from_secs(24 * 3600);
 
 /// Strikes count toward a switch only within this window: long enough for two connections that each
@@ -93,6 +114,12 @@ pub const STRIKE_WINDOW: Duration = Duration::from_secs(3 * 3600);
 
 /// Strikes within [`STRIKE_WINDOW`] that move the agent to the other way (one on probation).
 pub const STRIKES_TO_SWITCH: usize = 2;
+
+/// On the RU entry a strike counts only this long after the last one that counted: a server restart
+/// closes a connection and refuses the next within a fraction of a second, and that is one outage,
+/// not two. Attempts keep the backoff's pace meanwhile, so an entry that is really down is left
+/// after this long.
+pub const RU_STRIKE_SPACING: Duration = Duration::from_secs(30);
 
 /// A connection that carried this much from the server (WebSocket payload) was not cut by the
 /// per-connection freeze, whatever ended it: twice the largest threshold reported (32 KB of TLS
@@ -177,23 +204,67 @@ impl Endpoint {
     }
 }
 
+/// Where this PC is, by the server's word at the last sign-in (the module's «Home»).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Home {
+    /// No sign-in has said yet.
+    Unknown,
+    /// In Russia.
+    Ru,
+    /// Anywhere else, or the server is older than the word.
+    Other,
+}
+
+impl Home {
+    /// For log lines and `entry.json`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Ru => "ru",
+            Self::Other => "other",
+        }
+    }
+
+    /// `entry.json`'s word; one this build does not know, or none, is no home known.
+    fn from_record(home: Option<&str>) -> Self {
+        match home {
+            Some("ru") => Self::Ru,
+            Some("other") => Self::Other,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// What an attempt counts as for the way it used.
 ///
 /// | how it ended                                                   | counts as                   |
 /// |----------------------------------------------------------------|-----------------------------|
 /// | opened, `agent_hello` sent, then nothing at all for 10 s       | decisive (switch at once)   |
+/// | the same on the RU entry while its name has another address    | a strike                    |
+/// | opened, then cut by the network before `agent_ready`           | a strike                    |
 /// | authenticated, then not one frame until the silence limit      | decisive                    |
+/// | the same on the RU entry while its name has another address    | a strike                    |
 /// | authenticated, went silent after < [`PROVEN_BYTES`] from it    | a strike                    |
 /// | TCP or TLS timed out, refused or reset; the upgrade got a 5xx  | a strike                    |
 /// | the name did not resolve, no route — primary                   | not counted; a run probes   |
 /// |                                                                | the RU entry ([`Entry`])    |
 /// | the same on the RU entry in use (its own name or box)          | a strike                    |
 /// | any end of a probe of the RU entry short of authentication     | noted only                  |
-/// | the upgrade got a 4xx (the server answered)                    | not counted                 |
+/// | the upgrade got a 4xx, or opening failed in some other way     | not counted                 |
+/// | (this PC's own refusal) — primary                              |                             |
+/// | the same on the RU entry                                       | a strike                    |
 /// | an `error` frame (refused: unbound, blocked, outdated)         | healthy: strikes cleared    |
 /// | the server closed it with a close frame (a deploy)             | healthy: strikes cleared    |
 /// | carried ≥ [`PROVEN_BYTES`] from the server, however it ended   | healthy, and proven         |
-/// | a reset or a failed write mid-life; this agent's own goodbye   | not counted                 |
+/// | cut by the network on the RU entry before it had been up for   | a strike                    |
+/// | [`STABLE_AFTER`]                                               |                             |
+/// | cut later, or on the primary; this agent's own goodbye         | not counted                 |
+///
+/// On the RU entry whatever keeps this PC from working is a strike, though it may be the PC's own
+/// fault: with home ru nothing else would ever try the primary.
+///
+/// On the RU entry a strike less than [`RU_STRIKE_SPACING`] after the last counted one is noted
+/// only; a decisive failure always counts.
 ///
 /// Ten seconds of a silent handshake is `signaling::HANDSHAKE_SILENCE_LIMIT` (the server answers
 /// within a round trip and pings every 5 s). The silence limit mid-life is the pump's own
@@ -205,8 +276,9 @@ pub enum Weight {
     Decisive,
     /// A path failure: [`STRIKES_TO_SWITCH`] within [`STRIKE_WINDOW`] switch.
     Strike,
-    /// Says nothing about the path (this PC offline, the server's own answer, this agent's
-    /// goodbye).
+    /// Says nothing about the path: this agent's goodbye, a close before the sign-in, a break of a
+    /// connection that had been up for a while; on the primary also a 4xx, this PC's own refusal
+    /// to connect and any break.
     Neutral,
     /// The name did not resolve, or no route. On the primary: not counted, but a run of them
     /// probes the RU entry ([`PROBE_AFTER_FAILURES`]). On the RU entry in use: a strike. On a
@@ -257,16 +329,28 @@ pub fn classify_failure(endpoint: Endpoint, error: &anyhow::Error) -> Verdict {
         .chain()
         .find_map(|c| c.downcast_ref::<HandshakeSilent>())
     {
+        let elsewhere = endpoint == Endpoint::Ru && silent.spare_address;
         return Verdict::new(
-            Weight::Decisive,
+            if elsewhere {
+                Weight::Strike
+            } else {
+                Weight::Decisive
+            },
             format!(
                 "connected, then nothing at all from the server for {} ms while waiting for {} \
-                 ({} frame(s) since the upgrade)",
+                 ({} frame(s) since the upgrade; the name has another address: {})",
                 silent.silent_for.as_millis(),
                 silent.awaiting,
-                silent.frames
+                silent.frames,
+                silent.spare_address
             ),
         );
+    }
+    if let Some(broken) = error
+        .chain()
+        .find_map(|c| c.downcast_ref::<HandshakeBroken>())
+    {
+        return Verdict::new(Weight::Strike, broken.to_string());
     }
     if let Some(refused) = error
         .chain()
@@ -293,7 +377,7 @@ pub fn classify_connect(endpoint: Endpoint, failed: &ConnectFailed) -> Verdict {
             Weight::Strike,
             format!("the upgrade was answered {code} (a gateway on the way failed) after {ms} ms"),
         ),
-        (_, ConnectFailure::Status(code)) => Verdict::new(
+        (_, ConnectFailure::Status(code)) if endpoint == Endpoint::Primary => Verdict::new(
             Weight::Neutral,
             format!("the server answered the upgrade with {code}: the path works"),
         ),
@@ -310,7 +394,7 @@ pub fn classify_connect(endpoint: Endpoint, failed: &ConnectFailed) -> Verdict {
                 format!("{stage} {what} after {ms} ms: the RU entry's name or route failed"),
             ),
         },
-        (_, ConnectFailure::Other) => Verdict::new(
+        (_, ConnectFailure::Other) if endpoint == Endpoint::Primary => Verdict::new(
             Weight::Neutral,
             format!(
                 "{stage} failed after {ms} ms in a way that is not the path's: {}",
@@ -330,8 +414,10 @@ pub fn classify_connect(endpoint: Endpoint, failed: &ConnectFailed) -> Verdict {
     }
 }
 
-/// What an authenticated connection's end counts as (the table on [`Weight`]).
-pub fn classify_end(end: &LinkEnd) -> Verdict {
+/// What the end of an authenticated connection through `endpoint` counts as (the table on
+/// [`Weight`]).
+pub fn classify_end(endpoint: Endpoint, end: &LinkEnd) -> Verdict {
+    let on_ru = endpoint == Endpoint::Ru;
     let (frames, bytes, lived_s) = (end.frames, end.received_bytes, end.lived.as_secs());
     if bytes >= PROVEN_BYTES {
         return Verdict::new(
@@ -344,7 +430,7 @@ pub fn classify_end(end: &LinkEnd) -> Verdict {
         );
     }
     match end.cause {
-        EndCause::Silence if frames == 0 => Verdict::new(
+        EndCause::Silence if frames == 0 && !(on_ru && end.spare_address) => Verdict::new(
             Weight::Decisive,
             format!(
                 "authenticated, then not a single frame from the server — not even its heartbeat — \
@@ -371,10 +457,13 @@ pub fn classify_end(end: &LinkEnd) -> Verdict {
         | EndCause::WsError
         | EndCause::SendFailed
         | EndCause::SendTimeout => Verdict::new(
-            Weight::Neutral,
+            if on_ru && end.lived < STABLE_AFTER {
+                Weight::Strike
+            } else {
+                Weight::Neutral
+            },
             format!(
-                "it ended by {} after {frames} frame(s), {bytes} bytes, {lived_s} s: a reset or a \
-                 closed stream is not how the freeze looks",
+                "it was cut by {} after {frames} frame(s), {bytes} bytes, {lived_s} s",
                 end.cause.as_str()
             ),
         ),
@@ -394,36 +483,56 @@ pub struct Attempt {
 }
 
 /// `entry.json`, written whole (a temporary file, then a rename):
-/// `{"v":1,"server_url":…,"prefer":"ru","since_ms":…,"why":…}` once a connection through the RU
-/// entry is authenticated. Removed when the primary proves itself, or when the agent leaves the RU
-/// entry because it failed.
+/// `{"v":1,"server_url":…,"home":"ru"|"other","prefer":"ru"|"primary","since_ms":…,"why":…}`, at a
+/// sign-in that changes it, and with home other also when the agent leaves the RU entry because it
+/// failed or the primary proves itself.
 ///
-/// At start: the RU entry when the record is for this `server_url` and younger than [`RU_HOLD`];
-/// the primary on probation when it is older (or dated in the future: a clock that moved); the
-/// primary when there is none. A development or hand-set server never reads or writes it.
+/// At start ([`Entry::open`]), for this `server_url` only: home ru, the RU entry; home other, the RU
+/// entry when it is preferred and the record is younger than [`RU_HOLD`], the primary on probation
+/// when it is older (or dated in the future: a clock that moved), else the primary. Without `home`
+/// (a build before homes, which wrote `prefer: ru` alone) the home is unknown: the RU entry, and
+/// `since_ms` is kept for a sign-in that says other. Such a build reads this file too: `prefer: ru`
+/// starts it on the RU entry within the hold, `primary` is nothing to it. A development or hand-set
+/// server never reads or writes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Record {
     v: u32,
     /// The `server_url` the record is for: another one's is ignored.
     server_url: String,
-    /// `ru`: the only value written.
+    /// [`Home::as_str`], never `unknown`; absent from an older build's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<String>,
+    /// [`Endpoint::as_str`]: the way the next start begins on.
     prefer: String,
-    /// When the primary failed and the agent took the RU entry, Unix ms.
+    /// `prefer: ru` with home other: when the primary failed and the agent took the RU entry, Unix
+    /// ms. Otherwise when the record was made.
     since_ms: u64,
     /// Why, for whoever reads the file.
     why: String,
 }
 
+impl Record {
+    /// Whether it says what `other` does: the date matters only where the hold counts from it.
+    fn says_as(&self, other: &Self) -> bool {
+        let held = |r: &Self| {
+            r.prefer == Endpoint::Ru.as_str() && Home::from_record(r.home.as_deref()) != Home::Ru
+        };
+        (&self.home, &self.prefer) == (&other.home, &other.prefer)
+            && (!held(self) || (self.since_ms, &self.why) == (other.since_ms, &other.why))
+    }
+}
+
 /// The choice, behind the lock.
 #[derive(Debug)]
 struct State {
+    home: Home,
     current: Endpoint,
     /// When the agent last moved to the RU entry because the primary failed: the hold counts from
-    /// it.
+    /// it (home other). `None`: it is there, if it is, for its home's sake.
     ru_since_ms: Option<u64>,
     /// The primary failed here and has not proved itself since: one strike moves the agent.
     primary_suspect: bool,
-    /// Strikes on `current`, Unix ms.
+    /// Counted strikes on `current`, Unix ms.
     strikes: Vec<u64>,
     /// Why the RU entry was taken, for the record.
     switch_why: String,
@@ -431,9 +540,27 @@ struct State {
     /// handed to the record's thread, whether or not it is on the disk yet (or ever got there: a
     /// failed write is not tried again until the record changes).
     saved: Option<Record>,
+    /// Home ru: this PC is signed in through the primary, so that way works ([`Self::return_to_ru`]).
+    primary_worked: bool,
+    /// Failures decided a switch to `current`, and no attempt was made there since
+    /// ([`Entry::switched`]).
+    switched: bool,
     /// The primary's name has not resolved (or had no route) at every attempt since then: only
     /// while the primary is in use; any other outcome on it ends the run.
     primary_down: Option<DownRun>,
+}
+
+impl State {
+    /// Back to the RU entry from the primary. One that worked (`worked`) leaves one strike counted
+    /// there, dated so that the first failure counts too ([`RU_STRIKE_SPACING`]).
+    fn return_to_ru(&mut self, worked: bool, now: u64) {
+        self.current = Endpoint::Ru;
+        self.strikes.clear();
+        self.primary_worked = false;
+        if worked {
+            self.strikes.push(now.saturating_sub(ms(RU_STRIKE_SPACING)));
+        }
+    }
 }
 
 /// A run of name or route failures on the primary (`State::primary_down`).
@@ -461,27 +588,13 @@ impl DownRun {
     }
 }
 
-/// What `entry.json` is to become; the record's thread makes it so.
-#[derive(Debug, Clone)]
-enum Op {
-    /// Written whole (a temporary file, then a rename): the RU entry remembered.
-    Save(Record),
-    /// Removed, and why.
-    Forget(String),
-}
-
-impl Op {
+impl Record {
+    /// What writing it does, for log lines.
     fn what(&self) -> &'static str {
-        match self {
-            Self::Save(_) => "remember the RU entry",
-            Self::Forget(_) => "forget the remembered RU entry",
-        }
-    }
-
-    fn detail(&self) -> String {
-        match self {
-            Self::Save(record) => format!("since_ms {}: {}", record.since_ms, record.why),
-            Self::Forget(why) => why.clone(),
+        match (self.home.as_deref(), self.prefer.as_str()) {
+            (Some("ru"), _) => "remember home ru",
+            (_, "ru") => "remember home other, the RU entry first",
+            _ => "remember home other, the primary first",
         }
     }
 }
@@ -497,7 +610,7 @@ struct Busy {
 #[derive(Debug)]
 struct Slot {
     /// The change not yet begun: one at most, the latest.
-    pending: Option<Op>,
+    pending: Option<Record>,
     /// The change the thread is inside (on the disk, no lock held), and since when.
     busy: Option<Busy>,
     /// A thread is running, or being started, for this slot.
@@ -517,7 +630,7 @@ struct Slot {
     done: u64,
 }
 
-/// `entry.json`'s writer: the record's own thread and its one-op slot. Lock order: the entry's
+/// `entry.json`'s writer: the record's own thread and its one-change slot. Lock order: the entry's
 /// state, then [`Self::slot`]; the thread takes only the slot, and never across the disk.
 #[derive(Debug)]
 struct Writer {
@@ -551,16 +664,16 @@ impl Writer {
         })
     }
 
-    /// Hand `op` to the record's thread, starting it the first time. A change not yet begun is
+    /// Hand `record` to the record's thread, starting it the first time. A change not yet begun is
     /// replaced (latest wins); one in progress finishes first, so the file ends as the last change
-    /// says. Never waits for the disk or the thread: the slot's lock is held only to swap the op.
+    /// says. Never waits for the disk or the thread: the slot's lock is held only to swap it.
     /// A change in progress for [`Slot::slow`] or more is said at warn: the disk does not answer.
     /// Called under the entry's state lock, which orders the changes.
-    fn queue(self: &Arc<Self>, op: Op) {
-        let what = op.what();
-        let detail = op.detail();
+    fn queue(self: &Arc<Self>, record: Record) {
+        let what = record.what();
+        let detail = format!("since_ms {}: {}", record.since_ms, record.why);
         let mut slot = crate::lock(&self.slot);
-        let superseded = slot.pending.replace(op);
+        let superseded = slot.pending.replace(record);
         let busy = slot.busy.map(|b| (b.what, b.since.elapsed()));
         let slow = slot.slow;
         let start = !slot.running;
@@ -586,7 +699,7 @@ impl Writer {
             tracing::debug!(
                 file = %self.path.display(),
                 superseded = old.what(),
-                superseded_detail = %old.detail(),
+                superseded_detail = %old.why,
                 by = what,
                 "entry: a change not yet begun is superseded by a newer one (only the last decides \
                  what the file holds)"
@@ -636,16 +749,16 @@ impl Writer {
     fn run(&self) {
         let _unwind = Unwind(self);
         loop {
-            let (op, slow, started) = {
+            let (record, slow, started) = {
                 let mut slot = crate::lock(&self.slot);
                 loop {
-                    if let Some(op) = slot.pending.take() {
+                    if let Some(record) = slot.pending.take() {
                         let started = Instant::now();
                         slot.busy = Some(Busy {
-                            what: op.what(),
+                            what: record.what(),
                             since: started,
                         });
-                        break (op, slot.slow, started);
+                        break (record, slot.slow, started);
                     }
                     if slot.closed {
                         slot.running = false;
@@ -666,8 +779,8 @@ impl Writer {
             };
             #[cfg(test)]
             self.test_disk();
-            let result = self.apply(&op);
-            self.report(&op, result, started.elapsed(), slow);
+            let result = self.write(&record);
+            self.report(&record, result, started.elapsed(), slow);
             {
                 let mut slot = crate::lock(&self.slot);
                 slot.busy = None;
@@ -680,77 +793,40 @@ impl Writer {
         }
     }
 
-    /// Carry out `op` on the disk: `Ok(false)` for a removal of a file that was gone already.
-    fn apply(&self, op: &Op) -> std::io::Result<bool> {
-        match op {
-            Op::Save(record) => serde_json::to_vec(record)
-                .map_err(std::io::Error::other)
-                .and_then(|bytes| {
-                    let tmp = self.path.with_extension("json.tmp");
-                    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &self.path))
-                })
-                .map(|()| true),
-            Op::Forget(_) => match std::fs::remove_file(&self.path) {
-                Ok(()) => Ok(true),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(e),
-            },
-        }
+    /// Write `record` whole: a temporary file, then a rename.
+    fn write(&self, record: &Record) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec(record).map_err(std::io::Error::other)?;
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, &self.path)
     }
 
-    /// How `op` ended, and how long the disk took; [`Slot::slow`] and over at warn.
-    fn report(&self, op: &Op, result: std::io::Result<bool>, took: Duration, slow: Duration) {
+    /// How writing `record` ended, and how long the disk took; [`Slot::slow`] and over at warn.
+    fn report(&self, record: &Record, result: std::io::Result<()>, took: Duration, slow: Duration) {
         let file = self.path.display();
         let took_ms = ms(took);
-        let slow = took >= slow;
-        match (op, result) {
-            (Op::Save(record), Ok(_)) if slow => tracing::warn!(
+        let what = record.what();
+        let (since_ms, why) = (record.since_ms, record.why.as_str());
+        match result {
+            Ok(()) if took >= slow => tracing::warn!(
                 file = %file,
                 took_ms,
-                since_ms = record.since_ms,
-                why = %record.why,
-                "entry: the RU entry remembered for the next start; the disk took long (only the \
-                 record's thread waited)"
+                since_ms,
+                why,
+                "entry: written for the next start: {what}; the disk took long (only the record's \
+                 thread waited)"
             ),
-            (Op::Save(record), Ok(_)) => tracing::debug!(
+            Ok(()) => tracing::debug!(
                 file = %file,
                 took_ms,
-                since_ms = record.since_ms,
-                why = %record.why,
-                "entry: the RU entry remembered for the next start"
+                since_ms,
+                why,
+                "entry: written for the next start: {what}"
             ),
-            (Op::Save(_), Err(e)) => tracing::warn!(
+            Err(e) => tracing::warn!(
                 file = %file,
                 took_ms,
-                "entry: the record not written ({e}); the RU entry holds for this run only"
-            ),
-            (Op::Forget(why), Ok(true)) if slow => tracing::warn!(
-                file = %file,
-                took_ms,
-                "entry: the remembered RU entry forgotten: {why}; the disk took long (only the \
-                 record's thread waited)"
-            ),
-            (Op::Forget(why), Ok(true)) => tracing::debug!(
-                file = %file,
-                took_ms,
-                "entry: the remembered RU entry forgotten: {why}"
-            ),
-            (Op::Forget(why), Ok(false)) if slow => tracing::warn!(
-                file = %file,
-                took_ms,
-                "entry: the remembered RU entry was gone already: {why}; the disk took long (only \
-                 the record's thread waited)"
-            ),
-            (Op::Forget(why), Ok(false)) => tracing::debug!(
-                file = %file,
-                took_ms,
-                "entry: the remembered RU entry was gone already: {why}"
-            ),
-            (Op::Forget(why), Err(e)) => tracing::warn!(
-                file = %file,
-                took_ms,
-                "entry: the remembered RU entry could not be removed ({e}); the next start may \
-                 begin on it: {why}"
+                "entry: the record not written ({e}); it holds for this run only: {what}"
             ),
         }
     }
@@ -760,7 +836,7 @@ impl Writer {
     fn close(&self) {
         let mut slot = crate::lock(&self.slot);
         slot.closed = true;
-        let pending = slot.pending.as_ref().map(Op::what);
+        let pending = slot.pending.as_ref().map(Record::what);
         let in_progress = slot.busy.map(|b| (b.what, b.since.elapsed()));
         let (running, slow) = (slot.running, slot.slow);
         drop(slot);
@@ -851,7 +927,7 @@ impl Drop for Unwind<'_> {
         let mut slot = crate::lock(&writer.slot);
         let lost = slot.busy.take();
         slot.running = false;
-        let pending = slot.pending.as_ref().map(Op::what);
+        let pending = slot.pending.as_ref().map(Record::what);
         let closed = slot.closed;
         let in_progress = lost.map_or("-", |b| b.what);
         let in_progress_ms = lost.map(|b| ms(b.since.elapsed()));
@@ -948,12 +1024,12 @@ impl Gate {
 /// ([`Entry::next_attempt`], [`Entry::connected`], [`Entry::record`]); the updater,
 /// «Отправить логи» and the start failure beacon read it ([`Entry::http_order`]).
 ///
-/// When the way changes:
+/// With home ru or unknown the order is the module's «Home». With home other, the way changes:
 ///
 /// - A decisive failure, or [`STRIKES_TO_SWITCH`] strikes within [`STRIKE_WINDOW`], on the way in
-///   use: the next attempt uses the other way. Attempts keep the reconnect loop's backoff
-///   (`crate::reconnect`): a switch never shortens a wait, so two ways that both fail alternate at
-///   the backoff's pace, never in a tight loop.
+///   use: the next attempt uses the other way, almost at once ([`Self::switched`]). The backoff itself
+///   (`crate::reconnect`) goes on, and a switch that such a first try decides waits it out, so two
+///   ways that both fail alternate at the backoff's pace, never in a tight loop.
 /// - Once the primary has failed here, it is on probation until it proves itself (a connection that
 ///   carried [`PROVEN_BYTES`]): one strike sends the agent back to the RU entry.
 /// - [`RU_HOLD`] (24 h) after the switch to the RU entry, the next attempt (a reconnect, never a
@@ -963,6 +1039,8 @@ impl Gate {
 ///   [`PROBE_AFTER`]: each further one is followed at once by a probe of the RU entry
 ///   ([`Self::record`]). An authenticated probe switches the agent to the RU entry
 ///   ([`Self::connected`]); anything else it ends with is noted only.
+///
+/// Strikes and decisive failures on the RU entry are weighed the same in every home.
 #[derive(Debug)]
 pub struct Entry {
     primary: String,
@@ -992,6 +1070,44 @@ fn ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Whether the hold that began at `since` is over at `now`: past [`RU_HOLD`], or dated in the
+/// future (a clock that moved).
+fn hold_over(since: u64, now: u64) -> bool {
+    now.saturating_sub(since) >= ms(RU_HOLD) || since > now.saturating_add(ms(FUTURE_SLACK))
+}
+
+/// `entry.json` as it was left for `server_url`; `None` when there is nothing to go by, said why.
+fn read_record(path: &std::path::Path, server_url: &str) -> Option<Record> {
+    let file = path.display();
+    let record = match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str::<Record>(&text).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!(%file, server = server_url, "entry: nothing remembered");
+            return None;
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    match record {
+        Ok(record) if record.server_url == server_url => Some(record),
+        Ok(record) => {
+            tracing::debug!(
+                %file,
+                recorded_for = %record.server_url,
+                server = server_url,
+                "entry: the record is for another server address: ignored"
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(
+                %file,
+                "entry: the record is not readable ({e}); taken as nothing remembered"
+            );
+            None
+        }
+    }
+}
+
 impl Entry {
     /// For `server_url`, remembering in the data directory's `entry.json` — the app's and the
     /// CLI's. Without a data directory: in memory only, and a warning.
@@ -1018,10 +1134,10 @@ impl Entry {
         Self::open(None, server_url, now_ms())
     }
 
-    /// `primary` with `alternative` as its RU entry, in memory: tests that cannot use the
-    /// production hosts (a local server on two ports). Not an API.
+    /// `primary` with `alternative` as its RU entry and `home` known, in memory: tests that cannot
+    /// use the production hosts (a local server on two ports). Not an API.
     #[doc(hidden)]
-    pub fn with_alternative(primary: &str, alternative: &str) -> Self {
+    pub fn with_alternative(primary: &str, alternative: &str, home: Home) -> Self {
         tracing::debug!(
             primary,
             alternative,
@@ -1031,26 +1147,28 @@ impl Entry {
             primary.to_string(),
             Some(alternative.to_string()),
             None,
-            Endpoint::Primary,
+            home,
         )
     }
 
-    fn build(
-        primary: String,
-        ru: Option<String>,
-        file: Option<PathBuf>,
-        current: Endpoint,
-    ) -> Self {
+    fn build(primary: String, ru: Option<String>, file: Option<PathBuf>, home: Home) -> Self {
+        let current = match (home, &ru) {
+            (Home::Unknown | Home::Ru, Some(_)) => Endpoint::Ru,
+            _ => Endpoint::Primary,
+        };
         Self {
             primary,
             ru,
             writer: file.clone().map(Writer::new),
             file,
             state: Mutex::new(State {
+                home,
                 current,
                 ru_since_ms: None,
                 primary_suspect: false,
                 strikes: Vec::new(),
+                primary_worked: false,
+                switched: false,
                 switch_why: String::new(),
                 saved: None,
                 primary_down: None,
@@ -1066,95 +1184,47 @@ impl Entry {
                 "entry: the server address has no RU alternative (a development or hand-set \
                  server): every connection uses it"
             );
-            return Self::build(server_url.to_string(), None, None, Endpoint::Primary);
+            return Self::build(server_url.to_string(), None, None, Home::Unknown);
         };
-        let entry = Self::build(
-            server_url.to_string(),
-            Some(alternative.clone()),
-            file,
-            Endpoint::Primary,
-        );
-        let Some(path) = entry.file.clone() else {
-            tracing::debug!(
-                primary = server_url,
-                ru = %alternative,
-                "entry: the configured address first; nothing is remembered across starts"
-            );
-            return entry;
-        };
-        let record = match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<Record>(&text) {
-                Ok(record) => Some(record),
-                Err(e) => {
-                    tracing::warn!(
-                        file = %path.display(),
-                        "entry: the record is not readable ({e}); taken as nothing remembered"
-                    );
-                    None
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::debug!(
-                    file = %path.display(),
-                    primary = server_url,
-                    ru = %alternative,
-                    "entry: nothing remembered: the configured address first"
-                );
-                None
-            }
-            Err(e) => {
-                tracing::warn!(
-                    file = %path.display(),
-                    "entry: the record could not be read ({e}); taken as nothing remembered"
-                );
-                None
-            }
-        };
-        let Some(record) = record else {
-            return entry;
-        };
-        if record.server_url != server_url || record.prefer != Endpoint::Ru.as_str() {
-            tracing::debug!(
-                file = %path.display(),
-                recorded_for = %record.server_url,
-                prefer = %record.prefer,
-                server = server_url,
-                "entry: the record is for another server address (or prefers nothing this build \
-                 knows): ignored; the configured address first"
-            );
-            return entry;
-        }
+        let record = file
+            .as_deref()
+            .and_then(|path| read_record(path, server_url));
+        let home = Home::from_record(record.as_ref().and_then(|r| r.home.as_deref()));
+        let entry = Self::build(server_url.to_string(), Some(alternative), file, home);
         {
             let mut s = crate::lock(&entry.state);
-            s.primary_suspect = true;
-            s.ru_since_ms = Some(record.since_ms);
-            s.switch_why = record.why.clone();
-            let age = now.saturating_sub(record.since_ms);
-            let future = record.since_ms > now.saturating_add(ms(FUTURE_SLACK));
-            if age < ms(RU_HOLD) && !future {
-                s.current = Endpoint::Ru;
-                tracing::info!(
-                    file = %path.display(),
-                    since_ms = record.since_ms,
-                    age_min = age / 60_000,
-                    retry_primary_in_min = (ms(RU_HOLD) - age) / 60_000,
-                    why = %record.why,
-                    "entry: the RU entry is remembered (the configured address failed here): \
-                     starting on it; the configured address is tried again when the hold ends"
-                );
-            } else {
-                tracing::info!(
-                    file = %path.display(),
-                    since_ms = record.since_ms,
-                    age_h = age / 3_600_000,
-                    dated_in_future = future,
-                    hold_h = RU_HOLD.as_secs() / 3600,
-                    "entry: the RU entry remembered from before the hold's end: the configured \
-                     address first, on probation (one path failure sends the agent back to the RU \
-                     entry)"
-                );
+            // The primary failed here before: with home other the hold counts from then; with home
+            // unknown it is kept for a sign-in that says other. With home ru it decides nothing.
+            if let Some(record) = record
+                .as_ref()
+                .filter(|r| home != Home::Ru && r.prefer == Endpoint::Ru.as_str())
+            {
+                s.primary_suspect = true;
+                s.ru_since_ms = Some(record.since_ms);
+                s.switch_why = record.why.clone();
+                if home == Home::Other && !hold_over(record.since_ms, now) {
+                    s.current = Endpoint::Ru;
+                }
             }
-            s.saved = Some(record);
+            tracing::info!(
+                file = %entry.file.as_ref().map_or_else(|| "-".into(), |f| f.display().to_string()),
+                home = home.as_str(),
+                first = s.current.as_str(),
+                ru_since_ms = s.ru_since_ms,
+                hold_h = RU_HOLD.as_secs() / 3600,
+                probation = s.primary_suspect,
+                why = record.as_ref().map_or("-", |r| r.why.as_str()),
+                "entry: the way the first attempt takes ({})",
+                match (home, s.current) {
+                    (Home::Unknown, _) => "no sign-in has said where this PC is",
+                    (Home::Ru, _) => "this PC is in Russia: the RU entry always first",
+                    (Home::Other, Endpoint::Ru) => {
+                        "the configured address failed here; it is tried again when the hold ends"
+                    }
+                    (Home::Other, Endpoint::Primary) => "the configured address",
+                }
+            );
+            s.saved = record;
         }
         entry
     }
@@ -1170,6 +1240,31 @@ impl Entry {
             return Endpoint::Primary;
         }
         crate::lock(&self.state).current
+    }
+
+    /// Where this PC is, as far as this agent knows.
+    pub fn home(&self) -> Home {
+        crate::lock(&self.state).home
+    }
+
+    /// The RU entry's address, when this PC is in Russia and sits on the primary: whether it
+    /// answers is to be checked now and then, without signing in, and [`Self::ru_answers`] said.
+    pub fn ru_to_return(&self) -> Option<&str> {
+        let ru = self.ru.as_deref()?;
+        let s = crate::lock(&self.state);
+        (s.home == Home::Ru && s.current == Endpoint::Primary).then_some(ru)
+    }
+
+    /// The RU entry answered that check: the next attempt, made at once by the caller, takes it.
+    pub fn ru_answers(&self) {
+        let mut s = crate::lock(&self.state);
+        s.return_to_ru(true, now_ms());
+        tracing::info!(
+            from = Endpoint::Primary.as_str(),
+            to = Endpoint::Ru.as_str(),
+            home = s.home.as_str(),
+            "entry: switching: the RU entry answers again; this PC is in Russia, so back to it"
+        );
     }
 
     /// The address of `endpoint`'s socket: the primary itself when there is no alternative.
@@ -1204,8 +1299,15 @@ impl Entry {
         }
     }
 
-    /// Which way the next signaling attempt takes, and why. Past [`RU_HOLD`] on the RU entry, the
-    /// primary again, on probation.
+    /// Whether the next attempt is the first since failures of the other way decided the switch to
+    /// this one: it has nothing to wait for (`crate::reconnect::cap`). Not the return to the RU entry
+    /// after the one try through the primary, nor a move for the home's sake or after the hold.
+    pub fn switched(&self) -> bool {
+        crate::lock(&self.state).switched
+    }
+
+    /// Which way the next signaling attempt takes, and why. With home other, past [`RU_HOLD`] on the
+    /// RU entry, the primary again, on probation.
     pub fn next_attempt(&self) -> Attempt {
         self.next_attempt_at(now_ms())
     }
@@ -1219,20 +1321,19 @@ impl Entry {
             };
         }
         let mut s = crate::lock(&self.state);
-        if s.current == Endpoint::Ru {
+        s.switched = false;
+        if s.home == Home::Other && s.current == Endpoint::Ru {
             if let Some(since) = s.ru_since_ms {
-                let age = now.saturating_sub(since);
-                let future = since > now.saturating_add(ms(FUTURE_SLACK));
-                if age >= ms(RU_HOLD) || future {
+                if hold_over(since, now) {
                     s.current = Endpoint::Primary;
                     s.primary_suspect = true;
                     s.strikes.clear();
                     tracing::info!(
                         from = Endpoint::Ru.as_str(),
                         to = Endpoint::Primary.as_str(),
-                        on_ru_h = age / 3_600_000,
+                        on_ru_h = now.saturating_sub(since) / 3_600_000,
                         hold_h = RU_HOLD.as_secs() / 3600,
-                        dated_in_future = future,
+                        dated_in_future = since > now,
                         "entry: switching: the RU entry has been in use for the hold since the \
                          configured address failed; the configured address is tried again, on \
                          probation"
@@ -1242,6 +1343,16 @@ impl Entry {
         }
         let endpoint = s.current;
         let why = match (endpoint, s.primary_suspect) {
+            (Endpoint::Ru, _) if s.home == Home::Ru => {
+                "the RU entry (this PC is in Russia)".to_string()
+            }
+            (Endpoint::Ru, _) if s.home == Home::Unknown => {
+                "the RU entry (no sign-in has said yet where this PC is)".to_string()
+            }
+            (Endpoint::Primary, _) if s.home != Home::Other => {
+                "the configured address, one try (the RU entry failed; it is next again)"
+                    .to_string()
+            }
             (Endpoint::Primary, false) => "the configured address".to_string(),
             (Endpoint::Primary, true) => {
                 "the configured address, on probation (it failed here \
@@ -1256,13 +1367,14 @@ impl Entry {
             ),
         };
         let strikes = s.strikes.len();
-        drop(s);
         tracing::debug!(
             endpoint = endpoint.as_str(),
+            home = s.home.as_str(),
             strikes,
             %why,
             "entry: the next attempt's way"
         );
+        drop(s);
         Attempt {
             endpoint,
             url: self.url_of(endpoint).to_string(),
@@ -1270,19 +1382,20 @@ impl Entry {
         }
     }
 
-    /// A connection through `endpoint` was authenticated: through the RU entry, remembered for the
-    /// next start (`entry.json`). A probe of the RU entry that got here switches the agent to it
-    /// ([`Self::switch`]).
-    pub fn connected(&self, endpoint: Endpoint) {
-        self.connected_when(endpoint, now_ms(), Instant::now());
+    /// A connection through `endpoint` was authenticated, and the server's word on it was `ru` or
+    /// none (`way_ru`): that is this PC's home from now on (the module's «Home»), remembered for the
+    /// next start (`entry.json`), as the RU entry's use is. A probe of the RU entry that got here
+    /// switches the agent to it ([`Self::switch`]).
+    pub fn connected(&self, endpoint: Endpoint, way_ru: bool) {
+        self.connected_when(endpoint, way_ru, now_ms(), Instant::now());
     }
 
-    fn connected_when(&self, endpoint: Endpoint, now: u64, mono: Instant) {
-        if self.ru.is_none() || endpoint != Endpoint::Ru {
+    fn connected_when(&self, endpoint: Endpoint, way_ru: bool, now: u64, mono: Instant) {
+        if self.ru.is_none() {
             return;
         }
         let mut s = crate::lock(&self.state);
-        if s.current == Endpoint::Primary {
+        if endpoint == Endpoint::Ru && s.current == Endpoint::Primary {
             // Only a probe connects through the RU entry while the primary is in use.
             let Some(run) = s.primary_down else {
                 tracing::warn!(
@@ -1298,24 +1411,50 @@ impl Entry {
             );
             self.switch(&mut s, Endpoint::Primary, &reason, now);
         }
-        let since = *s.ru_since_ms.get_or_insert(now);
-        let record = Record {
-            v: VERSION,
-            server_url: self.primary.clone(),
-            prefer: Endpoint::Ru.as_str().into(),
-            since_ms: since,
-            why: if s.switch_why.is_empty() {
-                "the configured address failed".into()
-            } else {
-                s.switch_why.clone()
-            },
-        };
-        if s.saved.as_ref() == Some(&record) {
-            tracing::trace!("entry: the RU entry is remembered already");
-            return;
+        let home = if way_ru { Home::Ru } else { Home::Other };
+        let was = std::mem::replace(&mut s.home, home);
+        if was != home {
+            s.strikes.clear();
+            s.primary_down = None;
+            tracing::info!(
+                was = was.as_str(),
+                home = home.as_str(),
+                endpoint = endpoint.as_str(),
+                "entry: this PC's home by the server's word at the sign-in (no word: other)"
+            );
         }
-        self.save(record.clone());
-        s.saved = Some(record);
+        match (home, endpoint) {
+            (Home::Ru, _) => {
+                let since = s.ru_since_ms.unwrap_or(now);
+                let why = "the server sees this PC in Russia".to_string();
+                self.remember(&mut s, Endpoint::Ru, since, why);
+                s.primary_worked = endpoint == Endpoint::Primary;
+            }
+            // Here for the home's sake only, and the home is another: the primary never failed.
+            (_, Endpoint::Ru) if s.ru_since_ms.is_none() => {
+                s.current = Endpoint::Primary;
+                s.primary_suspect = false;
+                tracing::info!(
+                    "entry: this connection stays on the RU entry; the next attempt, and HTTP from \
+                     now on, take the configured address first"
+                );
+                self.remember(&mut s, Endpoint::Primary, now, "no word of Russia".into());
+            }
+            (_, Endpoint::Ru) => {
+                let since = s.ru_since_ms.unwrap_or(now);
+                let why = if s.switch_why.is_empty() {
+                    "the configured address failed".into()
+                } else {
+                    s.switch_why.clone()
+                };
+                self.remember(&mut s, Endpoint::Ru, since, why);
+            }
+            (_, Endpoint::Primary) if was != home => {
+                self.remember(&mut s, Endpoint::Primary, now, "no word of Russia".into());
+            }
+            // The RU entry remembered from before the hold stays until the primary proves itself.
+            (_, Endpoint::Primary) => {}
+        }
     }
 
     /// How an attempt through `endpoint` ended: strikes, probation, a switch, the record — each
@@ -1378,6 +1517,10 @@ impl Entry {
                 weight,
                 "entry: an attempt on a way no longer in use; noted only: {why}"
             );
+            return None;
+        }
+        if endpoint == Endpoint::Primary && s.home != Home::Other {
+            Self::back_to_ru(&mut s, verdict, now);
             return None;
         }
         if endpoint == Endpoint::Primary {
@@ -1447,9 +1590,8 @@ impl Entry {
                              longer on probation"
                         );
                     }
-                    if s.saved.is_some() {
-                        self.forget(&mut s, "the configured address proved itself again");
-                    }
+                    let why = "the configured address proved itself again";
+                    self.remember(&mut s, Endpoint::Primary, now, why.into());
                 }
                 return None;
             }
@@ -1457,6 +1599,21 @@ impl Entry {
             Weight::Strike | Weight::Unreachable => false,
             Weight::Decisive => true,
         };
+        if endpoint == Endpoint::Ru && !decisive {
+            // `t <= now`: after a clock set back the next strike counts rather than waits for it.
+            let since = s.strikes.last().filter(|t| **t <= now).map(|t| now - t);
+            if let Some(since_ms) = since.filter(|d| *d < ms(RU_STRIKE_SPACING)) {
+                tracing::debug!(
+                    weight,
+                    strikes = s.strikes.len(),
+                    since_ms,
+                    spacing_ms = ms(RU_STRIKE_SPACING),
+                    "entry: a path failure on the RU entry too soon after the last counted one: the \
+                     same outage, noted only: {why}"
+                );
+                return None;
+            }
+        }
         s.strikes.push(now);
         let needed = if endpoint == Endpoint::Primary && s.primary_suspect {
             1
@@ -1487,13 +1644,14 @@ impl Entry {
             )
         };
         self.switch(&mut s, endpoint, &reason, now);
+        s.switched = true;
         None
     }
 
     /// The one switch between the ways: from `from` to the other, for `reason`, with strikes
     /// starting again. To the RU entry: the hold counts from `now` and the configured address is
-    /// on probation. To the configured address: the remembered RU entry is forgotten. Under the
-    /// state's lock.
+    /// on probation. To the configured address with home other: it is what the next start begins on.
+    /// Under the state's lock.
     fn switch(&self, s: &mut State, from: Endpoint, reason: &str, now: u64) {
         let to = from.other();
         s.current = to;
@@ -1506,8 +1664,8 @@ impl Entry {
                 s.switch_why = reason.to_string();
             }
             Endpoint::Primary => {
-                if s.saved.is_some() {
-                    self.forget(s, "the RU entry failed");
+                if s.home == Home::Other {
+                    self.remember(s, Endpoint::Primary, now, "the RU entry failed".into());
                 }
             }
         }
@@ -1515,31 +1673,69 @@ impl Entry {
             from = from.as_str(),
             to = to.as_str(),
             url = self.url_of(to),
-            "entry: switching: {reason}; the way in use is now {} (every attempt at the reconnect \
-             loop's usual backoff)",
+            "entry: switching: {reason}; the way in use is now {}",
             to.as_str()
         );
     }
 
-    /// Have `record` written to `entry.json` whole (a temporary file, then a rename) by the
-    /// record's thread. Called under the state lock; never waits for the disk.
-    fn save(&self, record: Record) {
-        let Some(writer) = &self.writer else {
-            tracing::debug!("entry: the RU entry is in use; nothing remembered across starts");
-            return;
-        };
-        writer.queue(Op::Save(record));
+    /// Home ru or unknown, and the one try through the configured address is over, however it
+    /// ended: the RU entry again. Only a failure of the path, not a name that did not resolve or a
+    /// server's close, is kept against the configured address, for a sign-in that says home other;
+    /// a connection that proved itself clears it. Under the state's lock.
+    fn back_to_ru(s: &mut State, verdict: &Verdict, now: u64) {
+        // Signed in there, or answered with a refusal; a connection that then delivered nothing at
+        // all did not work.
+        let answered = matches!(verdict.weight, Weight::Healthy { .. }) || s.primary_worked;
+        let worked = answered && verdict.weight != Weight::Decisive;
+        s.return_to_ru(worked, now);
+        match verdict.weight {
+            Weight::Decisive | Weight::Strike => {
+                s.ru_since_ms = Some(now);
+                s.primary_suspect = true;
+                s.switch_why = verdict.why.clone();
+            }
+            Weight::Healthy { proven: true } => {
+                s.ru_since_ms = None;
+                s.primary_suspect = false;
+            }
+            Weight::Neutral | Weight::Unreachable | Weight::Healthy { proven: false } => {}
+        }
+        tracing::info!(
+            from = Endpoint::Primary.as_str(),
+            to = Endpoint::Ru.as_str(),
+            home = s.home.as_str(),
+            weight = verdict.weight.as_str(),
+            worked,
+            "entry: switching: the one try through the configured address is over, the RU entry \
+             again: {}",
+            verdict.why
+        );
     }
 
-    /// Have `entry.json` removed by the record's thread: the RU entry is no longer the way to
-    /// remember (`why`). Called under the state lock; never waits for the disk.
-    fn forget(&self, s: &mut State, why: &str) {
-        s.saved = None;
-        let Some(writer) = &self.writer else {
-            tracing::debug!("entry: nothing on the disk to forget ({why}): nothing is remembered");
-            return;
+    /// Have the home, and `prefer` as the way the next start begins on, written to `entry.json` by
+    /// the record's thread, unless it says so already. Called under the state lock; never waits for
+    /// the disk.
+    fn remember(&self, s: &mut State, prefer: Endpoint, since_ms: u64, why: String) {
+        let record = Record {
+            v: VERSION,
+            server_url: self.primary.clone(),
+            home: Some(s.home.as_str().into()),
+            prefer: prefer.as_str().into(),
+            since_ms,
+            why,
         };
-        writer.queue(Op::Forget(why.to_string()));
+        if s.saved.as_ref().is_some_and(|saved| record.says_as(saved)) {
+            tracing::trace!("entry: remembered already: {}", record.what());
+            return;
+        }
+        match &self.writer {
+            Some(writer) => writer.queue(record.clone()),
+            None => tracing::debug!(
+                "entry: nothing is remembered across starts; for this run: {}",
+                record.what()
+            ),
+        }
+        s.saved = Some(record);
     }
 
     /// Tests: [`Self::record`] at `now`, Unix ms, with the monotonic clock at the same point
@@ -1549,10 +1745,10 @@ impl Entry {
         self.record_when(endpoint, verdict, now, tests::mono(now))
     }
 
-    /// Tests: [`Self::connected`] at `now`, as [`Self::record_at`].
+    /// Tests: [`Self::connected`] at `now` with no word from the server, as [`Self::record_at`].
     #[cfg(test)]
     fn connected_at(&self, endpoint: Endpoint, now: u64) {
-        self.connected_when(endpoint, now, tests::mono(now));
+        self.connected_when(endpoint, false, now, tests::mono(now));
     }
 
     /// Tests: wait (bounded) until every change handed to the record's thread is carried out.
@@ -1645,6 +1841,43 @@ mod tests {
             let text = std::fs::read_to_string(&self.0).ok()?;
             Some(serde_json::from_str(&text).expect("a record"))
         }
+        /// The way and home in the file.
+        fn says(&self) -> Option<(String, Option<String>)> {
+            self.read().map(|r| (r.prefer, r.home))
+        }
+        /// The entry of a PC whose home is known to be other, from a file that says so.
+        fn abroad(&self) -> Entry {
+            let record = record(Some("other"), "primary", T0);
+            std::fs::write(&self.0, serde_json::to_string(&record).expect("json")).expect("write");
+            Entry::open(Some(self.0.clone()), PROD, T0)
+        }
+    }
+
+    fn record(home: Option<&str>, prefer: &str, since_ms: u64) -> Record {
+        Record {
+            v: VERSION,
+            server_url: PROD.into(),
+            home: home.map(str::to_string),
+            prefer: prefer.into(),
+            since_ms,
+            why: "test".into(),
+        }
+    }
+
+    /// [`TempFile::says`] for home other with the primary first.
+    fn primary_first() -> Option<(String, Option<String>)> {
+        Some(("primary".into(), Some("other".into())))
+    }
+
+    /// The entry of a PC whose first sign-in brought no word of Russia, remembering nothing.
+    fn abroad() -> Entry {
+        let entry = Entry::open(None, PROD, T0);
+        entry.connected_at(Endpoint::Ru, T0);
+        assert_eq!(
+            (entry.home(), entry.preferred()),
+            (Home::Other, Endpoint::Primary)
+        );
+        entry
     }
 
     impl Drop for TempFile {
@@ -1749,16 +1982,22 @@ mod tests {
                     "{endpoint:?} {stage:?} {failure:?}"
                 );
             }
-            // The server answered, or something not the path's.
+            // The server answered, or this PC refused (a firewall): nothing of the path's on the
+            // primary, but on the RU entry this PC would stay offline on it for good.
+            let kept = match endpoint {
+                Endpoint::Primary => Weight::Neutral,
+                Endpoint::Ru => Weight::Strike,
+            };
             for (stage, failure) in [
                 (Upgrade, Status(404)),
                 (Upgrade, Status(403)),
                 (Upgrade, Status(426)),
                 (Upgrade, Other),
+                (Tcp, Other),
             ] {
                 assert_eq!(
                     weight(endpoint, stage, failure),
-                    Weight::Neutral,
+                    kept,
                     "{endpoint:?} {stage:?} {failure:?}"
                 );
             }
@@ -1778,8 +2017,34 @@ mod tests {
             awaiting: "challenge",
             silent_for: Duration::from_secs(10),
             frames: 0,
+            spare_address: false,
         })
         .context("signaling connect");
+        for endpoint in [Endpoint::Primary, Endpoint::Ru] {
+            let v = classify_failure(endpoint, &silent);
+            assert_eq!(v.weight, Weight::Decisive, "{endpoint:?}");
+        }
+        // Another address of the RU entry's name is to be tried before the way is left; the
+        // primary's addresses all lead to one network.
+        let spare = anyhow::Error::new(HandshakeSilent {
+            awaiting: "challenge",
+            silent_for: Duration::from_secs(10),
+            frames: 0,
+            spare_address: true,
+        });
+        assert_eq!(
+            classify_failure(Endpoint::Ru, &spare).weight,
+            Weight::Strike
+        );
+        assert_eq!(
+            classify_failure(Endpoint::Primary, &spare).weight,
+            Weight::Decisive
+        );
+        // Cut by the network before `agent_ready`: a strike on either way.
+        let cut = anyhow::Error::new(HandshakeBroken("test reset".into())).context("connect");
+        for endpoint in [Endpoint::Primary, Endpoint::Ru] {
+            assert_eq!(classify_failure(endpoint, &cut).weight, Weight::Strike);
+        }
         let v = classify_failure(Endpoint::Primary, &silent);
         assert_eq!(v.weight, Weight::Decisive);
         assert!(
@@ -1812,12 +2077,17 @@ mod tests {
             received_bytes: bytes,
             frames,
             lived: Duration::from_secs(95),
+            spare_address: false,
         }
     }
 
     #[test]
     fn what_an_ended_connection_counts_as() {
-        let w = |e: LinkEnd| classify_end(&e).weight;
+        let w = |e: LinkEnd| {
+            let on = [Endpoint::Primary, Endpoint::Ru].map(|way| classify_end(way, &e).weight);
+            assert_eq!(on[0], on[1], "{e:?}");
+            on[0]
+        };
         // Silent with not one frame after the handshake: decisive.
         assert_eq!(w(end(EndCause::Silence, 0, 0)), Weight::Decisive);
         // Silent after a few kilobytes (the observed freeze: ~19 pings, then nothing): a strike.
@@ -1855,11 +2125,386 @@ mod tests {
         ] {
             assert_eq!(w(end(cause, 3, 100)), Weight::Neutral, "{cause:?}");
         }
+        // On the RU entry one cut before it had been up for a minute is a strike, this agent's own
+        // end is not; on the primary neither.
+        let early = |cause, lived_ms| LinkEnd {
+            lived: Duration::from_millis(lived_ms),
+            ..end(cause, 3, 100)
+        };
+        for (cause, on_ru) in [
+            (EndCause::StreamEnded, Weight::Strike),
+            (EndCause::WsError, Weight::Strike),
+            (EndCause::SendFailed, Weight::Strike),
+            (EndCause::SendTimeout, Weight::Strike),
+            (EndCause::Goodbye, Weight::Neutral),
+        ] {
+            let e = early(cause, 59_999);
+            assert_eq!(classify_end(Endpoint::Ru, &e).weight, on_ru, "{cause:?}");
+            let primary = classify_end(Endpoint::Primary, &e).weight;
+            assert_eq!(primary, Weight::Neutral, "{cause:?}");
+            assert_eq!(w(early(cause, 60_000)), Weight::Neutral, "{cause:?}");
+        }
+        // Not a frame, while the RU entry's name has another address to try.
+        let spare = LinkEnd {
+            spare_address: true,
+            ..end(EndCause::Silence, 0, 0)
+        };
+        let on = [Endpoint::Primary, Endpoint::Ru].map(|way| classify_end(way, &spare).weight);
+        assert_eq!(on, [Weight::Decisive, Weight::Strike]);
+    }
+
+    /* ── Home ───────────────────────────────────────────────────────────────────────────────── */
+
+    impl Entry {
+        /// [`Self::connected`] at `now` with the server's word `ru`.
+        fn connected_ru_at(&self, endpoint: Endpoint, now: u64) {
+            self.connected_when(endpoint, true, now, mono(now));
+        }
+    }
+
+    const S: u64 = 1_000;
+
+    #[test]
+    fn a_first_start_takes_the_ru_entry_and_the_sign_in_says_the_home() {
+        // With the word: home ru, and no hold ever ends it.
+        let file = TempFile::new();
+        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+        let first = entry.next_attempt_at(T0);
+        assert_eq!(
+            (entry.home(), first.endpoint),
+            (Home::Unknown, Endpoint::Ru)
+        );
+        entry.connected_ru_at(Endpoint::Ru, T0 + S);
+        entry.record_at(Endpoint::Ru, &healthy(false), T0 + H);
+        assert_eq!(entry.next_attempt_at(T0 + 1000 * H).endpoint, Endpoint::Ru);
+        assert!(entry.flush());
+        assert_eq!(file.says(), Some(("ru".into(), Some("ru".into()))));
+        // The same word again writes nothing.
+        entry.connected_ru_at(Endpoint::Ru, T0 + 1000 * H);
+        assert!(entry.flush());
+        assert_eq!(entry.writes_done(), 1);
+        drop(entry);
+        let next = Entry::open(Some(file.0.clone()), PROD, T0 + 2000 * H);
+        assert_eq!((next.home(), next.preferred()), (Home::Ru, Endpoint::Ru));
+
+        // Without it (abroad, or an older server): home other, the primary from the next attempt
+        // on, not on probation, and the connection that said so moves nothing when it ends.
+        let file = TempFile::new();
+        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+        entry.connected_at(Endpoint::Ru, T0 + S);
+        entry.record_at(Endpoint::Ru, &decisive(), T0 + H);
+        let next = entry.next_attempt_at(T0 + H);
+        assert_eq!(
+            (entry.home(), next.endpoint),
+            (Home::Other, Endpoint::Primary)
+        );
+        assert!(!next.why.contains("probation"), "{}", next.why);
+        entry.record_at(Endpoint::Primary, &strike(), T0 + H);
+        assert_eq!(entry.preferred(), Endpoint::Primary, "two strikes, as ever");
+        assert!(entry.flush());
+        assert_eq!(file.says(), primary_first());
+    }
+
+    #[test]
+    fn an_older_builds_choice_of_the_ru_entry_holds_with_an_older_server() {
+        let file = TempFile::new();
+        let old = record(None, "ru", T0);
+        std::fs::write(&file.0, serde_json::to_string(&old).expect("json")).expect("write");
+        let entry = Entry::open(Some(file.0.clone()), PROD, T0 + H);
+        assert_eq!(entry.next_attempt_at(T0 + H).endpoint, Endpoint::Ru);
+        entry.connected_at(Endpoint::Ru, T0 + H);
+        assert_eq!(entry.home(), Home::Other);
+        assert_eq!(
+            entry.next_attempt_at(T0 + 23 * H).endpoint,
+            Endpoint::Ru,
+            "the hold"
+        );
+        let after = entry.next_attempt_at(T0 + 24 * H);
+        assert_eq!(after.endpoint, Endpoint::Primary);
+        assert!(after.why.contains("probation"), "{}", after.why);
+        assert!(entry.flush());
+        assert_eq!(file.read().map(|r| r.since_ms), Some(T0), "dated as it was");
+    }
+
+    #[test]
+    fn at_home_ru_two_counted_strikes_give_the_primary_one_try() {
+        for home in [Home::Ru, Home::Unknown] {
+            for outcome in [
+                strike(),
+                decisive(),
+                neutral(),
+                unreachable(),
+                healthy(false),
+                healthy(true),
+            ] {
+                let entry = Entry::with_alternative(PROD, RU, home);
+                entry.record_at(Endpoint::Ru, &strike(), T0);
+                assert_eq!(entry.next_attempt_at(T0 + 40 * S).endpoint, Endpoint::Ru);
+                entry.record_at(Endpoint::Ru, &unreachable(), T0 + 40 * S);
+                let one = entry.next_attempt_at(T0 + 41 * S);
+                assert_eq!((one.endpoint, one.url.as_str()), (Endpoint::Primary, PROD));
+                assert!(one.why.contains("one try"), "{}", one.why);
+                // However it ends, no probe and the RU entry again, with a clean count unless the
+                // server answered on the primary.
+                let none = entry.record_at(Endpoint::Primary, &outcome, T0 + 42 * S);
+                assert_eq!(none, None);
+                assert_eq!(entry.preferred(), Endpoint::Ru, "{home:?} {outcome:?}");
+                entry.record_at(Endpoint::Ru, &strike(), T0 + 43 * S);
+                let answered = matches!(outcome.weight, Weight::Healthy { .. });
+                let next = if answered {
+                    Endpoint::Primary
+                } else {
+                    Endpoint::Ru
+                };
+                assert_eq!(entry.preferred(), next, "{home:?} {outcome:?}");
+            }
+        }
+    }
+
+    /// A PC to which the RU entry alone is closed: whatever closes it, the primary has its try.
+    #[test]
+    fn a_pc_the_ru_entry_alone_is_closed_to_gets_the_primary() {
+        use ConnectFailure::{Other, Status};
+        for home in [Home::Unknown, Home::Ru] {
+            // A firewall's refusal, a 4xx on the way.
+            for (stage, failure) in [
+                (ConnectStage::Tcp, Other),
+                (ConnectStage::Upgrade, Status(403)),
+            ] {
+                let entry = Entry::with_alternative(PROD, RU, home);
+                let v = classify_connect(Endpoint::Ru, &connect_failed(stage, failure));
+                entry.record_at(Endpoint::Ru, &v, T0);
+                assert_eq!(entry.preferred(), Endpoint::Ru);
+                entry.record_at(Endpoint::Ru, &v, T0 + 30 * S);
+                assert_eq!(entry.preferred(), Endpoint::Primary, "{home:?} {failure:?}");
+            }
+            // It signs in, and is reset each time.
+            let reset = LinkEnd {
+                lived: Duration::from_secs(1),
+                ..end(EndCause::WsError, 1, 20)
+            };
+            let reset = classify_end(Endpoint::Ru, &reset);
+            let closed = end(EndCause::ClosedByBackend { code: Some(1001) }, 1, 20);
+            let closed = classify_end(Endpoint::Ru, &closed);
+            for (first, next) in [(&reset, Endpoint::Primary), (&closed, Endpoint::Ru)] {
+                let entry = Entry::with_alternative(PROD, RU, home);
+                entry.connected_ru_at(Endpoint::Ru, T0);
+                entry.record_at(Endpoint::Ru, &reset, T0);
+                entry.connected_ru_at(Endpoint::Ru, T0 + 15 * S);
+                if first == &closed {
+                    // The server's close frame in between: the strike is cleared.
+                    entry.record_at(Endpoint::Ru, first, T0 + 16 * S);
+                }
+                entry.connected_ru_at(Endpoint::Ru, T0 + 29 * S);
+                entry.record_at(Endpoint::Ru, &reset, T0 + 30 * S);
+                assert_eq!(entry.preferred(), next, "{home:?}");
+            }
+        }
+        // Back from a primary that worked, signed in and cut at once.
+        let entry = Entry::with_alternative(PROD, RU, Home::Ru);
+        entry.record_at(Endpoint::Ru, &decisive(), T0);
+        entry.connected_ru_at(Endpoint::Primary, T0 + S);
+        entry.record_at(Endpoint::Primary, &neutral(), T0 + H);
+        entry.connected_ru_at(Endpoint::Ru, T0 + H + S);
+        entry.record_at(Endpoint::Ru, &strike(), T0 + H + 2 * S);
+        assert_eq!(entry.preferred(), Endpoint::Primary);
+    }
+
+    /// A PC the RU entry does not reach, on a primary that works: every break costs it one failed
+    /// try of the RU entry, whatever the break looks like and however long the connection lived.
+    #[test]
+    fn after_a_primary_that_worked_one_failure_of_the_ru_entry_gives_it_back() {
+        for lived in [2 * S, 5 * H] {
+            for (how_it_ended, given_back) in [
+                (neutral(), true),
+                (strike(), true),
+                (healthy(false), true),
+                (healthy(true), true),
+                (decisive(), false),
+            ] {
+                let entry = Entry::with_alternative(PROD, RU, Home::Ru);
+                entry.record_at(Endpoint::Ru, &decisive(), T0);
+                entry.connected_ru_at(Endpoint::Primary, T0 + S);
+                let t = T0 + S + lived;
+                entry.record_at(Endpoint::Primary, &how_it_ended, t);
+                assert_eq!(entry.preferred(), Endpoint::Ru);
+                entry.record_at(Endpoint::Ru, &strike(), t + 100);
+                let back = entry.preferred() == Endpoint::Primary;
+                assert_eq!(back, given_back, "{how_it_ended:?} after {lived} ms");
+            }
+        }
+        // The check found it reachable, and the sign-in then failed.
+        let entry = Entry::with_alternative(PROD, RU, Home::Ru);
+        entry.record_at(Endpoint::Ru, &decisive(), now_ms());
+        entry.connected_ru_at(Endpoint::Primary, now_ms());
+        entry.ru_answers();
+        assert_eq!(entry.preferred(), Endpoint::Ru);
+        entry.record(Endpoint::Ru, &strike());
+        assert_eq!(entry.preferred(), Endpoint::Primary);
+    }
+
+    #[test]
+    fn at_home_ru_a_connection_on_the_primary_is_left_for_the_ru_entry() {
+        let file = TempFile::new();
+        let known = record(Some("ru"), "ru", T0);
+        std::fs::write(&file.0, serde_json::to_string(&known).expect("json")).expect("write");
+        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+        assert_eq!(entry.ru_to_return(), None, "it is the way in use");
+        entry.record_at(Endpoint::Ru, &decisive(), T0);
+        entry.connected_ru_at(Endpoint::Primary, T0 + S);
+        assert_eq!(entry.ru_to_return(), Some(RU));
+        let manifest = "https://api.afklink.app/download/latest.json";
+        assert_eq!(
+            entry.http_order(manifest)[0].0,
+            Endpoint::Primary,
+            "what works"
+        );
+        entry.ru_answers();
+        assert_eq!(entry.ru_to_return(), None);
+        assert_eq!(entry.next_attempt_at(T0 + 2 * S).endpoint, Endpoint::Ru);
+        // The end of the connection left behind moves nothing.
+        entry.record_at(Endpoint::Primary, &decisive(), T0 + 2 * S);
+        assert_eq!(entry.preferred(), Endpoint::Ru);
+        assert!(entry.flush());
+        assert_eq!(
+            file.read(),
+            Some(known),
+            "the next start begins on the RU entry"
+        );
+    }
+
+    #[test]
+    fn a_sign_in_without_the_word_ends_home_ru_and_one_with_it_begins_it() {
+        // Through the RU entry: the primary never failed here, so it is next.
+        let entry = Entry::with_alternative(PROD, RU, Home::Ru);
+        entry.connected_at(Endpoint::Ru, T0);
+        assert_eq!(
+            (entry.home(), entry.preferred()),
+            (Home::Other, Endpoint::Primary)
+        );
+        // Through the primary, after the RU entry failed: it stays.
+        let entry = Entry::with_alternative(PROD, RU, Home::Ru);
+        entry.record_at(Endpoint::Ru, &decisive(), T0);
+        entry.connected_at(Endpoint::Primary, T0 + S);
+        entry.record_at(Endpoint::Primary, &healthy(false), T0 + H);
+        assert_eq!(
+            (entry.home(), entry.preferred()),
+            (Home::Other, Endpoint::Primary)
+        );
+        // The primary failed a moment ago: the RU entry is kept for the hold, as with home other.
+        let entry = Entry::with_alternative(PROD, RU, Home::Ru);
+        entry.record_at(Endpoint::Ru, &decisive(), T0);
+        entry.record_at(Endpoint::Primary, &strike(), T0 + S);
+        entry.connected_at(Endpoint::Ru, T0 + 2 * S);
+        assert_eq!(
+            (entry.home(), entry.preferred()),
+            (Home::Other, Endpoint::Ru)
+        );
+        assert_eq!(
+            entry.next_attempt_at(T0 + 25 * H).endpoint,
+            Endpoint::Primary
+        );
+
+        // Back in Russia, on the primary: the RU entry once this connection ends.
+        let entry = abroad();
+        entry.connected_ru_at(Endpoint::Primary, T0 + S);
+        assert_eq!(
+            (entry.home(), entry.preferred()),
+            (Home::Ru, Endpoint::Primary)
+        );
+        assert_eq!(entry.ru_to_return(), Some(RU));
+        entry.record_at(Endpoint::Primary, &healthy(true), T0 + H);
+        assert_eq!(entry.preferred(), Endpoint::Ru);
+    }
+
+    /// Only failures that decided a switch make the next attempt a first try, and only the next one.
+    #[test]
+    fn a_first_try_follows_a_switch_that_failures_decided_and_nothing_else() {
+        for home in [Home::Ru, Home::Unknown] {
+            let entry = Entry::with_alternative(PROD, RU, home);
+            entry.record_at(Endpoint::Ru, &strike(), T0);
+            assert!(!entry.switched(), "one strike");
+            entry.record_at(Endpoint::Ru, &strike(), T0 + 29 * S);
+            assert!(!entry.switched(), "the same outage");
+            entry.record_at(Endpoint::Ru, &strike(), T0 + 30 * S);
+            assert!(entry.switched(), "{home:?}");
+            assert_eq!(
+                entry.next_attempt_at(T0 + 31 * S).endpoint,
+                Endpoint::Primary
+            );
+            assert!(!entry.switched(), "it is being made");
+            // The return after the one try is no such switch.
+            entry.record_at(Endpoint::Primary, &strike(), T0 + 32 * S);
+            assert_eq!(entry.preferred(), Endpoint::Ru);
+            assert!(!entry.switched(), "{home:?}");
+        }
+        // Nor a move for the home's sake, nor the end of the hold.
+        let entry = Entry::with_alternative(PROD, RU, Home::Unknown);
+        entry.connected_at(Endpoint::Ru, T0);
+        entry.record_at(Endpoint::Ru, &strike(), T0 + S);
+        assert_eq!(entry.preferred(), Endpoint::Primary);
+        assert!(!entry.switched());
+        let entry = abroad();
+        entry.record_at(Endpoint::Primary, &decisive(), T0);
+        assert!(entry.switched(), "abroad as well");
+        entry.next_attempt_at(T0 + S);
+        let after = entry.next_attempt_at(T0 + 25 * H);
+        assert_eq!(after.endpoint, Endpoint::Primary);
+        assert!(!entry.switched());
+    }
+
+    #[test]
+    fn on_the_ru_entry_strikes_of_one_outage_count_once() {
+        assert_eq!(RU_STRIKE_SPACING, Duration::from_secs(30));
+        for home in [Home::Ru, Home::Unknown, Home::Other] {
+            let on_ru = || {
+                let entry = Entry::with_alternative(PROD, RU, home);
+                if home == Home::Other {
+                    entry.record_at(Endpoint::Primary, &decisive(), T0);
+                }
+                assert_eq!(entry.preferred(), Endpoint::Ru);
+                entry
+            };
+            // A server restart: the connection ends, the next is refused 0.16 s later.
+            let entry = on_ru();
+            entry.record_at(Endpoint::Ru, &strike(), T0);
+            entry.record_at(Endpoint::Ru, &strike(), T0 + 160);
+            entry.record_at(Endpoint::Ru, &unreachable(), T0 + 29_999);
+            assert_eq!(entry.preferred(), Endpoint::Ru, "{home:?}");
+            // An entry that is down refuses at the backoff's pace, never 30 s apart: the count is
+            // from the last strike that counted, so it is left all the same.
+            let entry = on_ru();
+            let mut left_after = None;
+            let mut t = 0;
+            for gap in [0, 1, 2, 4, 8, 20, 5, 13, 7] {
+                t += gap;
+                entry.record_at(Endpoint::Ru, &strike(), T0 + t * S);
+                if entry.preferred() == Endpoint::Primary {
+                    left_after = Some(t);
+                    break;
+                }
+            }
+            assert_eq!(
+                left_after,
+                Some(35),
+                "{home:?}: the first refusal 30 s after the first"
+            );
+            // A decisive failure does not wait.
+            let entry = on_ru();
+            entry.record_at(Endpoint::Ru, &strike(), T0);
+            entry.record_at(Endpoint::Ru, &decisive(), T0 + 160);
+            assert_eq!(entry.preferred(), Endpoint::Primary, "{home:?}");
+            // A clock set back between two strikes does not hold the second one.
+            let entry = on_ru();
+            entry.record_at(Endpoint::Ru, &strike(), T0 + H);
+            entry.record_at(Endpoint::Ru, &strike(), T0 + MIN);
+            assert_eq!(entry.preferred(), Endpoint::Primary, "{home:?}");
+        }
     }
 
     #[test]
     fn two_strikes_within_the_window_switch_and_one_does_not() {
-        let entry = Entry::open(None, PROD, T0);
+        let entry = abroad();
         assert_eq!(entry.next_attempt_at(T0).endpoint, Endpoint::Primary);
         entry.record_at(Endpoint::Primary, &strike(), T0);
         assert_eq!(
@@ -1880,7 +2525,7 @@ mod tests {
     #[test]
     fn strikes_further_apart_than_the_window_do_not_add_up() {
         assert_eq!(STRIKE_WINDOW, Duration::from_secs(3 * 3600));
-        let entry = Entry::open(None, PROD, T0);
+        let entry = abroad();
         entry.record_at(Endpoint::Primary, &strike(), T0);
         entry.record_at(Endpoint::Primary, &strike(), T0 + 3 * H + MIN);
         assert_eq!(entry.preferred(), Endpoint::Primary);
@@ -1894,7 +2539,7 @@ mod tests {
 
     #[test]
     fn a_healthy_attempt_clears_the_strikes() {
-        let entry = Entry::open(None, PROD, T0);
+        let entry = abroad();
         entry.record_at(Endpoint::Primary, &strike(), T0);
         entry.record_at(Endpoint::Primary, &healthy(false), T0 + MIN);
         entry.record_at(Endpoint::Primary, &strike(), T0 + 2 * MIN);
@@ -1903,7 +2548,7 @@ mod tests {
 
     #[test]
     fn a_decisive_failure_switches_at_once_both_ways() {
-        let entry = Entry::open(None, PROD, T0);
+        let entry = abroad();
         entry.record_at(Endpoint::Primary, &decisive(), T0);
         assert_eq!(entry.next_attempt_at(T0 + 1000).endpoint, Endpoint::Ru);
         entry.record_at(Endpoint::Ru, &decisive(), T0 + 2000);
@@ -1917,7 +2562,7 @@ mod tests {
 
     #[test]
     fn on_probation_one_strike_sends_the_primary_back_and_proof_ends_it() {
-        let entry = Entry::open(None, PROD, T0);
+        let entry = abroad();
         entry.record_at(Endpoint::Primary, &decisive(), T0);
         // The RU entry fails twice: back to the primary, on probation.
         entry.record_at(Endpoint::Ru, &strike(), T0 + MIN);
@@ -1946,7 +2591,7 @@ mod tests {
 
     #[test]
     fn the_primary_is_tried_again_after_the_hold_at_the_next_attempt() {
-        let entry = Entry::open(None, PROD, T0);
+        let entry = abroad();
         entry.record_at(Endpoint::Primary, &decisive(), T0);
         assert_eq!(
             entry.next_attempt_at(T0 + 23 * H).endpoint,
@@ -1971,7 +2616,7 @@ mod tests {
 
     #[test]
     fn an_attempt_on_a_way_no_longer_in_use_moves_nothing() {
-        let entry = Entry::open(None, PROD, T0);
+        let entry = abroad();
         entry.record_at(Endpoint::Primary, &decisive(), T0);
         entry.record_at(Endpoint::Primary, &decisive(), T0 + 1);
         assert_eq!(entry.preferred(), Endpoint::Ru);
@@ -2043,14 +2688,14 @@ mod tests {
             (3, Duration::from_secs(60))
         );
         // Two failures, however far apart: no probe.
-        let entry = Entry::open(None, PROD, T0);
+        let entry = abroad();
         assert_eq!(entry.record_at(Endpoint::Primary, &unreachable(), T0), None);
         assert_eq!(
             entry.record_at(Endpoint::Primary, &unreachable(), T0 + 10 * MIN),
             None
         );
         // Three within a minute (0, 25 and 50 s): none; the fourth, a minute after the first: one.
-        let entry = Entry::open(None, PROD, T0);
+        let entry = abroad();
         assert_eq!(primary_down_long(&entry), T0 + 2 * ROUND);
         let probe = fails_and_probes(&entry, T0 + 3 * ROUND);
         assert_eq!((probe.endpoint, probe.url.as_str()), (Endpoint::Ru, RU));
@@ -2068,7 +2713,7 @@ mod tests {
     /// the agent.
     #[test]
     fn a_round_never_starts_with_a_probe_so_a_network_that_returns_stays_on_the_primary() {
-        let entry = Entry::open(None, PROD, T0);
+        let entry = abroad();
         let mut t = primary_down_long(&entry);
         for round in 0..3 {
             t += ROUND;
@@ -2101,7 +2746,7 @@ mod tests {
     #[test]
     fn whatever_a_probe_ends_with_short_of_authentication_is_noted_only() {
         // A strike already on the primary stays as it was.
-        let entry = Entry::open(None, PROD, T0);
+        let entry = abroad();
         assert_eq!(entry.record_at(Endpoint::Primary, &strike(), T0 - 1), None);
         let mut t = primary_down_long(&entry);
         for outcome in [
@@ -2122,13 +2767,7 @@ mod tests {
         // The RU entry remembered from before the hold (the primary on probation): the record and
         // the probation stay as they were too.
         let file = TempFile::new();
-        let old = Record {
-            v: VERSION,
-            server_url: PROD.into(),
-            prefer: "ru".into(),
-            since_ms: T0 - ms(RU_HOLD) - H,
-            why: "test".into(),
-        };
+        let old = record(Some("other"), "ru", T0 - ms(RU_HOLD) - H);
         std::fs::write(&file.0, serde_json::to_string(&old).expect("json")).expect("write");
         let entry = Entry::open(Some(file.0.clone()), PROD, T0);
         assert_eq!(entry.preferred(), Endpoint::Primary, "past the hold");
@@ -2148,7 +2787,7 @@ mod tests {
     #[test]
     fn an_authenticated_probe_switches_as_any_switch_and_the_ru_rules_follow() {
         let file = TempFile::new();
-        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+        let entry = file.abroad();
         let t = primary_down_long(&entry) + ROUND;
         let probe = fails_and_probes(&entry, t);
         let at = t + 500;
@@ -2181,7 +2820,7 @@ mod tests {
     #[test]
     fn an_authenticated_probe_that_then_ends_counts_by_the_ru_entrys_rules() {
         let file = TempFile::new();
-        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+        let entry = file.abroad();
         let t = primary_down_long(&entry) + ROUND;
         let probe = fails_and_probes(&entry, t);
         entry.connected_at(probe.endpoint, t + 500);
@@ -2198,13 +2837,13 @@ mod tests {
         assert_eq!(back.endpoint, Endpoint::Primary);
         assert!(back.why.contains("probation"), "{}", back.why);
         assert!(entry.flush());
-        assert_eq!(file.read(), None, "forgotten as the RU entry failed");
+        assert_eq!(file.says(), primary_first(), "as the RU entry failed");
     }
 
     #[test]
     fn a_connection_through_the_ru_entry_without_a_probe_switches_nothing() {
         let file = TempFile::new();
-        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+        let entry = file.abroad();
         let log = logged(|| entry.connected_at(Endpoint::Ru, T0));
         assert!(
             log.contains("WARN") && log.contains("no probe was due"),
@@ -2212,13 +2851,13 @@ mod tests {
         );
         assert_eq!(entry.preferred(), Endpoint::Primary);
         assert!(entry.flush());
-        assert_eq!(file.read(), None);
+        assert_eq!(file.says(), primary_first());
     }
 
     #[test]
     fn any_other_outcome_on_the_primary_ends_the_run() {
         for other in [neutral(), healthy(false), strike()] {
-            let entry = Entry::open(None, PROD, T0);
+            let entry = abroad();
             let last = primary_down_long(&entry);
             assert_eq!(
                 entry.record_at(Endpoint::Primary, &other, last + 1000),
@@ -2240,7 +2879,7 @@ mod tests {
             );
         }
         // A switch by a decisive failure ends it as well; the RU entry is then simply in use.
-        let entry = Entry::open(None, PROD, T0);
+        let entry = abroad();
         let last = primary_down_long(&entry);
         assert_eq!(
             entry.record_at(Endpoint::Primary, &decisive(), last + 1000),
@@ -2275,7 +2914,7 @@ mod tests {
 
     #[test]
     fn each_decision_of_the_run_is_logged_with_its_counts() {
-        let entry = Entry::open(None, PROD, T0);
+        let entry = abroad();
         let log = logged(|| {
             let t = primary_down_long(&entry) + ROUND;
             let probe = fails_and_probes(&entry, t);
@@ -2325,11 +2964,15 @@ mod tests {
     #[test]
     fn the_ru_entry_is_remembered_once_it_works_and_read_at_the_next_start() {
         let file = TempFile::new();
-        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
-        assert_eq!(file.read(), None, "nothing written at start");
+        let entry = file.abroad();
+        assert_eq!(entry.writes_done(), 0, "nothing written at start");
         entry.record_at(Endpoint::Primary, &decisive(), T0);
         assert!(entry.flush());
-        assert_eq!(file.read(), None, "not before the RU entry works");
+        assert_eq!(
+            file.says(),
+            primary_first(),
+            "not before the RU entry works"
+        );
         entry.connected_at(Endpoint::Ru, T0 + 5000);
         assert!(entry.flush(), "the record's thread wrote it");
         let saved = file.read().expect("remembered");
@@ -2369,87 +3012,119 @@ mod tests {
     }
 
     #[test]
-    fn the_record_is_forgotten_when_the_primary_proves_itself_or_the_ru_entry_fails() {
+    fn the_record_says_primary_when_it_proves_itself_or_the_ru_entry_fails() {
         let file = TempFile::new();
         // Proof: the primary, past the hold, carries more than a freezing path lets through.
-        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+        let entry = file.abroad();
         entry.record_at(Endpoint::Primary, &decisive(), T0);
         entry.connected_at(Endpoint::Ru, T0 + 1);
         assert!(entry.flush());
-        assert!(file.read().is_some());
+        assert_eq!(file.read().map(|r| r.prefer).as_deref(), Some("ru"));
         assert_eq!(
             entry.next_attempt_at(T0 + 25 * H).endpoint,
             Endpoint::Primary
         );
         entry.record_at(Endpoint::Primary, &healthy(false), T0 + 25 * H);
         assert!(entry.flush());
-        assert!(file.read().is_some(), "a clean close is not proof");
+        assert_eq!(
+            file.read().map(|r| r.prefer).as_deref(),
+            Some("ru"),
+            "a clean close is not proof"
+        );
         entry.record_at(Endpoint::Primary, &healthy(true), T0 + 26 * H);
         assert!(entry.flush());
-        assert_eq!(file.read(), None);
+        assert_eq!(file.says(), primary_first());
         let fresh = Entry::open(Some(file.0.clone()), PROD, T0 + 26 * H);
         let first = fresh.next_attempt_at(T0 + 26 * H);
         assert_eq!(first.endpoint, Endpoint::Primary);
         assert!(!first.why.contains("probation"), "{}", first.why);
 
-        // The RU entry fails while remembered: forgotten as the agent leaves it.
-        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+        // The RU entry fails while remembered: the primary is, as the agent leaves it.
+        let entry = file.abroad();
         entry.record_at(Endpoint::Primary, &decisive(), T0);
         entry.connected_at(Endpoint::Ru, T0 + 1);
         assert!(entry.flush());
-        assert!(file.read().is_some());
+        assert_eq!(file.read().map(|r| r.prefer).as_deref(), Some("ru"));
         entry.record_at(Endpoint::Ru, &strike(), T0 + 2);
         assert!(entry.flush());
-        assert!(file.read().is_some(), "one strike");
-        entry.record_at(Endpoint::Ru, &strike(), T0 + 3);
+        assert_eq!(
+            file.read().map(|r| r.prefer).as_deref(),
+            Some("ru"),
+            "one strike"
+        );
+        entry.record_at(Endpoint::Ru, &strike(), T0 + 2 + ms(RU_STRIKE_SPACING));
         assert!(entry.flush());
-        assert_eq!(file.read(), None);
+        assert_eq!(file.says(), primary_first());
         assert_eq!(entry.preferred(), Endpoint::Primary);
     }
 
     #[test]
-    fn a_record_for_another_server_a_bad_one_or_one_from_the_future_is_not_followed() {
+    fn what_each_record_starts_on() {
+        use Endpoint::{Primary, Ru};
         let file = TempFile::new();
-        let write = |text: &str| std::fs::write(&file.0, text).expect("write");
-        let starts_on = |now: u64| Entry::open(Some(file.0.clone()), PROD, now).preferred();
-
-        write(&format!(
-            r#"{{"v":1,"server_url":"wss://example.test/ws/agent","prefer":"ru","since_ms":{T0},"why":"x"}}"#
-        ));
-        assert_eq!(starts_on(T0 + H), Endpoint::Primary, "another server's");
-        write("{ not json");
-        assert_eq!(starts_on(T0 + H), Endpoint::Primary, "unreadable");
-        write(&format!(
-            r#"{{"v":1,"server_url":"{PROD}","prefer":"primary","since_ms":{T0},"why":"x"}}"#
-        ));
-        assert_eq!(
-            starts_on(T0 + H),
-            Endpoint::Primary,
-            "prefers nothing known"
-        );
-        write(&format!(
-            r#"{{"v":1,"server_url":"{PROD}","prefer":"ru","since_ms":{},"why":"x"}}"#,
-            T0 + 100 * H
-        ));
-        assert_eq!(
-            starts_on(T0),
-            Endpoint::Primary,
-            "dated in the future: a clock that moved"
-        );
-        write(&format!(
-            r#"{{"v":1,"server_url":"{PROD}","prefer":"ru","since_ms":{T0},"why":"x"}}"#
-        ));
-        assert_eq!(starts_on(T0 + H), Endpoint::Ru, "a good one is followed");
-        // A development server never reads it.
-        assert_eq!(
-            Entry::open(Some(file.0.clone()), "ws://localhost:8787/ws/agent", T0 + H).preferred(),
-            Endpoint::Primary
-        );
+        let starts = |text: &str, now: u64| {
+            std::fs::write(&file.0, text).expect("write");
+            let entry = Entry::open(Some(file.0.clone()), PROD, now);
+            (entry.home(), entry.next_attempt_at(now).endpoint)
+        };
+        let of = |r: Record| serde_json::to_string(&r).expect("json");
+        // Nothing to go by: the RU entry, until a sign-in says where this PC is.
+        let mut elsewhere = record(Some("other"), "primary", T0);
+        elsewhere.server_url = "wss://example.test/ws/agent".into();
+        for (what, text) in [
+            ("not readable", "{ not json".to_string()),
+            ("another server's", of(elsewhere)),
+            (
+                "a home this build does not know",
+                of(record(Some("mars"), "primary", T0)),
+            ),
+            ("an older build's", of(record(None, "ru", T0))),
+            (
+                "an older build's, past its hold",
+                of(record(None, "ru", T0 - 30 * H)),
+            ),
+            (
+                "an older build's, from the future",
+                of(record(None, "ru", T0 + 100 * H)),
+            ),
+        ] {
+            assert_eq!(starts(&text, T0 + H), (Home::Unknown, Ru), "{what}");
+        }
+        // The older build's file, as it wrote it.
+        let old =
+            format!(r#"{{"v":1,"server_url":"{PROD}","prefer":"ru","since_ms":{T0},"why":"x"}}"#);
+        assert_eq!(starts(&old, T0 + H), (Home::Unknown, Ru));
+        // Home ru: the RU entry whatever the date.
+        for since in [T0, T0 - 1000 * H, T0 + 1000 * H] {
+            assert_eq!(
+                starts(&of(record(Some("ru"), "ru", since)), T0),
+                (Home::Ru, Ru)
+            );
+        }
+        // Home other: the hold, as before homes.
+        for (prefer, since, first) in [
+            ("primary", T0, Primary),
+            ("ru", T0 - 23 * H, Ru),
+            ("ru", T0 - 24 * H, Primary),
+            ("ru", T0 + 100 * H, Primary),
+        ] {
+            assert_eq!(
+                starts(&of(record(Some("other"), prefer, since)), T0),
+                (Home::Other, first),
+                "{prefer} since {since}"
+            );
+        }
+        // A development or hand-set server never reads it and has no second way.
+        for server in ["ws://localhost:8787/ws/agent", "wss://my.example/ws/agent"] {
+            let dev = Entry::open(Some(file.0.clone()), server, T0);
+            let next = dev.next_attempt_at(T0);
+            assert_eq!((next.endpoint, next.url.as_str()), (Primary, server));
+        }
     }
 
     #[test]
     fn http_goes_the_way_in_use_first_and_the_other_second() {
-        let entry = Entry::open(None, PROD, T0);
+        let entry = abroad();
         let manifest = "https://api.afklink.app/download/latest.json";
         let ru_manifest = "https://api.ru.afklink.app/download/latest.json";
         assert_eq!(
@@ -2523,7 +3198,7 @@ mod tests {
     #[test]
     fn a_write_the_disk_holds_delays_neither_the_connect_nor_the_readers() {
         let file = TempFile::new();
-        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+        let entry = file.abroad();
         let gate = entry.hold_writes();
         entry.record_at(Endpoint::Primary, &decisive(), T0);
 
@@ -2554,7 +3229,7 @@ mod tests {
             entry.record_at(Endpoint::Ru, &neutral(), T0 + 4);
             let here_preferred = entry.preferred();
             let here = here.elapsed();
-            let written_while_held = file.read();
+            let written_while_held = file.says();
             // Released before asserting, so a failure ends the test rather than the scope's join
             // hanging on a reader that waited.
             gate.release();
@@ -2568,7 +3243,8 @@ mod tests {
             assert!(readers < QUICK, "the readers took {readers:?}");
             assert!(here < QUICK, "this thread's calls took {here:?}");
             assert_eq!(
-                written_while_held, None,
+                written_while_held,
+                primary_first(),
                 "everything above returned before the held write was done"
             );
         });
@@ -2587,7 +3263,7 @@ mod tests {
     fn the_file_ends_as_the_last_change_says_whatever_the_disk_takes() {
         // Remember, then forget while the write is still on the disk: no file.
         let file = TempFile::new();
-        let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+        let entry = file.abroad();
         let gate = entry.hold_writes();
         entry.record_at(Endpoint::Primary, &decisive(), T0);
         entry.connected_at(Endpoint::Ru, T0 + 1);
@@ -2596,17 +3272,14 @@ mod tests {
         assert_eq!(entry.preferred(), Endpoint::Primary);
         gate.release();
         assert!(entry.flush());
-        assert_eq!(file.read(), None, "the forget came after the save");
+        assert_eq!(file.says(), primary_first(), "the last change");
         assert_eq!(entry.writes_done(), 2);
         drop(entry);
 
         // Remembered from before; forgotten, then remembered anew (twice over, while the forget
         // is held): the file holds the last record, and the change in between never ran.
-        std::fs::write(
-            &file.0,
-            format!(r#"{{"v":1,"server_url":"{PROD}","prefer":"ru","since_ms":{T0},"why":"x"}}"#),
-        )
-        .expect("write");
+        let old = record(Some("other"), "ru", T0);
+        std::fs::write(&file.0, serde_json::to_string(&old).expect("json")).expect("write");
         let entry = Entry::open(Some(file.0.clone()), PROD, T0 + H);
         assert_eq!(entry.preferred(), Endpoint::Ru);
         let gate = entry.hold_writes();
@@ -2651,6 +3324,9 @@ mod tests {
             .join(FILE_NAME);
         let log = logged(|| {
             let entry = Entry::open(Some(missing.clone()), PROD, T0);
+            // The home, learned; its write fails like the next.
+            entry.connected_at(Endpoint::Ru, T0);
+            assert!(entry.flush());
             entry.record_at(Endpoint::Primary, &decisive(), T0);
             entry.connected_at(Endpoint::Ru, T0 + 1);
             assert!(entry.flush());
@@ -2663,11 +3339,11 @@ mod tests {
             // Not tried again for the same record: as far as this process knows, it is handed.
             entry.connected_at(Endpoint::Ru, T0 + 3);
             assert!(entry.flush());
-            assert_eq!(entry.writes_done(), 1);
+            assert_eq!(entry.writes_done(), 2);
             // The thread survived the failure: the next change is carried out.
             entry.record_at(Endpoint::Ru, &decisive(), T0 + 4);
             assert!(entry.flush());
-            assert_eq!(entry.writes_done(), 2);
+            assert_eq!(entry.writes_done(), 3);
             assert_eq!(entry.preferred(), Endpoint::Primary);
         });
         assert!(!missing.exists());
@@ -2682,11 +3358,9 @@ mod tests {
             "{failed}"
         );
         assert!(
-            log.contains("entry: the remembered RU entry was gone already"),
-            "{log}"
-        );
-        assert!(
-            log.contains("entry: queued for the record's thread: remember the RU entry"),
+            log.contains(
+                "entry: queued for the record's thread: remember home other, the RU entry"
+            ),
             "{log}"
         );
     }
@@ -2697,7 +3371,7 @@ mod tests {
     fn each_change_is_logged_queued_superseded_and_done_and_a_slow_one_warns() {
         let file = TempFile::new();
         let log = logged(|| {
-            let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+            let entry = file.abroad();
             entry.every_write_slow();
             let gate = entry.hold_writes();
             entry.record_at(Endpoint::Primary, &decisive(), T0);
@@ -2716,7 +3390,11 @@ mod tests {
         );
         let done = log
             .lines()
-            .filter(|l| l.contains("entry: the RU entry remembered for the next start"))
+            .filter(|l| {
+                l.contains(
+                    "entry: written for the next start: remember home other, the RU entry first",
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(done.len(), 2, "{log}");
         assert!(
@@ -2726,8 +3404,10 @@ mod tests {
             "{done:?}"
         );
         assert!(
-            !log.contains("entry: the remembered RU entry forgotten"),
-            "the forget between never ran: {log}"
+            !log.contains(
+                "entry: written for the next start: remember home other, the primary first"
+            ),
+            "the change between never ran: {log}"
         );
         assert!(log.contains("entry: the record's thread started"), "{log}");
     }
@@ -2739,7 +3419,7 @@ mod tests {
     fn a_change_held_or_pending_when_the_entry_is_dropped_is_written_and_the_thread_ends() {
         let file = TempFile::new();
         let log = logged(|| {
-            let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+            let entry = file.abroad();
             let writer = entry.writer();
             entry.every_write_slow();
             let gate = entry.hold_writes();
@@ -2778,7 +3458,7 @@ mod tests {
         assert!(
             dropped.contains("WARN")
                 && dropped.contains("in_progress_ms=")
-                && dropped.contains("remember the RU entry"),
+                && dropped.contains("remember home other, the RU entry first"),
             "{dropped}"
         );
         assert!(
@@ -2793,7 +3473,7 @@ mod tests {
     fn a_panic_on_the_records_thread_is_logged_and_the_next_change_starts_a_new_one() {
         let file = TempFile::new();
         let log = logged(|| {
-            let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+            let entry = file.abroad();
             let writer = entry.writer();
             entry.panic_next_write();
             entry.record_at(Endpoint::Primary, &decisive(), T0);
@@ -2811,8 +3491,8 @@ mod tests {
                 assert_eq!(slot.done, 0, "the panicked save was not carried out");
             }
             assert_eq!(
-                file.read(),
-                None,
+                file.says(),
+                primary_first(),
                 "the panicked save never reached the disk"
             );
             assert_eq!(entry.preferred(), Endpoint::Ru, "the choice holds");
@@ -2829,7 +3509,7 @@ mod tests {
             .unwrap_or_else(|| panic!("the panic is logged:\n{log}"));
         assert!(
             panicked.contains("ERROR")
-                && panicked.contains("remember the RU entry")
+                && panicked.contains("remember home other, the RU entry first")
                 && panicked.contains("in_progress_ms=")
                 && panicked.contains("the next change starts a new thread"),
             "{panicked}"
@@ -2848,7 +3528,7 @@ mod tests {
         let run = |slow: bool| {
             let file = TempFile::new();
             logged(|| {
-                let entry = Entry::open(Some(file.0.clone()), PROD, T0);
+                let entry = file.abroad();
                 if slow {
                     entry.every_write_slow();
                 }
@@ -2859,7 +3539,7 @@ mod tests {
                 entry.record_at(Endpoint::Ru, &decisive(), T0 + 2);
                 gate.release();
                 assert!(entry.flush());
-                assert_eq!(file.read(), None, "the forget came after the save");
+                assert_eq!(file.says(), primary_first(), "the last change");
             })
         };
         const HUNG: &str = "entry: the record's thread is still inside a change";
@@ -2871,8 +3551,8 @@ mod tests {
         assert!(
             hung.contains("WARN")
                 && hung.contains("in_progress_ms=")
-                && hung.contains("remember the RU entry")
-                && hung.contains("forget the remembered RU entry"),
+                && hung.contains("remember home other, the RU entry first")
+                && hung.contains("remember home other, the primary first"),
             "{hung}"
         );
         // At the real threshold (1 s) the same queue, a moment after the write began, is quiet.
@@ -2880,37 +3560,11 @@ mod tests {
         assert!(!log.contains(HUNG), "{log}");
         let queued = log
             .lines()
-            .find(|l| l.contains("entry: queued for the record's thread: forget"))
+            .find(|l| l.contains("the record's thread: remember home other, the primary"))
             .unwrap_or_else(|| panic!("the forget is queued:\n{log}"));
         assert!(
             queued.contains("in_progress=true") && queued.contains("in_progress_ms="),
             "{queued}"
-        );
-    }
-
-    /// Removing a record that was gone already, slowly, warns like every other slow change.
-    #[test]
-    fn a_slow_removal_of_a_record_gone_already_warns() {
-        let file = TempFile::new();
-        let log = logged(|| {
-            let entry = Entry::open(Some(file.0.clone()), PROD, T0);
-            entry.every_write_slow();
-            entry.record_at(Endpoint::Primary, &decisive(), T0);
-            entry.connected_at(Endpoint::Ru, T0 + 1);
-            assert!(entry.flush());
-            std::fs::remove_file(&file.0).expect("the record was written");
-            entry.record_at(Endpoint::Ru, &decisive(), T0 + 2);
-            assert!(entry.flush());
-        });
-        let gone = log
-            .lines()
-            .find(|l| l.contains("entry: the remembered RU entry was gone already"))
-            .unwrap_or_else(|| panic!("the removal is logged:\n{log}"));
-        assert!(
-            gone.contains("WARN")
-                && gone.contains("took_ms=")
-                && gone.contains("the disk took long"),
-            "{gone}"
         );
     }
 }

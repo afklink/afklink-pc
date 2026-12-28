@@ -385,6 +385,7 @@ async fn run_agent(config: Config, opts: Options) -> Result<()> {
     let agent = agent.with_entry(entry);
     // The window list for the window table of the places (read only where places are on).
     let agent = agent.with_window_source(Arc::new(afklink_capture::window_source));
+    let agent = agent.with_windows_build(afklink_capture::session_options::windows_build());
     // `replaced` stops the CLI: another process with this identity holds the backend connection,
     // and the CLI has no Retry button to wait on. Its exit is the clear stop (see the end of this
     // function); the desktop app waits for its owner instead.
@@ -436,7 +437,7 @@ async fn run_agent(config: Config, opts: Options) -> Result<()> {
             println!("Commands:  pair  = show a pairing code    cancel = hide it");
             println!("           y / n = answer a pairing request");
             println!("           retry = connect now (after the backend refused this agent)");
-            println!("           stop  = end all sessions and refuse new ones");
+            println!("           stop  = end all sessions and refuse new ones, but from the owner's own confirmed devices");
             println!("           resume = accept connections again");
             println!("           quit  = end all sessions and exit, as Ctrl-C does\n");
             loop {
@@ -549,15 +550,21 @@ async fn run_agent(config: Config, opts: Options) -> Result<()> {
                     TerminalCommand::Retry => {
                         send_command(&control, afklink_core::AgentCommand::Retry);
                     }
-                    // The kill switch: sessions end and new ones are refused until `resume` — kept
-                    // in config.json, so a restart (the desktop app's too) is paused as well. The
-                    // orchestrator logs both.
+                    // The kill switch: sessions end and new ones are refused until `resume`, but for
+                    // the owner's confirmed devices that were not connected — kept in config.json, so
+                    // a restart (the desktop app's too) is paused as well. The orchestrator logs both.
                     TerminalCommand::Stop => {
-                        send_command(&control, afklink_core::AgentCommand::KillSwitch);
-                        println!("  all sessions ended; new connections refused until `resume`\n");
+                        send_command(
+                            &control,
+                            afklink_core::AgentCommand::KillSwitch(afklink_core::PauseSource::Cli),
+                        );
+                        println!("  all sessions ended; until `resume` only the owner's confirmed devices that were not connected get in\n");
                     }
                     TerminalCommand::Resume => {
-                        send_command(&control, afklink_core::AgentCommand::Resume);
+                        send_command(
+                            &control,
+                            afklink_core::AgentCommand::Resume(afklink_core::PauseSource::Cli),
+                        );
                         println!("  connections accepted again\n");
                     }
                     TerminalCommand::Empty => {}
@@ -707,6 +714,10 @@ async fn announce(mut events: broadcast::Receiver<AgentEvent>, device_id: String
                 tracing::debug!(session = %session_id, %reason, "SESSION_END");
                 stdout::emit(&stdout::session_end(&session_id, &reason), "session_end");
             }
+            // For the desktop app's automatic report; the CLI sends none.
+            Ok(AgentEvent::SessionFailed { session_id, detail }) => {
+                tracing::debug!(session = %session_id, detail, "a session failed: no report in the CLI");
+            }
             // The desktop app's toast «Новый гость: {user}»; the CLI has no toasts and no BENCH
             // line for it — the orchestrator's `binding added` line has the guest and `via`.
             Ok(AgentEvent::GuestInvited {
@@ -727,6 +738,10 @@ async fn announce(mut events: broadcast::Receiver<AgentEvent>, device_id: String
                 telegram_user_id,
                 ground = %device.source,
                 "a person's new trusted device: no toast in the CLI"
+            ),
+            Ok(AgentEvent::EnteredOnPause { session_id, .. }) => tracing::debug!(
+                session = %session_id,
+                "the owner's device let in on pause: no toast in the CLI"
             ),
             // The desktop app's party toasts; the CLI has none — the orchestrator's party lines
             // say it.

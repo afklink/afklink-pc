@@ -141,6 +141,22 @@ impl SimCursor {
             .push_back((self.now + self.delay, Input::Pixel(px, py)));
     }
 
+    /// `SendInput` onto a pixel, or by counts: it shows sooner than a report (measured: 0.3 ms).
+    pub(crate) fn sendinput_pixel(&mut self, px: i32, py: i32) {
+        self.push_sendinput(Input::Pixel(px, py));
+    }
+
+    pub(crate) fn sendinput_counts(&mut self, cx: i32, cy: i32) {
+        self.push_sendinput(Input::Counts(cx, cy));
+    }
+
+    fn push_sendinput(&mut self, input: Input) {
+        if !self.deaf {
+            let at = self.now + Duration::from_micros(300);
+            self.queue.push_back((at, input));
+        }
+    }
+
     /// Move the clock and apply what has come due.
     pub(crate) fn advance(&mut self, by: Duration) {
         self.now += by;

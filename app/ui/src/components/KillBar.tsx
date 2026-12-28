@@ -2,17 +2,32 @@ import { Play, Settings, Unplug } from "lucide-react";
 import { type Ref, type RefObject, useRef, useState } from "react";
 
 import { useT } from "../i18n";
-import { killSwitch, resumeSessions } from "../tauri";
+import { type BindingDto, killSwitch, resumeSessions, type SessionDto } from "../tauri";
 import { Button } from "./ui/button";
 import { Dialog } from "./ui/dialog";
+
+/**
+ * Whether the pause would end a session of the owner's own: one signed by his confirmed device, or
+ * any session of a person who is the owner by the PC's bindings — unsigned, or signed by a key not
+ * confirmed yet. Neither of those devices gets in while the PC is paused.
+ */
+export function cutsOwnSession(
+  sessions: readonly SessionDto[],
+  bindings: readonly BindingDto[],
+): boolean {
+  const owner = (id: number) =>
+    bindings.some((b) => b.telegram_user_id === id && b.role === "owner");
+  return sessions.some((s) => s.owner_device || owner(s.telegram_user_id));
+}
 
 /**
  * The footer: the kill switch, and the settings gear beside it — the one part of the window that
  * never moves, so the emergency control is always in the same place.
  *
  * «Приостановить доступ» ends every session and pauses the PC: new connections are refused until
- * «Возобновить» or an app restart (the PC is not locked). The pause is a mode, not a notice, so it
- * lives where it was chosen: while paused, the same button, in the same place, is «Возобновить»
+ * «Возобновить», but for the owner's confirmed devices the pause lets in; an app restart or an
+ * update does not end it (the PC is not locked). The pause is a mode, not a notice, so it lives
+ * where it was chosen: while paused, the same button, in the same place, is «Возобновить»
  * (lime — the one way out, and the one bright thing on the screen then); the hero shows the pause
  * (`StatusHero`).
  *
@@ -23,14 +38,16 @@ import { Dialog } from "./ui/dialog";
  * for. Duplicated in the tray menu for when the window is behind the session.
  *
  * The confirmation is a dialog over the window (`Dialog`): «Приостановить доступ?», «Отмена» and
- * «Приостановить». The footer keeps its height and nothing under the dialog moves: the window must
- * not jump, as it would if the confirmation opened in the footer and pushed the hero up. Focus
+ * «Приостановить» — and, only while the owner's own session is on (`cutsOwnSession`), a line that it
+ * ends and its device stays out until «Возобновить»: the press may come through that session. The
+ * footer keeps its height and nothing under the dialog moves: the window must not jump, as it would if the confirmation opened in the footer and pushed the hero up. Focus
  * starts on «Отмена»; Escape, the ✕ or a press outside close it as «Отмена» does; focus then goes
  * back to the footer's button — after a kill, that is «Возобновить», in the same place.
  */
 export function KillBar({
   live,
   paused,
+  cutsOwnSession: cutsOwn,
   onSettings,
   onChanged,
   settingsRef,
@@ -40,6 +57,8 @@ export function KillBar({
   live: boolean;
   /** `StatusDto.paused`: after the kill switch, until Resume. */
   paused: boolean;
+  /** The pause would end the owner's own session (`cutsOwnSession`). */
+  cutsOwnSession: boolean;
   onSettings: () => void;
   /** Re-read the status now, after a kill or a resume, rather than at the next poll. */
   onChanged: () => void;
@@ -66,6 +85,14 @@ export function KillBar({
   const cancel = () => {
     setConfirming(false);
     refocus();
+  };
+
+  const ask = () => {
+    // biome-ignore lint/suspicious/noConsole: once per press, with what the question says
+    console.debug(
+      `[kill] «Приостановить доступ?» asked (${live ? "someone is connected" : "nobody connected"}; the owner's own session: ${cutsOwn ? "yes, said" : "no"})`,
+    );
+    setConfirming(true);
   };
 
   const kill = () => {
@@ -108,7 +135,7 @@ export function KillBar({
         className="flex-1"
         aria-disabled={(paused && pending) || undefined}
         aria-haspopup={paused ? undefined : "dialog"}
-        onClick={paused ? resume : () => setConfirming(true)}
+        onClick={paused ? resume : ask}
       >
         {paused ? <Play aria-hidden="true" /> : <Unplug aria-hidden="true" />}
         {paused ? t("app.resume") : t("app.killSwitch")}
@@ -125,6 +152,9 @@ export function KillBar({
       </Button>
       {confirming ? (
         <Dialog title={t("app.killSwitchConfirm")} onClose={cancel} initialFocus={cancelRef}>
+          {cutsOwn ? (
+            <p className="mb-4 text-body text-muted">{t("app.killSwitchSelfNote")}</p>
+          ) : null}
           <div className="flex gap-2">
             <Button ref={cancelRef} className="flex-1" onClick={cancel}>
               {t("common.cancel")}

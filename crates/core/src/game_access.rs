@@ -1,5 +1,6 @@
-//! «Только игра» → «Только для гостей»: whether the game-only mode applies to a session, decided
-//! for each session from the PC's settings and the role the server gave the viewer's binding.
+//! «Только игра» → «Кто видит весь экран»: whether the game-only mode applies to a session, decided
+//! for each session from the PC's settings — the owner's own switch («Только для гостей») and the
+//! accounts he chose — and from who the viewer is and their role.
 //!
 //! ## Where the role comes from
 //!
@@ -8,7 +9,9 @@
 //! role is the role of its binding in the list the server keeps this PC told of:
 //! `agent_ready.bindings[].role`, `binding_added.role` and `owner_changed` (`AgentState::bindings`,
 //! mirrored here by the orchestrator at each of those, [`GameAccess::set_roles`]). Nothing the
-//! viewer sends enters the decision.
+//! viewer sends enters the decision. A signed session's account and role are its key record's
+//! ([`Pin`]); what it is shown goes by the lesser of that role and the server's ([`viewing_role`]),
+//! and the account counts as a chosen one only when the server names it too ([`Pin::same_account`]).
 //!
 //! The decision table is on [`decide`]; how a change reaches live sessions is on [`GameAccess`];
 //! when the game helper may act is on [`GameAccess::game_only_sessions`].
@@ -20,15 +23,16 @@
 //! re-evaluation with its cause and how many sessions it moved, and a change of the settings or the
 //! roles with what changed. The session's cell says each change of its capture mode at `info`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use afklink_protocol::BindingRole;
 use afklink_transport::BindingInfo;
 
-use crate::config::Config;
-use crate::game::{CaptureMode, CaptureModeCell, GameBinding, GameLaunch};
+use crate::config::{Config, GameMarkKind};
+use crate::game::{CaptureMode, CaptureModeCell, GameBinding, GameLaunch, LeftSlot};
 use crate::places::PlacesCell;
 use crate::sync::lock;
 
@@ -37,11 +41,15 @@ use crate::sync::lock;
 pub struct GamePolicy {
     /// «Показывать только игру» (`Config::game_only`).
     pub game_only: bool,
-    /// «Только для гостей» (`Config::game_only_for_guests`).
+    /// «Только для гостей» (`Config::game_only_for_guests`): the owner sees the whole screen.
     pub for_guests: bool,
+    /// The accounts that see the whole screen (`Config::whole_screen_guests`).
+    pub whole_screen: BTreeSet<i64>,
     /// The games of the list, in the owner's order (`Config::games`); none when it cannot be read.
     /// The first is the game the mode shows ([`Self::binding`]).
     pub games: Vec<ListedGame>,
+    /// The list is read and empty: `games` is empty for an unreadable one too.
+    pub no_game: bool,
 }
 
 /// A game of the list as the policy knows it: what its windows are matched on, and its window
@@ -96,7 +104,9 @@ impl GamePolicy {
         Self {
             game_only: config.game_only,
             for_guests: config.game_only_for_guests,
+            whole_screen: config.whole_screen_guests.clone(),
             games,
+            no_game: matches!(config.games(), crate::config::GamesRead::List([])),
         }
     }
 
@@ -117,17 +127,23 @@ impl GamePolicy {
     }
 
     /// What decides the sessions: all of it but what places show of the games.
-    fn deciding(&self) -> (bool, bool, Vec<(&GameBinding, &[String])>) {
+    fn deciding(&self) -> impl PartialEq + '_ {
         let games = self.games.iter().map(|g| (&g.binding, g.slots.as_slice()));
-        (self.game_only, self.for_guests, games.collect())
+        (
+            self.game_only,
+            self.for_guests,
+            &self.whole_screen,
+            games.collect::<Vec<_>>(),
+        )
     }
 
     /// For log lines.
     pub fn describe(&self) -> String {
         format!(
-            "game-only {}, «Только для гостей» {}, game {}",
+            "game-only {}, «Только для гостей» {}, the whole screen for {} account(s), game {}",
             if self.game_only { "on" } else { "off" },
             if self.for_guests { "on" } else { "off" },
+            self.whole_screen.len(),
             self.binding().map_or("none", GameBinding::shown_name)
         )
     }
@@ -251,13 +267,13 @@ impl RoleCell {
     }
 
     /// A cell holding `role` and the owner-key bit, for the tests of what reads it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn fixed_key(role: ViewerRole, owner_key: bool) -> Self {
         Self::with_key(role, owner_key)
     }
 
     /// Put `role` in it, for the tests of what reads it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn put(&self, role: ViewerRole) {
         self.set(role);
     }
@@ -270,45 +286,74 @@ pub struct Decision {
     pub why: &'static str,
 }
 
-/// The decision for a viewer of `role` under the two switches:
+/// The decision for account `telegram_user_id` of `role` under the PC's settings:
 ///
-/// | «Только игра» | «Только для гостей» | the viewer, as the server says | game-only applies |
-/// |---|---|---|---|
-/// | off | either | anyone | no: the whole desktop |
-/// | on | off | anyone | yes: everyone, as before the switch existed |
-/// | on | on | the PC's owner | no: the owner's whole desktop |
-/// | on | on | a guest | yes |
-/// | on | on | a guest on a PC with no owner | yes: everyone there is a guest |
-/// | on | on | no role (a server older than roles, or an account not listed) | yes: who the owner is cannot be told, so the safe side |
+/// | «Только игра» | the viewer | game-only applies |
+/// |---|---|---|
+/// | off | anyone | no: the whole desktop |
+/// | on | no role (a server older than roles, or an account not listed) | yes: the safe side |
+/// | on | an account the owner chose ([`GamePolicy::whole_screen`]), `same_account` | no: the whole desktop |
+/// | on | the PC's owner with «Только для гостей» on | no: the whole desktop |
+/// | on | everyone else | yes |
 ///
-/// «Только для гостей» off (the default) is exactly the mode as it always was: roles are not looked
-/// at, and a server without them changes nothing.
-pub fn decide(game_only: bool, for_guests: bool, role: ViewerRole) -> Decision {
-    let (applies, why) = match (game_only, for_guests, role) {
-        (false, _, _) => (false, "«Только игра» is off: the whole desktop"),
-        (true, false, _) => (
+/// `same_account`: false only for a signed session whose key record names another account than the
+/// server's request ([`Pin::same_account`]): the account is then the record's word alone.
+///
+/// With no account chosen and «Только для гостей» off (the defaults) it is the mode as it always
+/// was: everyone sees the game only, and a server without roles changes nothing.
+pub fn decide(
+    policy: &GamePolicy,
+    telegram_user_id: i64,
+    role: ViewerRole,
+    same_account: bool,
+) -> Decision {
+    let chosen = policy.whole_screen.contains(&telegram_user_id);
+    let (applies, why) = match (policy.game_only, role) {
+        (false, _) => (false, "«Только игра» is off: the whole desktop"),
+        (true, ViewerRole::Unknown) => (
             true,
-            "«Только игра» is on for everyone («Только для гостей» off): the game only",
+            "no role from the server for this account (a server older than roles, or not listed): \
+             who it is cannot be told, so the safe side — the game only",
         ),
-        (true, true, ViewerRole::Owner) => (
+        (true, _) if chosen && same_account => (
             false,
-            "the PC's owner, as the server says, with «Только для гостей» on: the whole desktop",
+            "an account the PC's owner chose to see the whole screen: the whole desktop",
         ),
-        (true, true, ViewerRole::Guest) => (
-            true,
-            "a guest, as the server says, with «Только для гостей» on: the game only",
+        (true, ViewerRole::Owner) if policy.for_guests => (
+            false,
+            "the PC's owner with «Только для гостей» on: the whole desktop",
         ),
-        (true, true, ViewerRole::GuestNoOwner) => (
+        (true, _) if chosen => (
             true,
-            "the PC has no owner, so everyone is a guest, with «Только для гостей» on: the game only",
+            "a chosen account by the key's record, but the server named another one for this \
+             session: the game only",
         ),
-        (true, true, ViewerRole::Unknown) => (
+        (true, ViewerRole::Owner) => (
             true,
-            "no role from the server for this account (a server older than roles) with «Только для \
-             гостей» on: who the owner is cannot be told, so the safe side — the game only",
+            "the PC's owner with «Только для гостей» off: the game only",
+        ),
+        (true, ViewerRole::Guest) => (true, "a guest not chosen: the game only"),
+        (true, ViewerRole::GuestNoOwner) => (
+            true,
+            "the PC has no owner, so everyone is a guest, and this one is not chosen: the game only",
         ),
     };
     Decision { applies, why }
+}
+
+/// The role that decides what a session is shown: its key record's (`pinned`), but a former owner's —
+/// one the server lists as a guest now — is a guest's; the server's (`listed`) without a record. What
+/// the session may do to our own windows stays the record's ([`RoleCell`]).
+fn viewing_role(pinned: Option<ViewerRole>, listed: ViewerRole) -> ViewerRole {
+    match pinned {
+        None => listed,
+        Some(ViewerRole::Owner)
+            if matches!(listed, ViewerRole::Guest | ViewerRole::GuestNoOwner) =>
+        {
+            listed
+        }
+        Some(record) => record,
+    }
 }
 
 /// One live session, as decided last.
@@ -318,13 +363,14 @@ struct Entry {
     applies: bool,
     /// The viewer receives (str0m's `Connected`): from then on, and only then, the game helper may
     /// act for this session ([`GameAccess::connected`]).
-    connected: bool,
+    connected: Option<Instant>,
     cell: Arc<CaptureModeCell>,
     /// `role`, for the session's guard on AFKLink's own windows ([`GameAccess::role_cell`]).
     role_cell: Arc<RoleCell>,
     /// A signed session's role from its key record (spec §3.4 step 10): the server's roles never
-    /// move it. `None`: the server's word, as before device keys.
-    pinned: Option<ViewerRole>,
+    /// move it, only what it is shown ([`viewing_role`]). `None`: the server's word, as before
+    /// device keys.
+    pinned: Option<Pin>,
     /// The session's places, where they are served ([`GameAccess::set_places`]).
     places: Option<Arc<PlacesCell>>,
 }
@@ -335,6 +381,11 @@ pub struct Pin {
     pub role: ViewerRole,
     /// Signed by a confirmed owner key: its input reaches the trust windows.
     pub owner_key: bool,
+    /// The server's `session_request` names the account of the key's record. Whoever vouches for a
+    /// key names its account (a party's leader, a `first_use` key listed by an earlier version), so
+    /// the record alone does not carry what the owner gave one person: the whole screen
+    /// ([`decide`]).
+    pub same_account: bool,
 }
 
 /// The live sessions as the game helper's signal reads them: one look, under one lock — the counts
@@ -368,8 +419,58 @@ pub struct HelperFront {
     pub pid: u32,
 }
 
+/// What an ended session says of the game it was on ([`GameAccess::close`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameEnd {
+    /// The game's id in the list.
+    pub game: String,
+    pub outcome: GameOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameOutcome {
+    /// A window of it was there: whatever mark the game has goes.
+    Good,
+    /// The game gets this mark.
+    Marked(GameMarkKind),
+}
+
+/// How long a game's window has to be gone at a session's end for the game to count as closed,
+/// when it was there earlier in the session: a person who closes the game and leaves is told
+/// nothing.
+const CLOSED_FOR: Duration = Duration::from_secs(30);
+
+/// The one decision of what a session that was connected since `connected` says of the game whose
+/// slot it left as `left`. `launches`: the owner's rule is to launch the game or open its launcher
+/// (the setting, whether or not the PC can do it now). `None`: nothing to say.
+fn game_end(
+    left: LeftSlot,
+    launches: bool,
+    connected: Instant,
+    now: Instant,
+) -> Option<GameOutcome> {
+    if left.filled {
+        return Some(GameOutcome::Good);
+    }
+    if launches {
+        return left
+            .failed
+            .then_some(GameOutcome::Marked(GameMarkKind::Failed));
+    }
+    let closed = left
+        .vacant_since
+        .is_some_and(|at| at <= connected || now.saturating_duration_since(at) >= CLOSED_FOR);
+    closed.then_some(GameOutcome::Marked(GameMarkKind::Closed))
+}
+
+/// Whom a removal takes off the whole screen's list.
+type Gone = Box<dyn Fn(i64) -> bool + Send>;
+
 struct Inner {
     policy: GamePolicy,
+    /// Removals config.json's list has not had yet ([`GameAccess::take_off`]): no policy put in
+    /// force meanwhile brings these people back.
+    leaving: Vec<Gone>,
     /// The server's list as the orchestrator last told it: who has which role.
     bindings: Vec<BindingInfo>,
     sessions: HashMap<String, Entry>,
@@ -415,11 +516,17 @@ impl GameAccess {
         Self {
             inner: Mutex::new(Inner {
                 policy,
+                leaving: Vec::new(),
                 bindings: Vec::new(),
                 sessions: HashMap::new(),
                 helper_said: None,
             }),
         }
+    }
+
+    /// The game list in force is read and empty ([`GamePolicy::no_game`]).
+    pub fn no_game(&self) -> bool {
+        lock(&self.inner).policy.no_game
     }
 
     /// The settings in force.
@@ -431,7 +538,48 @@ impl GameAccess {
     /// again. True when they changed. What places show of the games ([`GameShown`]) is no change
     /// here: it is taken quietly and decides no session.
     pub fn set_policy(&self, policy: GamePolicy, why: &str) -> bool {
+        Self::take_policy(&mut lock(&self.inner), policy, why)
+    }
+
+    /// Take the accounts `gone` names off the whole screen now, without the config: its list still
+    /// has them, and until [`Self::settle`] takes them off it no [`Self::set_policy`] of that list
+    /// lets them back. True when no earlier removal waits for that: the caller sees to it.
+    pub fn take_off(&self, gone: impl Fn(i64) -> bool + Send + 'static, why: &str) -> bool {
         let mut inner = lock(&self.inner);
+        let first = inner.leaving.is_empty();
+        inner.leaving.push(Box::new(gone));
+        let policy = inner.policy.clone();
+        Self::take_policy(&mut inner, policy, why);
+        first
+    }
+
+    /// Take whoever [`Self::take_off`] named so far off `list`, the config's, held by the caller;
+    /// who they were. Whoever is put on it after this stays.
+    pub fn settle(&self, list: &mut BTreeSet<i64>) -> Vec<i64> {
+        let leaving = std::mem::take(&mut lock(&self.inner).leaving);
+        let mut accounts = Vec::new();
+        list.retain(|&id| {
+            let goes = leaving.iter().any(|gone| gone(id));
+            if goes {
+                accounts.push(id);
+            }
+            !goes
+        });
+        if !accounts.is_empty() {
+            tracing::info!(
+                removals = leaving.len(),
+                ?accounts,
+                "«Кто видит весь экран»: people taken off the list, which was held when they lost it"
+            );
+        }
+        accounts
+    }
+
+    fn take_policy(inner: &mut Inner, mut policy: GamePolicy, why: &str) -> bool {
+        let leaving = &inner.leaving;
+        policy
+            .whole_screen
+            .retain(|&id| !leaving.iter().any(|gone| gone(id)));
         if inner.policy.deciding() == policy.deciding() {
             inner.policy = policy;
             tracing::debug!(
@@ -463,8 +611,20 @@ impl GameAccess {
             }
         }
         inner.policy = policy;
-        Self::reevaluate(&mut inner, why);
+        Self::reevaluate(inner, why);
         true
+    }
+
+    /// Every decision here stopped until the guard goes: what waits for one shows itself.
+    #[cfg(test)]
+    pub fn frozen(&self) -> impl Drop + '_ {
+        lock(&self.inner)
+    }
+
+    /// The role the server's list, as last told here, gives the account; [`ViewerRole::Unknown`]: not
+    /// listed, or with no role.
+    pub fn listed_role(&self, telegram_user_id: i64) -> ViewerRole {
+        ViewerRole::of(&lock(&self.inner).bindings, telegram_user_id)
     }
 
     /// The server's list of bindings as it stands now (`why`: the message it came with), and every
@@ -515,7 +675,8 @@ impl GameAccess {
     }
 
     /// [`Self::open`], with a signed session's role from its key record (`pin`): the server's
-    /// roles ([`Self::set_roles`]) never move it (spec §3.4 step 10).
+    /// roles ([`Self::set_roles`]) never move it (spec §3.4 step 10), only what it is shown
+    /// ([`viewing_role`]).
     pub fn open_pinned(
         &self,
         session_id: &str,
@@ -531,20 +692,23 @@ impl GameAccess {
             );
             Self::take_roles(&mut inner, bindings, "a session's start");
         }
-        let role = pin.map_or_else(
-            || ViewerRole::of(&inner.bindings, telegram_user_id),
-            |p| p.role,
-        );
-        let decision = decide(inner.policy.game_only, inner.policy.for_guests, role);
+        let listed = ViewerRole::of(&inner.bindings, telegram_user_id);
+        let role = pin.map_or(listed, |p| p.role);
+        let viewing = viewing_role(pin.map(|p| p.role), listed);
+        let same_account = pin.is_none_or(|p| p.same_account);
+        let decision = decide(&inner.policy, telegram_user_id, viewing, same_account);
         let mode = inner.policy.mode(decision.applies);
         tracing::debug!(
             session = session_id,
             telegram_user_id,
             role = role.as_str(),
+            viewing = viewing.as_str(),
             pinned = pin.is_some(),
             owner_key = pin.is_some_and(|p| p.owner_key),
             game_only = inner.policy.game_only,
             for_guests = inner.policy.for_guests,
+            chosen = inner.policy.whole_screen.contains(&telegram_user_id),
+            same_account,
             applies = decision.applies,
             capture = %mode.describe(),
             "game access: decided at the session's start: {}",
@@ -557,10 +721,10 @@ impl GameAccess {
                 telegram_user_id,
                 role,
                 applies: decision.applies,
-                connected: false,
+                connected: None,
                 cell: cell.clone(),
                 role_cell: Arc::new(RoleCell::with_key(role, pin.is_some_and(|p| p.owner_key))),
-                pinned: pin.map(|p| p.role),
+                pinned: pin,
                 places: None,
             },
         );
@@ -576,9 +740,12 @@ impl GameAccess {
         cell
     }
 
-    /// Session `session_id` ended: not decided any more, nor counted for the game helper.
-    pub fn close(&self, session_id: &str) {
+    /// Session `session_id` ended: not decided any more, nor counted for the game helper. What it
+    /// says of the game it was on ([`game_end`]), for config.json's mark: the caller saves it.
+    pub fn close(&self, session_id: &str) -> Option<GameEnd> {
         let mut inner = lock(&self.inner);
+        // Before the session's launches end and the launchers' failures are forgotten.
+        let end = Self::ended(&inner, session_id, Instant::now());
         let removed = inner.sessions.remove(session_id);
         let live = inner.sessions.len();
         if let Some(table) = removed.as_ref().and_then(|e| e.places.as_ref()?.table()) {
@@ -588,7 +755,7 @@ impl GameAccess {
             if !inner
                 .sessions
                 .values()
-                .any(|e| e.connected && e.places.is_some())
+                .any(|e| e.connected.is_some() && e.places.is_some())
             {
                 table.rest_launchers("the last session served places ended");
             }
@@ -606,6 +773,43 @@ impl GameAccess {
                 "game access: an end for a session never decided (it failed before its capture)"
             ),
         }
+        end
+    }
+
+    /// [`game_end`] of the session, by the active place it was on: a slot of the list, in a session
+    /// that connected.
+    fn ended(inner: &Inner, session_id: &str, now: Instant) -> Option<GameEnd> {
+        let entry = inner.sessions.get(session_id)?;
+        let connected = entry.connected?;
+        let places = entry.places.as_ref()?;
+        let slot = places.active_slot()?;
+        let game = inner
+            .policy
+            .games
+            .iter()
+            .find(|g| g.slots.contains(&slot))?;
+        let left = places
+            .table()?
+            .left(&slot, &places.helper_launch()?.launches())?;
+        let launches = game.shown.launch || game.launcher.is_some();
+        let outcome = game_end(left, launches, connected, now);
+        tracing::debug!(
+            session = session_id,
+            filled = left.filled,
+            failed = left.failed,
+            vacant_ms = left
+                .vacant_since
+                .map(|at| now.saturating_duration_since(at).as_millis() as u64),
+            connected_ms = now.saturating_duration_since(connected).as_millis() as u64,
+            launches,
+            outcome = ?outcome,
+            "game access: what the ended session says of its place's game (none: the mark stays as \
+             it is)"
+        );
+        Some(GameEnd {
+            game: game.id.clone(),
+            outcome: outcome?,
+        })
     }
 
     /// The cell that holds `session_id`'s viewer role as decided here, kept current by every
@@ -625,7 +829,7 @@ impl GameAccess {
             .map(|e| e.applies)
     }
 
-    /// Session `session_id` connected — str0m's `Connected`, the viewer receiving: from now on the
+    /// Session `session_id` connected — str0m's `Connected` — and its capture is up: from now on the
     /// game helper may act for it, if game-only applies to it. Repeats change nothing. True the
     /// first time.
     pub fn connected(&self, session_id: &str) -> bool {
@@ -638,16 +842,17 @@ impl GameAccess {
             );
             return false;
         };
-        if std::mem::replace(&mut entry.connected, true) {
+        if entry.connected.is_some() {
             tracing::trace!(session = session_id, "game access: connected again");
             return false;
         }
+        entry.connected = Some(Instant::now());
         let applies = entry.applies;
         let role = entry.role;
         let game_only_connected = inner
             .sessions
             .values()
-            .filter(|e| e.applies && e.connected)
+            .filter(|e| e.applies && e.connected.is_some())
             .count();
         tracing::debug!(
             session = session_id,
@@ -670,9 +875,9 @@ impl GameAccess {
     ///
     /// The desktop app's game helper may act only while a live session has game-only applied: the
     /// owner's whole desktop never launches the game nor brings it back. And only once that session
-    /// has **connected** (str0m's `Connected`, the viewer receiving: [`Self::connected`]), not from
-    /// its request: counted from the request, two attempts of a guest that never connected let the
-    /// helper act for 0.6–1.8 s each, and it launched the game after they were gone.
+    /// has **connected** and its capture is up ([`Self::connected`]), not from its request: counted
+    /// from the request, two attempts of a guest that never connected let the helper act for
+    /// 0.6–1.8 s each, and it launched the game after they were gone.
     pub fn game_only_sessions(&self) -> Vec<String> {
         self.helper_sessions().game_only
     }
@@ -703,10 +908,10 @@ impl GameAccess {
             ..HelperSessions::default()
         };
         for (id, e) in &inner.sessions {
-            if e.connected {
+            if e.connected.is_some() {
                 seen.connected += 1;
             }
-            match (e.applies, e.connected) {
+            match (e.applies, e.connected.is_some()) {
                 (true, true) => seen.game_only.push(id.clone()),
                 (true, false) => seen.game_only_connecting.push(id.clone()),
                 (false, _) => {}
@@ -721,13 +926,13 @@ impl GameAccess {
         }) else {
             return seen;
         };
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         // Serialize the snapshots and queue update with close and replacement. Only in-memory
         // reads nest here: access, then places, then table. No capture or policy callback runs.
         let mut places: Vec<_> = inner
             .sessions
             .iter()
-            .filter(|(_, e)| e.connected)
+            .filter(|(_, e)| e.connected.is_some())
             .filter_map(|(id, e)| {
                 let (capable, slot, selected) = e.places.as_ref()?.helper_places(now);
                 Some((id, e.role.is_owner(), slot, capable, selected))
@@ -796,7 +1001,7 @@ impl GameAccess {
                 if inner.policy.games[game].launcher.is_some() {
                     return Err("the launcher rule: only the active place asks");
                 }
-                if launches.get(game) == Some(&GameLaunch::Failed) {
+                if matches!(launches.get(game), Some(GameLaunch::Failed(_))) {
                     return Err("game launch failed");
                 }
                 // «Закрыто» without «запустить»: nothing to wait for, also if the rule changes later.
@@ -844,19 +1049,24 @@ impl GameAccess {
         }
         let mut moved = 0usize;
         for (id, e) in sessions.iter_mut() {
-            // A signed session keeps its key record's role (spec §3.4 step 10).
-            let role = e
-                .pinned
-                .unwrap_or_else(|| ViewerRole::of(bindings, e.telegram_user_id));
-            let decision = decide(policy.game_only, policy.for_guests, role);
+            // A signed session keeps its key record's role (spec §3.4 step 10), but for what it is
+            // shown.
+            let listed = ViewerRole::of(bindings, e.telegram_user_id);
+            let role = e.pinned.map_or(listed, |p| p.role);
+            let viewing = viewing_role(e.pinned.map(|p| p.role), listed);
+            let same_account = e.pinned.is_none_or(|p| p.same_account);
+            let decision = decide(policy, e.telegram_user_id, viewing, same_account);
             tracing::debug!(
                 session = %id,
                 telegram_user_id = e.telegram_user_id,
                 role = role.as_str(),
                 was_role = e.role.as_str(),
+                viewing = viewing.as_str(),
                 pinned = e.pinned.is_some(),
                 game_only = policy.game_only,
                 for_guests = policy.for_guests,
+                chosen = policy.whole_screen.contains(&e.telegram_user_id),
+                same_account,
                 applies = decision.applies,
                 applied = e.applies,
                 cause,
@@ -877,7 +1087,7 @@ impl GameAccess {
             game_only_sessions = sessions.values().filter(|e| e.applies).count(),
             game_only_connected = sessions
                 .values()
-                .filter(|e| e.applies && e.connected)
+                .filter(|e| e.applies && e.connected.is_some())
                 .count(),
             "game access: every live session re-evaluated"
         );
@@ -908,8 +1118,10 @@ mod tests {
 
     fn policy(game_only: bool, for_guests: bool) -> GamePolicy {
         GamePolicy {
+            no_game: false,
             game_only,
             for_guests,
+            whole_screen: BTreeSet::new(),
             games: listed(binding()),
         }
     }
@@ -945,31 +1157,101 @@ mod tests {
         assert_eq!(ViewerRole::of(&[], 1), ViewerRole::Unknown);
     }
 
-    /// The decision matrix: «Только для гостей» on and off, for the owner, a guest, a guest on a PC
-    /// with no owner and a server without roles — and game-only off, where nothing applies.
-    #[test]
-    fn the_decision_follows_the_switch_and_the_role() {
-        use ViewerRole::{Guest, GuestNoOwner, Owner, Unknown};
-        let all = [Owner, Guest, GuestNoOwner, Unknown];
-        // «Только для гостей» off: everyone, exactly as before the switch existed.
-        for role in all {
-            assert!(decide(true, false, role).applies, "{role:?}");
+    /// [`policy`] with `accounts` chosen to see the whole screen.
+    fn choosing(game_only: bool, for_guests: bool, accounts: &[i64]) -> GamePolicy {
+        GamePolicy {
+            whole_screen: accounts.iter().copied().collect(),
+            ..policy(game_only, for_guests)
         }
-        // On: everyone but the owner; no role is the safe side.
-        assert!(!decide(true, true, Owner).applies);
-        assert!(decide(true, true, Guest).applies);
-        assert!(decide(true, true, GuestNoOwner).applies);
-        assert!(decide(true, true, Unknown).applies);
-        // Game-only off: nobody, whatever the other switch.
-        for role in all {
+    }
+
+    /// The whole decision table: both switches, every role, the account chosen or not.
+    #[test]
+    fn the_decision_follows_the_switches_the_list_and_the_role() {
+        use ViewerRole::{Guest, GuestNoOwner, Owner, Unknown};
+        for role in [Owner, Guest, GuestNoOwner, Unknown] {
             for for_guests in [false, true] {
-                assert!(!decide(false, for_guests, role).applies, "{role:?}");
+                for chosen in [false, true] {
+                    // Account 7 looks; another one's place on the list is nothing to it.
+                    let list: &[i64] = if chosen { &[7, 8] } else { &[8] };
+                    let case = format!("{role:?}, for_guests {for_guests}, chosen {chosen}");
+                    let off = decide(&choosing(false, for_guests, list), 7, role, true);
+                    assert!(!off.applies, "game-only off: {case}");
+                    let whole = match role {
+                        Unknown => false,
+                        Owner => chosen || for_guests,
+                        Guest | GuestNoOwner => chosen,
+                    };
+                    let on = decide(&choosing(true, for_guests, list), 7, role, true);
+                    assert_eq!(on.applies, !whole, "{case}: {}", on.why);
+                    // The server named another account: the list counts for nothing, the owner's
+                    // own switch as ever.
+                    let other = decide(&choosing(true, for_guests, list), 7, role, false);
+                    let whole = role == Owner && for_guests;
+                    assert_eq!(other.applies, !whole, "{case}: {}", other.why);
+                }
             }
         }
-        // Each decision says why, in words naming the case.
-        assert!(decide(true, true, Owner).why.contains("owner"));
-        assert!(decide(true, true, GuestNoOwner).why.contains("no owner"));
-        assert!(decide(true, true, Unknown).why.contains("older than roles"));
+    }
+
+    fn pin(role: ViewerRole) -> Option<Pin> {
+        Some(Pin {
+            role,
+            owner_key: role.is_owner(),
+            same_account: true,
+        })
+    }
+
+    /// A former owner with an owner key: while the server lists him as a guest he sees what a guest
+    /// does — at a session's start and mid-session — and the session's own role and key stay the
+    /// record's. With no binding for him the record stands.
+    #[test]
+    fn a_former_owners_key_shows_what_a_guest_sees() {
+        let access = GameAccess::new(policy(true, true));
+        let owned = [b(1, OWNER), b(2, GUEST)];
+        let passed_on = [b(1, GUEST), b(2, OWNER)];
+        let live = access.open_pinned("s1", 1, &owned, pin(ViewerRole::Owner));
+        assert_eq!(live.current().0, CaptureMode::Monitor);
+        access.set_roles(&passed_on, "owner_changed");
+        assert_eq!(live.current().0, game());
+        let later = access.open_pinned("s2", 1, &passed_on, pin(ViewerRole::Owner));
+        assert_eq!(later.current().0, game());
+        for id in ["s1", "s2"] {
+            let cell = access.role_cell(id).expect("live");
+            assert!(cell.get().is_owner() && cell.owner_key(), "{id}");
+        }
+        // Everyone a guest: a guest too.
+        access.set_roles(&[b(1, GUEST), b(2, GUEST)], "owner_changed");
+        assert_eq!(live.current().0, game());
+        // Chosen as any guest is.
+        access.set_policy(choosing(true, true, &[1]), "test: chosen");
+        assert_eq!(live.current().0, CaptureMode::Monitor);
+        access.set_policy(policy(true, true), "test: taken off");
+        // No binding, and none told yet: the record.
+        access.set_roles(&[b(2, OWNER)], "binding_removed");
+        assert_eq!(live.current().0, CaptureMode::Monitor);
+        let fresh = GameAccess::new(policy(true, true));
+        let cell = fresh.open_pinned("s", 1, &[], pin(ViewerRole::Owner));
+        assert_eq!(cell.current().0, CaptureMode::Monitor);
+    }
+
+    /// A guest whose device is trusted as a guest's, made the owner: the record is the lesser role,
+    /// so the owner's switch does not reach them; their place on the list does, and stays.
+    #[test]
+    fn a_guests_key_promoted_to_owner_goes_by_the_list_only() {
+        let promoted = [b(1, GUEST), b(2, OWNER)];
+        for (accounts, expected) in [(&[2][..], CaptureMode::Monitor), (&[], game())] {
+            let access = GameAccess::new(choosing(true, true, accounts));
+            let before = [b(1, OWNER), b(2, GUEST)];
+            let cell = access.open_pinned("s", 2, &before, pin(ViewerRole::Guest));
+            assert_eq!(cell.current().0, expected);
+            access.set_roles(&promoted, "owner_changed");
+            assert_eq!(cell.current().0, expected);
+            assert_eq!(
+                access.role_cell("s").expect("live").get(),
+                ViewerRole::Guest
+            );
+        }
     }
 
     /// The same matrix end to end: sessions opened with the server's list get the capture mode
@@ -1058,6 +1340,7 @@ mod tests {
         let other = GameBinding::new(r"C:\Other\game.exe", "Window");
         access.set_policy(
             GamePolicy {
+                no_game: false,
                 games: listed(other.clone()),
                 ..policy(true, true)
             },
@@ -1083,6 +1366,7 @@ mod tests {
     fn with_the_list_emptied_a_guest_gets_no_game_and_never_the_desktop() {
         let no_game = CaptureMode::GameWindow { binding: None };
         let emptied = |for_guests| GamePolicy {
+            no_game: false,
             games: Vec::new(),
             ..policy(true, for_guests)
         };
@@ -1124,6 +1408,10 @@ mod tests {
             (ViewerRole::Owner, ViewerRole::Guest)
         );
         assert!(owner.get().is_owner() && !guest.get().is_owner());
+        // Being chosen to see the whole screen makes a guest nothing else to the guard.
+        access.set_policy(choosing(true, false, &[2]), "test: chosen");
+        assert_eq!(access.applies("s-guest"), Some(false));
+        assert_eq!(guest.get(), ViewerRole::Guest);
         access.set_roles(&[b(1, GUEST), b(2, OWNER)], "owner_changed");
         assert_eq!(
             (owner.get(), guest.get()),
@@ -1195,6 +1483,42 @@ mod tests {
         assert_eq!(access.helper_sessions().live, 2);
         // Connected for a session not decided here: nothing.
         assert!(!access.connected("s-gone"));
+    }
+
+    /// The table of [`game_end`]: a window is good whatever else; under a rule that launches only
+    /// the PC's giving up counts; without one, a game gone all session or for [`CLOSED_FOR`].
+    #[test]
+    fn a_games_end_follows_its_rule_and_how_long_it_was_gone() {
+        const S: Duration = Duration::from_secs(1);
+        let start = Instant::now();
+        let (connected, now) = (start + 60 * S, start + 200 * S);
+        let slot = |filled, failed, vacant_since| LeftSlot {
+            filled,
+            failed,
+            vacant_since,
+        };
+        let failed = Some(GameOutcome::Marked(GameMarkKind::Failed));
+        let closed = Some(GameOutcome::Marked(GameMarkKind::Closed));
+        let end = |left, launches| game_end(left, launches, connected, now);
+        for launches in [false, true] {
+            assert_eq!(
+                end(slot(true, false, None), launches),
+                Some(GameOutcome::Good)
+            );
+            // Its process runs without a window: neither there nor gone.
+            assert_eq!(end(slot(false, false, None), launches), None);
+        }
+        assert_eq!(end(slot(false, true, Some(start)), true), failed);
+        assert_eq!(end(slot(false, false, Some(start)), true), None);
+        assert_eq!(end(slot(false, false, Some(connected)), false), closed);
+        assert_eq!(end(slot(false, false, Some(now - 30 * S)), false), closed);
+        assert_eq!(end(slot(false, false, Some(now - 29 * S)), false), None);
+        // A short session, closed before it: all of it.
+        let short = connected + 5 * S;
+        assert_eq!(
+            game_end(slot(false, false, Some(start)), false, connected, short),
+            closed
+        );
     }
 
     /// A server without roles: «Только для гостей» off changes nothing, on is the safe side —

@@ -1,11 +1,12 @@
 //! A guest does not drive AFKLink's own windows: a speed bump, not a boundary.
 //!
 //! The windows of this process are where access is given and taken: «Разрешить» and «Кто это?» in
-//! the request window, «Отвязать» and «Сделать владельцем» in «Доступ», «Только для гостей» in
-//! Settings, the tray menu's «Возобновить» and «Выход». A guest whose clicks reached them could let
-//! a second account of his own in, or switch off what limits him. So while a session's viewer is
-//! not the PC's owner as the server says (`crate::game_access::ViewerRole::is_owner`: a guest,
-//! everyone on a PC with no owner, an account with no role), its input stops short of them:
+//! the request window, «Отвязать» and «Сделать владельцем» in «Доступ», the switches of
+//! «Кто видит весь экран» in Settings, the tray menu's «Возобновить» and «Выход». A guest whose
+//! clicks reached them could let a second account of his own in, or switch off what limits him. So
+//! while a session's viewer is not the PC's owner as the server says
+//! (`crate::game_access::ViewerRole::is_owner`: a guest, everyone on a PC with no owner, an account
+//! with no role), its input stops short of them:
 //!
 //! - a key going down, text and a combo: not while the foreground window is one of ours;
 //! - a mouse button going down and the wheel: not onto a window of ours, judged at the pixel the
@@ -20,16 +21,31 @@
 //! - moves and releases always go: moving is how the pointer leaves our window, and a release keeps
 //!   nothing stuck.
 //!
+//! **Judged twice**: when the event comes ([`OwnWindowGuard::admit`]), and again by the injector at the
+//! instant it goes to the OS ([`OwnWindows::may_land`]), by the same rules. Between the two it may
+//! have waited behind other input while the pointer moved, a window came forward, the role changed
+//! or the question of the access reset opened. Where the pointer goes is the viewer's to choose, and so
+//! is any place predicted from his moves: at that instant the injector has let its last motion show
+//! and answers with the pixel the cursor is really on (and with the one an absolute move named, if
+//! the cursor never got there): either being ours is enough. The look at arrival still goes by the
+//! prediction, and so does the wheel's second one: it waits for nothing, and in our windows it can only
+//! scroll. A press or a wheel held back then is dropped alone, so the moves behind it still take the
+//! pointer away; for a key or text the injector drops the rest of its queue and releases what it
+//! holds. Lock order: the injector's own locks, then this guard's, which is never held over a read.
+//!
 //! When a stretch of held-back input begins, what this session holds is released (a key held down
 //! into our window would repeat there), and between events the session's watch ([`watch_task`])
 //! looks a few times a second whether one of our windows took the front, and releases then too.
-//! Only this session's own presses (`InputSession::release_own`): an owner's session alongside
-//! keeps what it holds.
+//! The stretch releases only this session's own presses (`InputSession::release_own`); the watch
+//! everything the injector holds, and with it the driver's whole queue: typed text and what waits
+//! behind it would go on into our window otherwise.
 //!
 //! **This does not stop a determined guest.** Windows has more ways into a window than these
 //! looks: an accessibility tool or another program of the guest's choosing that types or clicks for
-//! him, a window that sits over ours without taking the front, timing between a look and the input
-//! landing. It makes the obvious path (click «Разрешить», untick «Только для гостей») not work.
+//! him, a window that sits over ours without taking the front, one of ours coming up in the moment
+//! between the last look and Windows taking the input, a key held down through the driver, which
+//! Windows repeats by itself until the watch's next look. It makes the obvious path (click
+//! «Разрешить», let himself see the whole screen) not work.
 //! What protects the owner is that he is told: the new-guest notice in the bot and on this PC (the
 //! toast, the journal), so a second account let in this way is seen and removed.
 //!
@@ -56,7 +72,12 @@ use afklink_protocol::InputMessage;
 use crate::game_access::RoleCell;
 use crate::input_session::InputSession;
 use crate::sync::lock;
-use crate::traits::{InputInjector, WindowOwner, WindowTarget};
+use crate::traits::{InputInjector, LandingWindows, OwnWindows, WindowOwner, WindowTarget};
+
+/// How long the question of the access reset can stop every session's input. The page ends it at
+/// 120 s; this is for a page that died, or remote input would stay off until somebody at the PC
+/// closed the window.
+const QUESTION_LIMIT: Duration = Duration::from_secs(130);
 
 /// How often the watch looks at the foreground window between events: as often as game-only mode's
 /// focus watch (`crate::game_input::GAME_FOCUS_EVERY`), well inside a held key's first repeat
@@ -68,15 +89,22 @@ pub const OWN_WINDOW_EVERY: Duration = Duration::from_millis(100);
 /// stuck injection.
 const SLOW_READ: Duration = Duration::from_millis(250);
 
+/// Input held back at its last instant is said at most this often, the rest counted.
+const LATE_SAY_EVERY: Duration = Duration::from_secs(1);
+
 /// AFKLink's trust windows by their top-level `HWND` (0: not known): the pairing request window,
 /// and the main window while the pairing panel is open in it. The desktop app says which windows
 /// they are ([`Self::set_pair_request`], [`Self::set_main`]); the orchestrator says when the panel
-/// opens and closes ([`Self::set_panel_open`]). Atomics only: read for every judged event.
+/// opens and closes ([`Self::set_panel_open`]). Atomics, and a lock held for one read or write only:
+/// read for every judged event.
 #[derive(Debug, Default)]
 pub struct TrustWindows {
     pair_request: AtomicUsize,
     main: AtomicUsize,
     panel_open: AtomicBool,
+    /// The question of the access reset is open until then: no session's input goes anywhere
+    /// ([`Self::open_question`]). Open is `> Some(now)`: `None`, no question, is less than any time.
+    question_until: Mutex<Option<Instant>>,
 }
 
 impl TrustWindows {
@@ -129,6 +157,39 @@ impl TrustWindows {
                 }
             );
         }
+    }
+
+    /// The question of the access reset opens: until it closes no session's input goes anywhere but
+    /// its releases ([`OwnWindowGuard::admit`]), one signed by a confirmed owner key included. Not by
+    /// window: a move alone types through the on-screen keyboard's «hover over keys». For
+    /// [`QUESTION_LIMIT`] at most.
+    pub fn open_question(&self) {
+        *lock(&self.question_until) = Some(Instant::now() + QUESTION_LIMIT);
+        tracing::debug!("own windows: the access reset's question opens: no session's input goes");
+    }
+
+    /// Whether the open question stops `event`: everything but a release.
+    fn question_stops(&self, event: &InputMessage, now: Instant) -> bool {
+        let moves = matches!(event, InputMessage::Move { .. } | InputMessage::Rel { .. });
+        (moves || Kind::of(event).is_some()) && *lock(&self.question_until) > Some(now)
+    }
+
+    /// The question closed; whether it was open (one past its limit was not).
+    pub fn close_question(&self) -> bool {
+        let was = lock(&self.question_until).take() > Some(Instant::now());
+        tracing::debug!(was, "own windows: the access reset's question is closed");
+        was
+    }
+
+    #[cfg(test)]
+    pub(crate) fn question_is_open(&self) -> bool {
+        *lock(&self.question_until) > Some(Instant::now())
+    }
+
+    /// The question's limit passes now.
+    #[cfg(test)]
+    pub(crate) fn expire_question(&self) {
+        *lock(&self.question_until) = Some(Instant::now());
     }
 
     /// `hwnd` is a trust window now.
@@ -291,6 +352,9 @@ struct State {
     unreadable_said: bool,
     /// Mouse Keys as last read (`None`: not read yet, or unreadable), for the line at each change.
     mouse_keys: Option<bool>,
+    /// Held back at the last instant ([`OwnWindows::may_land`]) and not said yet; when it was said.
+    late: Counts,
+    late_said: Option<Instant>,
 }
 
 /// What becomes of one event ([`OwnWindowGuard::admit`]).
@@ -308,8 +372,9 @@ pub(crate) enum Admit {
 /// Logs: one `debug` line when a stretch of held-back input begins (what was held back and why,
 /// which of the rules) and one when it ends, with how long it lasted and the counts by kind; one
 /// when the guard starts or stops applying to the session (its viewer's role); one when one of our
-/// windows takes or leaves the front between events; one when Mouse Keys is seen on or off. Nothing
-/// per event: the session's `input` line counts `held_back`.
+/// windows takes or leaves the front between events; one when Mouse Keys is seen on or off; at most
+/// one a second for input held back at its last instant, by counts. Nothing per event: the session's
+/// `input` line counts `held_back` (at arrival only).
 pub(crate) struct OwnWindowGuard {
     /// This process: AFKLink's windows are the ones it owns.
     pid: u32,
@@ -341,17 +406,22 @@ impl OwnWindowGuard {
         }
     }
 
-    /// What the guard keeps the session from now, saying a change.
-    fn scope(&self, s: &mut State, now: Instant) -> Scope {
-        let role = self.role.get();
-        let owner_key = self.role.owner_key();
-        let scope = if !role.is_owner() {
+    /// What the viewer's role keeps the session from now.
+    fn role_scope(&self) -> Scope {
+        if !self.role.get().is_owner() {
             Scope::All
-        } else if owner_key {
+        } else if self.role.owner_key() {
             Scope::Nothing
         } else {
             Scope::Trust
-        };
+        }
+    }
+
+    /// [`Self::role_scope`], saying a change.
+    fn scope(&self, s: &mut State, now: Instant) -> Scope {
+        let role = self.role.get();
+        let owner_key = self.role.owner_key();
+        let scope = self.role_scope();
         if s.applies != Some(scope) {
             tracing::debug!(
                 session = %self.sid,
@@ -389,8 +459,12 @@ impl OwnWindowGuard {
         self.scope(s, now) != Scope::Nothing
     }
 
-    fn ours(&self, owner: Option<WindowOwner>, scope: Scope) -> Option<bool> {
-        owner.map(|o| o.pid == self.pid && (scope == Scope::All || self.trust.is_trust(o.hwnd)))
+    /// Whether one of `owners` is ours; `None`: none could be read.
+    fn ours(&self, owners: [Option<WindowOwner>; 2], scope: Scope) -> Option<bool> {
+        let ours = |o: WindowOwner| {
+            o.pid == self.pid && (scope == Scope::All || self.trust.is_trust(o.hwnd))
+        };
+        owners.into_iter().flatten().map(ours).reduce(|a, b| a || b)
     }
 
     /// Mouse Keys as the injector read it (`on`, by [`Self::lands`] without the state's lock), its
@@ -415,7 +489,8 @@ impl OwnWindowGuard {
     }
 
     /// Where an event of `kind` would land (the module's rules, in order), and Mouse Keys as read
-    /// for it (`None`: not read). Reads the window manager and the injector only — the state's lock
+    /// for it (`None`: not read). The rules for both looks: `windows` answers for the event's
+    /// arrival or for its last instant. Reads the window manager and the injector only — the state's lock
     /// is not held here: a read can wait (the input planner's lock for the press target), and
     /// whoever else wants the lock (the watch between events, the next event) must not wait with
     /// it.
@@ -423,22 +498,21 @@ impl OwnWindowGuard {
         &self,
         kind: Kind,
         scope: Scope,
-        injector: &dyn InputInjector,
+        windows: &mut dyn LandingWindows,
     ) -> (Lands, Option<Option<bool>>) {
         match kind {
             Kind::Key | Kind::Text | Kind::Combo => {
-                let front = self.ours(injector.window_owner(WindowTarget::Foreground), scope);
+                let front = self.ours(windows.owners(WindowTarget::Foreground), scope);
                 if front == Some(true) {
                     return (Lands::Ours(Why::OursInFront), None);
                 }
                 let mut mouse_keys = None;
                 if kind == Kind::Key {
-                    let on = injector.mouse_keys_on();
+                    let on = windows.mouse_keys_on();
                     mouse_keys = Some(on);
                     // Mouse Keys acts where the cursor is.
                     if on == Some(true)
-                        && self.ours(injector.window_owner(WindowTarget::UnderCursor), scope)
-                            == Some(true)
+                        && self.ours(windows.owners(WindowTarget::UnderCursor), scope) == Some(true)
                     {
                         return (Lands::Ours(Why::MouseKeysOverOurs), mouse_keys);
                     }
@@ -456,16 +530,15 @@ impl OwnWindowGuard {
                 } else {
                     WindowTarget::UnderCursor
                 };
-                let Some(under) = injector.window_owner(target) else {
-                    return (Lands::Unreadable(target), None);
-                };
-                if self.ours(Some(under), scope) == Some(true) {
-                    return (Lands::Ours(Why::OursUnderPress), None);
+                let under = windows.owners(target);
+                match self.ours(under, scope) {
+                    None => return (Lands::Unreadable(target), None),
+                    Some(true) => return (Lands::Ours(Why::OursUnderPress), None),
+                    Some(false) => {}
                 }
                 if kind == Kind::Press
-                    && under.no_activate
-                    && self.ours(injector.window_owner(WindowTarget::Foreground), scope)
-                        == Some(true)
+                    && under.into_iter().flatten().any(|o| o.no_activate)
+                    && self.ours(windows.owners(WindowTarget::Foreground), scope) == Some(true)
                 {
                     return (Lands::Ours(Why::NoActivateOverOurs), None);
                 }
@@ -486,6 +559,11 @@ impl OwnWindowGuard {
         injector: &dyn InputInjector,
         now: Instant,
     ) -> Admit {
+        // Under the access reset's question every session's input stops, whatever window it is for;
+        // what is held was let go when the question opened, so no stretch begins.
+        if self.trust.question_stops(event, now) {
+            return Admit::HoldBack { release: false };
+        }
         let scope = self.scope(&mut lock(&self.state), now);
         if scope == Scope::Nothing {
             return Admit::Pass;
@@ -498,7 +576,7 @@ impl OwnWindowGuard {
         // the runtime's timers and I/O. Only for the events that are judged (presses, keys, text).
         let read_at = Instant::now();
         let (mut lands, mut mouse_keys) =
-            crate::input_session::blocking(|| self.lands(kind, scope, injector));
+            crate::input_session::blocking(|| self.lands(kind, scope, &mut AtArrival(injector)));
         let read = read_at.elapsed();
         if read >= SLOW_READ {
             // A slow answer is an old one: the windows may have changed while it waited — one of
@@ -507,7 +585,9 @@ impl OwnWindowGuard {
             // do: a press is judged by the window under it). Still slow, the windows cannot be
             // known now: the guest's event is held back, without beginning a stretch.
             let again_at = Instant::now();
-            let fresh = crate::input_session::blocking(|| self.lands(kind, scope, injector));
+            let fresh = crate::input_session::blocking(|| {
+                self.lands(kind, scope, &mut AtArrival(injector))
+            });
             let again = again_at.elapsed();
             tracing::warn!(
                 session = %self.sid,
@@ -541,6 +621,9 @@ impl OwnWindowGuard {
         if !self.applies(&mut s, now) {
             return Admit::Pass;
         }
+        // Typed while no window of ours had the front: one that has it at the watch's next look came
+        // there since, even if it was in front at the last one, and what was typed is dropped.
+        s.in_front &= matches!(kind, Kind::Press | Kind::Wheel) || matches!(lands, Lands::Ours(_));
         match lands {
             Lands::Ours(why) => {
                 if let Some(stretch) = s.stretch.as_mut() {
@@ -603,7 +686,8 @@ impl OwnWindowGuard {
         if scope == Scope::Nothing {
             return false;
         }
-        let front = self.ours(injector.window_owner(WindowTarget::Foreground), scope) == Some(true);
+        let front = self.ours(AtArrival(injector).owners(WindowTarget::Foreground), scope);
+        let front = front == Some(true);
         let mut s = lock(&self.state);
         if !self.applies(&mut s, now) {
             return false;
@@ -629,6 +713,27 @@ impl OwnWindowGuard {
     pub(crate) fn finish(&self, now: Instant) {
         let mut s = lock(&self.state);
         self.end_stretch(&mut s, now, "the session ended");
+        if s.late.total() > 0 {
+            self.say_late(&mut s, "the session ended", now);
+        }
+    }
+
+    /// Input held back at its last instant, since the line before.
+    fn say_late(&self, s: &mut State, why: &str, now: Instant) {
+        let c = std::mem::take(&mut s.late);
+        s.late_said = Some(now);
+        // not-a-key-name: counts of input events
+        tracing::debug!(
+            session = %self.sid,
+            held_back = c.total(),
+            presses = c.presses,
+            wheel = c.wheel,
+            keys = c.keys,
+            text = c.text,
+            combos = c.combos,
+            "own windows: input let in earlier would now reach an AFKLink window: held back at the \
+             last instant ({why}; at most one line a second)"
+        );
     }
 
     fn end_stretch(&self, s: &mut State, now: Instant, why: &str) {
@@ -652,9 +757,75 @@ impl OwnWindowGuard {
     }
 }
 
+impl OwnWindows for OwnWindowGuard {
+    fn applies(&self) -> bool {
+        self.role_scope() != Scope::Nothing
+    }
+
+    fn may_land(&self, event: &InputMessage, windows: &mut dyn LandingWindows) -> bool {
+        let now = Instant::now();
+        if self.trust.question_stops(event, now) {
+            tracing::trace!(
+                session = %self.sid,
+                "own windows: the access reset's question is open: input that waited goes nowhere"
+            );
+            return false;
+        }
+        let Some(kind) = Kind::of(event) else {
+            return true;
+        };
+        let scope = self.scope(&mut lock(&self.state), now);
+        if scope == Scope::Nothing {
+            return true;
+        }
+        let (Lands::Ours(why), _) = self.lands(kind, scope, windows) else {
+            return true;
+        };
+        let mut s = lock(&self.state);
+        // The role may have changed while the windows were read.
+        if !self.applies(&mut s, now) {
+            return true;
+        }
+        s.late.add(kind);
+        let quiet = s
+            .late_said
+            .is_some_and(|at| now.saturating_duration_since(at) < LATE_SAY_EVERY);
+        if quiet {
+            tracing::trace!(
+                session = %self.sid,
+                kind = kind.as_str(),
+                why = why.code(),
+                "own windows: held back at the last instant"
+            );
+        } else {
+            self.say_late(&mut s, why.as_str(), now);
+        }
+        false
+    }
+}
+
+/// The windows at an event's arrival, by the injector's own answer: one a target.
+struct AtArrival<'a>(&'a dyn InputInjector);
+
+impl LandingWindows for AtArrival<'_> {
+    fn owners(&mut self, target: WindowTarget) -> [Option<WindowOwner>; 2] {
+        [self.0.window_owner(target), None]
+    }
+
+    fn mouse_keys_on(&mut self) -> Option<bool> {
+        self.0.mouse_keys_on()
+    }
+}
+
+/// The guard of a session with `role` over the windows of process `pid`, for the input crate's tests.
+#[cfg(feature = "test-support")]
+pub fn for_process(pid: u32, role: Arc<RoleCell>, trust: Arc<TrustWindows>) -> Arc<dyn OwnWindows> {
+    Arc::new(OwnWindowGuard::with_trust(pid, role, "test", trust))
+}
+
 /// The session's watch between events (see the module): every [`OWN_WINDOW_EVERY`] while it runs,
 /// whether one of our windows took the front of a guest's session — then what this session holds is
-/// released (its own only). Ends with the session, saying a stretch still open.
+/// released and the injector's queue dropped. Ends with the session, saying a stretch still open.
 pub(crate) async fn watch_task(
     guard: Arc<OwnWindowGuard>,
     input: Arc<InputSession>,
@@ -679,7 +850,10 @@ pub(crate) async fn watch_task(
         // second: the hand-off's cost is nothing.
         let took_front = crate::input_session::blocking(|| guard.watch(&*injector, Instant::now()));
         if took_front {
-            input.release_own("an AFKLink window took the front of a guest's session");
+            // Everything, not this session's own presses alone: with it the driver drops its queue
+            // (typed text, what waits behind it), which would otherwise go on into our window. One
+            // live session a PC is the product's rule.
+            input.release_all();
         }
     }
     crate::input_session::blocking(|| guard.finish(Instant::now()));
@@ -1137,7 +1311,7 @@ pub(crate) mod tests {
         assert!(!owner.held_back(&key(1)));
     }
 
-    /// The watch task stops with the session and releases this session's held key when our window
+    /// The watch task stops with the session and releases everything when our window
     /// takes the front.
     #[tokio::test]
     async fn the_watch_task_releases_and_stops_with_the_session() {
@@ -1157,18 +1331,17 @@ pub(crate) mod tests {
             desk.clone() as Arc<dyn InputInjector>,
             stop.clone(),
         ));
-        let injected = || desk.injected.lock().unwrap().len();
+        let released = || *desk.releases.lock().unwrap();
         tokio::time::sleep(OWN_WINDOW_EVERY * 2).await;
-        assert_eq!(injected(), 1, "only the key so far");
+        assert_eq!(released(), 0, "only the key so far");
         desk.place(Some(OURS), None);
         for _ in 0..50 {
-            if injected() > 1 {
+            if released() > 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(injected(), 2, "its key-up");
-        assert_eq!(*desk.releases.lock().unwrap(), 0);
+        assert_eq!(released(), 1, "everything let go, the queue with it");
         stop.store(true, Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -1444,7 +1617,7 @@ pub(crate) mod tests {
     const MAIN: usize = 0x100;
     const PAIR: usize = 0x200;
 
-    fn trust_guard(cell: RoleCell, trust: &Arc<TrustWindows>) -> OwnWindowGuard {
+    pub(crate) fn trust_guard(cell: RoleCell, trust: &Arc<TrustWindows>) -> OwnWindowGuard {
         OwnWindowGuard::with_trust(OURS, Arc::new(cell), "s1", Arc::clone(trust))
     }
 
@@ -1463,9 +1636,28 @@ pub(crate) mod tests {
         let guest = trust_guard(RoleCell::fixed_key(ViewerRole::Guest, false), &trust);
         let signed_owner = trust_guard(RoleCell::fixed_key(ViewerRole::Owner, true), &trust);
 
-        // The pairing request window: refused to the unsigned owner and to a guest.
+        // The pairing request window: refused to the unsigned owner and to a guest, whatever the
+        // input is.
         desk.place_ours(PAIR);
-        for e in [down(), key(1)] {
+        for e in [
+            down(),
+            key(1),
+            key_of("Enter", 1),
+            key_of("Space", 1),
+            InputMessage::Wheel {
+                dx: 0.0,
+                dy: 120.0,
+                mode: None,
+                game: None,
+            },
+            InputMessage::Text {
+                text: "\n".into(),
+                game: None,
+            },
+            InputMessage::Combo {
+                name: "alt_tab".into(),
+            },
+        ] {
             assert!(
                 matches!(unsigned_owner.admit(&e, &desk, now), Admit::HoldBack { .. }),
                 "unsigned owner {e:?}"
@@ -1508,5 +1700,370 @@ pub(crate) mod tests {
         // Another window altogether: everyone's goes.
         desk.place(Some(OTHER), Some(OTHER));
         assert_eq!(guest.admit(&down(), &desk, now), Admit::Pass);
+    }
+
+    /// The question of the access reset stops every session's input — the owner's from a confirmed
+    /// device too — whatever window is in front, one that cannot be read included, and moves and the
+    /// wheel as well; no window is asked and no stretch begins. Releases go. Closed, it is as before.
+    #[test]
+    fn the_reset_question_stops_every_sessions_input() {
+        let trust = Arc::new(TrustWindows::default());
+        assert!(!trust.close_question(), "it is not open");
+        trust.set_main(MAIN);
+        let desk = Desk::default();
+        let now = Instant::now();
+        let guard = |role, key| trust_guard(RoleCell::fixed_key(role, key), &trust);
+        let guest = guard(ViewerRole::Guest, false);
+        let unsigned = guard(ViewerRole::Owner, false);
+        let signed = guard(ViewerRole::Owner, true);
+        let text = InputMessage::Text {
+            text: "hi".into(),
+            game: None,
+        };
+        let combo = InputMessage::Combo {
+            name: "alt_tab".into(),
+        };
+        let wheel = InputMessage::Wheel {
+            dx: 0.0,
+            dy: 120.0,
+            mode: None,
+            game: None,
+        };
+        let rel = InputMessage::Rel {
+            dx: 1.0,
+            dy: 1.0,
+            s: Some(1),
+            x: None,
+            y: None,
+        };
+        let input = [
+            InputMessage::Move { x: 0.5, y: 0.5 },
+            rel,
+            wheel,
+            down(),
+            key(1),
+            text,
+            combo,
+        ];
+        let releases = [key(0), InputMessage::Up { b: 0 }, InputMessage::ReleaseAll];
+        for in_front in [Some(OURS), Some(OTHER), None] {
+            *desk.hwnd.lock().unwrap() = MAIN;
+            desk.place(in_front, in_front);
+            trust.open_question();
+            desk.asked.lock().unwrap().clear();
+            for guard in [&guest, &unsigned, &signed] {
+                for e in &input {
+                    let held = Admit::HoldBack { release: false };
+                    assert_eq!(guard.admit(e, &desk, now), held, "{in_front:?} {e:?}");
+                }
+                for e in &releases {
+                    assert_eq!(guard.admit(e, &desk, now), Admit::Pass, "{e:?}");
+                }
+                assert!(lock(&guard.state).stretch.is_none());
+            }
+            assert!(desk.asked.lock().unwrap().is_empty(), "no window asked");
+            assert!(trust.close_question());
+            for guard in [&guest, &unsigned, &signed] {
+                for e in &input {
+                    let moves = matches!(e, InputMessage::Move { .. } | InputMessage::Rel { .. });
+                    let goes = moves || in_front != Some(OURS) || !std::ptr::eq(guard, &guest);
+                    let went = guard.admit(e, &desk, now) == Admit::Pass;
+                    assert_eq!(went, goes, "{in_front:?} {e:?}");
+                }
+            }
+            lock(&guest.state).stretch = None;
+        }
+    }
+
+    /// The question nobody closed (its page died) holds input back up to its limit only;
+    /// past it a press finds no question. Opened again, it has its whole time again.
+    #[test]
+    fn the_reset_question_ends_by_itself_at_its_limit() {
+        let trust = Arc::new(TrustWindows::default());
+        let guest = trust_guard(RoleCell::fixed_key(ViewerRole::Guest, false), &trust);
+        let desk = Desk::default();
+        desk.place(Some(OTHER), Some(OTHER));
+        let limit = Duration::from_secs(130);
+        for _ in 0..2 {
+            let before = Instant::now();
+            trust.open_question();
+            let after = Instant::now();
+            for e in [InputMessage::Move { x: 0.5, y: 0.5 }, down(), key(1)] {
+                let admit = |now| guest.admit(&e, &desk, now);
+                let held = Admit::HoldBack { release: false };
+                assert_eq!(admit(after), held);
+                assert_eq!(admit(before + limit - Duration::from_millis(1)), held);
+                assert_eq!(admit(after + limit), Admit::Pass, "{e:?}");
+            }
+            trust.expire_question();
+            assert!(!trust.close_question(), "a press finds no question");
+        }
+        trust.open_question();
+        assert!(trust.close_question());
+    }
+
+    /// The windows at an event's last instant, by the test's word: whose has the front, whose is
+    /// under the cursor as it shows, and whose where a move takes it.
+    struct Now {
+        front: Option<WindowOwner>,
+        under: [Option<WindowOwner>; 2],
+        mouse_keys: bool,
+        reads: u32,
+    }
+
+    impl Now {
+        fn new(front: Option<WindowOwner>, under: [Option<WindowOwner>; 2]) -> Self {
+            Self {
+                front,
+                under,
+                mouse_keys: false,
+                reads: 0,
+            }
+        }
+    }
+
+    impl LandingWindows for Now {
+        fn owners(&mut self, target: WindowTarget) -> [Option<WindowOwner>; 2] {
+            self.reads += 1;
+            match target {
+                WindowTarget::Foreground => [self.front, None],
+                WindowTarget::UnderPress | WindowTarget::UnderCursor => self.under,
+            }
+        }
+        fn mouse_keys_on(&mut self) -> Option<bool> {
+            Some(self.mouse_keys)
+        }
+    }
+
+    fn window(pid: u32) -> Option<WindowOwner> {
+        Some(WindowOwner {
+            pid,
+            no_activate: false,
+            hwnd: MAIN,
+        })
+    }
+
+    fn a_wheel() -> InputMessage {
+        InputMessage::Wheel {
+            dx: 0.0,
+            dy: 120.0,
+            mode: None,
+            game: None,
+        }
+    }
+
+    /// At the last instant either pixel being ours is enough, for a press, the wheel and Mouse Keys;
+    /// keys go by the front; one pixel that cannot be read does not hide the other; nothing read,
+    /// it goes.
+    #[test]
+    fn at_the_last_instant_either_pixel_is_enough() {
+        let guest = OwnWindowGuard::for_process(OURS, role(ViewerRole::Guest), "s1");
+        let (other, ours) = (window(OTHER), window(OURS));
+        for (under, held) in [
+            ([other, None], false),
+            ([other, other], false),
+            ([ours, None], true),
+            ([ours, other], true),
+            ([other, ours], true),
+            ([None, ours], true),
+            ([None, other], false),
+            ([None, None], false),
+        ] {
+            for (event, mouse_keys) in [(down(), false), (a_wheel(), false), (key(1), true)] {
+                let mut now = Now::new(other, under);
+                now.mouse_keys = mouse_keys;
+                let lands = guest.may_land(&event, &mut now);
+                assert_eq!(lands, !held, "{under:?} {event:?}");
+                assert!(guest.may_land(&InputMessage::Up { b: 0 }, &mut now));
+                assert!(guest.may_land(&key(0), &mut now));
+            }
+        }
+        // The on-screen keyboard under either pixel, ours in front.
+        let keyboard = other.map(|o| WindowOwner {
+            no_activate: true,
+            ..o
+        });
+        for under in [[keyboard, None], [other, keyboard]] {
+            for (front, lands) in [(ours, false), (other, true)] {
+                let now = &mut Now::new(front, under);
+                assert_eq!(guest.may_land(&down(), now), lands, "{under:?}");
+            }
+        }
+    }
+
+    /// The last instant's scope, role and question are those of [`OwnWindowGuard::admit`], read
+    /// then; a confirmed owner's session reads no window.
+    #[test]
+    fn at_the_last_instant_the_role_the_trust_windows_and_the_question_are_read_afresh() {
+        let trust = Arc::new(TrustWindows::default());
+        trust.set_main(MAIN);
+        let cell = Arc::new(RoleCell::fixed_key(ViewerRole::Guest, false));
+        let guard = OwnWindowGuard::with_trust(OURS, cell.clone(), "s1", trust.clone());
+        let confirmed = trust_guard(RoleCell::fixed_key(ViewerRole::Owner, true), &trust);
+        let mut now = Now::new(window(OURS), [window(OURS), None]);
+        assert!(!guard.may_land(&down(), &mut now), "a guest");
+        cell.put(ViewerRole::Owner);
+        assert!(guard.may_land(&down(), &mut now), "the owner by now");
+        trust.set_panel_open(true);
+        for event in [down(), key(1), a_wheel()] {
+            assert!(!guard.may_land(&event, &mut now), "the panel: {event:?}");
+        }
+        now.reads = 0;
+        assert!(confirmed.may_land(&down(), &mut now) && confirmed.may_land(&key(1), &mut now));
+        assert_eq!(now.reads, 0, "no window read");
+        trust.open_question();
+        let mut now = Now::new(window(OTHER), [window(OTHER), None]);
+        for guard in [&guard, &confirmed] {
+            for event in [down(), key(1), InputMessage::Move { x: 0.5, y: 0.5 }] {
+                assert!(!guard.may_land(&event, &mut now), "{event:?}");
+            }
+            assert!(guard.may_land(&key(0), &mut now));
+        }
+        trust.close_question();
+        assert!(guard.may_land(&down(), &mut now));
+    }
+
+    /// A flood held back at its last instant is one line, and what it did not say comes at the end;
+    /// a stretch at arrival still begins with its release.
+    #[test]
+    fn what_is_held_back_at_the_last_instant_is_counted_not_said_one_by_one() {
+        let guest = OwnWindowGuard::for_process(OURS, role(ViewerRole::Guest), "s1");
+        let mut now = Now::new(window(OURS), [window(OURS), None]);
+        let begun = Instant::now();
+        for _ in 0..100 {
+            assert!(!guest.may_land(&down(), &mut now));
+        }
+        if begun.elapsed() < LATE_SAY_EVERY {
+            assert_eq!(lock(&guest.state).late.total(), 99, "the first was said");
+        }
+        let desk = Desk::default();
+        desk.place(Some(OURS), Some(OURS));
+        let begins = Admit::HoldBack { release: true };
+        assert_eq!(guest.admit(&key(1), &desk, Instant::now()), begins);
+        guest.finish(Instant::now());
+        assert_eq!(lock(&guest.state).late.total(), 0, "the rest at the end");
+    }
+
+    /// The session hands its guard to the injector with every event.
+    #[test]
+    fn the_injector_gets_the_sessions_guard() {
+        #[derive(Default)]
+        struct Asks(StdMutex<Vec<Option<bool>>>);
+        impl InputInjector for Asks {
+            fn inject(&self, _: &InputMessage) -> anyhow::Result<()> {
+                unreachable!("handed over with the guard")
+            }
+            fn inject_guarded(
+                &self,
+                event: &InputMessage,
+                _: &crate::traits::InputScope,
+                own: Option<Arc<dyn OwnWindows>>,
+            ) -> anyhow::Result<()> {
+                let mut now = Now::new(window(OURS), [None, None]);
+                let lands = own.map(|own| own.may_land(event, &mut now));
+                self.0.lock().unwrap().push(lands);
+                Ok(())
+            }
+            fn release_all(&self) {}
+        }
+        let asks = Arc::new(Asks::default());
+        for (who, lands) in [(ViewerRole::Guest, false), (ViewerRole::Owner, true)] {
+            let guard = Arc::new(OwnWindowGuard::for_process(OURS, role(who), "s1"));
+            let session = InputSession::new(asks.clone()).with_own_window_guard(guard);
+            session.inject(&key(1)).unwrap();
+            assert_eq!(asks.0.lock().unwrap().pop(), Some(Some(lands)));
+            session.release_own("test");
+            assert_eq!(asks.0.lock().unwrap().pop(), Some(Some(true)), "a release");
+        }
+        InputSession::new(asks.clone()).inject(&key(1)).unwrap();
+        assert_eq!(asks.0.lock().unwrap().pop(), Some(None), "no guard");
+    }
+
+    /// Our window goes and comes back between two looks of the watch: what was typed meanwhile, into
+    /// another window or one that cannot be read, may still wait in the injector's queue, so the
+    /// next look releases again. A click beside our window while it has the front does not.
+    #[test]
+    fn what_was_typed_between_two_looks_is_released_at_the_next() {
+        let desk = Desk::default();
+        let guard = OwnWindowGuard::for_process(OURS, role(ViewerRole::Guest), "s1");
+        let now = Instant::now();
+        desk.place(Some(OURS), Some(OURS));
+        assert!(guard.watch(&desk, now));
+        for away in [Some(OTHER), None] {
+            assert!(!guard.watch(&desk, now), "it is still there");
+            for e in [
+                key(1),
+                InputMessage::Text {
+                    text: "hi".into(),
+                    game: None,
+                },
+                InputMessage::Combo {
+                    name: "alt_tab".into(),
+                },
+            ] {
+                desk.place(away, away);
+                assert_eq!(guard.admit(&e, &desk, now), Admit::Pass);
+                desk.place(Some(OURS), Some(OURS));
+                assert!(guard.watch(&desk, now), "{away:?} {e:?}: released again");
+            }
+            desk.place(Some(OURS), Some(OTHER));
+            assert_eq!(guard.admit(&down(), &desk, now), Admit::Pass);
+            assert!(!guard.watch(&desk, now), "a click beside it");
+            assert_ne!(guard.admit(&key(1), &desk, now), Admit::Pass);
+            assert!(!guard.watch(&desk, now), "a key held back");
+            desk.place(Some(OURS), Some(OURS));
+        }
+    }
+
+    /// Our window comes to the front and goes at every tick of the watch, two hundred times: each
+    /// time everything is let go, a guest's keys are held back while it is there and go while it is
+    /// not, nothing stays noted as held, and the session never ends. With no window of ours in
+    /// front not one event is lost and nothing is released.
+    #[tokio::test(start_paused = true)]
+    async fn a_window_coming_and_going_every_tick_ends_and_loses_nothing() {
+        let desk = Arc::new(Desk::default());
+        desk.place(Some(OTHER), Some(OTHER));
+        let guest = role(ViewerRole::Guest);
+        let guard = Arc::new(OwnWindowGuard::for_process(OURS, guest, "s1"));
+        let input = InputSession::new(desk.clone()).with_own_window_guard(guard.clone());
+        let input = Arc::new(input);
+        let stop = Arc::new(AtomicBool::new(false));
+        let watch = watch_task(guard, input.clone(), desk.clone(), stop.clone());
+        let watch = tokio::spawn(watch);
+        let send = |e: InputMessage| {
+            let held = input.held_back(&e);
+            if !held {
+                assert!(input.inject(&e).expect("injected"), "the session goes on");
+            }
+            !held
+        };
+        let releases = || *desk.releases.lock().unwrap();
+        tokio::time::sleep(OWN_WINDOW_EVERY / 2).await;
+        // Elsewhere: everything goes.
+        for _ in 0..200 {
+            assert!(
+                send(key(1)) && send(down()) && send(InputMessage::Up { b: 0 }) && send(key(0))
+            );
+            tokio::time::sleep(OWN_WINDOW_EVERY).await;
+        }
+        assert_eq!(desk.injected.lock().unwrap().len(), 800, "not one lost");
+        assert_eq!(releases(), 0);
+        for n in 1..=200 {
+            assert!(send(key(1)) && send(down()), "round {n}: it goes");
+            desk.place(Some(OURS), Some(OURS));
+            tokio::time::sleep(OWN_WINDOW_EVERY).await;
+            assert_eq!(releases(), n, "round {n}: let go");
+            // Nothing is left for the session's own release.
+            let before = desk.injected.lock().unwrap().len();
+            assert!(!send(key(1)) && !send(down()), "round {n}: held back");
+            assert_eq!(desk.injected.lock().unwrap().len(), before, "round {n}");
+            desk.place(Some(OTHER), Some(OTHER));
+            tokio::time::sleep(OWN_WINDOW_EVERY).await;
+            assert!(input.is_active() && !watch.is_finished());
+        }
+        assert!(send(key(1)), "and it goes on");
+        stop.store(true, Ordering::SeqCst);
+        tokio::time::sleep(OWN_WINDOW_EVERY * 2).await;
+        assert!(watch.is_finished());
     }
 }

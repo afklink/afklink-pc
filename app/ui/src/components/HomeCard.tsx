@@ -1,5 +1,5 @@
 import type { TranslationKey } from "@afklink/i18n/pc";
-import { Check, ChevronRight } from "lucide-react";
+import { Check, ChevronRight, X } from "lucide-react";
 import { type ReactNode, type Ref, useCallback, useEffect, useRef, useState } from "react";
 
 import { useLanguage, useT } from "../i18n";
@@ -8,8 +8,10 @@ import { cn } from "../lib/utils";
 import {
   type DriverRow,
   type FakerInputStatus,
+  type GameNote,
   type GameRow,
   type GameWindowDto,
+  gameLine,
   getFakerInputStatus,
   type StatusDto,
   setGameOnly,
@@ -37,9 +39,8 @@ export type HomeRow = "driver" | "game" | "access" | "journal";
  *   «Показывать только игру»  the «Только игра» mode, named here by what its switch does (Settings
  *                         keeps the mode's name): «Выбрать игру» opens «Окно игры» (`WindowPicker`),
  *                         and the choice turns the mode on at once; with a game chosen, the switch —
- *                         at once, for every session, a live one too. Under it, while the game
- *                         helper is on and outdated, «Автозапуск игры: нужно обновление» and
- *                         «Обновить» (`HelperUpdateLine`);
+ *                         at once, for every session, a live one too. Under it, at
+ *                         most one line about launching the game (`GameNoteLine`);
  *   «Доступ»              how many people have access › the «Доступ» screen;
  *   «Журнал»              the newest entry › the «Журнал» screen.
  *
@@ -53,6 +54,7 @@ export function HomeCard({
   status,
   trusted = null,
   onOpen,
+  onOpenGame,
   onChanged,
   rowRef,
 }: {
@@ -64,6 +66,8 @@ export function HomeCard({
    */
   trusted?: TrustedDto | null;
   onOpen: (row: HomeRow) => void;
+  /** Opens the page of the game with this id (`GameNoteLine`); null: another press on its line. */
+  onOpenGame: (game: string | null) => Promise<void>;
   /** Re-read the status now, after an action, rather than at the next poll. */
   onChanged: () => void;
   /** Each row's own button, so the window can give it focus back on the way out of its screen. */
@@ -72,6 +76,8 @@ export function HomeCard({
   const t = useT();
   const { locale } = useLanguage();
   const home = status.home;
+  const note = home.game_note;
+  useNoteShown(note, home.zone === "card");
 
   const accessLine = trusted ? homeAccessLine(t, trusted) : null;
   return (
@@ -86,7 +92,17 @@ export function HomeCard({
         row={home.game}
         gameName={home.game_name}
         moreGames={home.places?.more_games ?? null}
-        helperUpdate={home.game_helper_update}
+        note={
+          note ? (
+            <GameNoteLine
+              // Another line, or another game's: nothing of the one before stays.
+              key={noteKey(note)}
+              note={note}
+              onChanged={onChanged}
+              onOpenGame={onOpenGame}
+            />
+          ) : undefined
+        }
         onOpen={() => onOpen("game")}
         onChanged={onChanged}
         buttonRef={(el) => rowRef("game", el)}
@@ -260,8 +276,8 @@ function DriverRowView({
  * «Только для гостей» (Settings only) leaves no mark here: the `on` row shows the game's name alone,
  * whether the mode is for everyone or for guests only.
  *
- * `helperUpdate` (`HomeDto.game_helper_update`): the game helper is on and outdated — the line under
- * the row (`HelperUpdateLine`), whatever the row shows; the row's switch and name stay.
+ * `note`: the line under the row (`GameNoteLine`), whatever the row shows; the row's switch and name
+ * stay.
  *
  * `moreGames` (`HomeDto.places`, list mode only; null without it): the row and its switch say «Показывать
  * только игры», and with games after the first the name's line is «{name} и ещё {n}» (`GamesMore`).
@@ -270,7 +286,7 @@ function GameRowView({
   row,
   gameName,
   moreGames,
-  helperUpdate,
+  note,
   onOpen,
   onChanged,
   buttonRef,
@@ -278,7 +294,7 @@ function GameRowView({
   row: GameRow;
   gameName: string | null;
   moreGames: number | null;
-  helperUpdate: boolean;
+  note: ReactNode;
   onOpen: () => void;
   onChanged: () => void;
   buttonRef: Ref<HTMLButtonElement>;
@@ -343,7 +359,7 @@ function GameRowView({
         danger={row === "no_game"}
         onOpen={onOpen}
         buttonRef={buttonRef}
-        note={helperUpdate ? <HelperUpdateLine onChanged={onChanged} /> : undefined}
+        note={note}
         control={
           choosing ? (
             <Button size="sm" onClick={() => setPicking(true)}>
@@ -382,34 +398,86 @@ export function GamesMore({ name, n }: { name: string; n: number }) {
   );
 }
 
-/** How the main view's «Обновить» last failed: «Файл не найден», or «Не удалось применить». */
+/** The line about a game: `HomeDto.game_note` but the helper's two. */
+type LaunchNote = Extract<GameNote, { game: string }>;
+
+/**
+ * The line under «Показывать только игру»: words that wrap (they are what to do: ui-rules §5), the
+ * compact `xs` button, and with `onDismiss` a cross. The row grows by the line; in a short window
+ * the hero gives up its air for it (`StatusHero`).
+ */
+function NoteLine({
+  text,
+  tone,
+  button,
+  onDismiss,
+}: {
+  text: string;
+  tone: string;
+  button: { label: string; onClick: () => void } | null;
+  onDismiss?: () => void;
+}) {
+  const t = useT();
+  const hide = t("app.homeGameLineHide");
+  return (
+    <div className="flex min-h-6 basis-full items-center justify-between gap-3">
+      <span className={cn("min-w-0 text-balance font-small text-hint", tone)} aria-live="polite">
+        {text}
+      </span>
+      {button === null ? null : (
+        // Above the row's cover. The button's press zone is 32 px tall under its 24 px look; the
+        // cross is 32 px and adds nothing to the line's height.
+        <span className="relative z-10 flex shrink-0 items-center gap-1">
+          <Button
+            size="xs"
+            className="relative after:absolute after:inset-x-0 after:-inset-y-1.5 after:content-['']"
+            onClick={button.onClick}
+          >
+            {button.label}
+          </Button>
+          {onDismiss ? (
+            <Button
+              variant="ghost"
+              size="icon"
+              className="-my-1 -mr-2"
+              aria-label={hide}
+              title={hide}
+              onClick={onDismiss}
+            >
+              <X aria-hidden="true" />
+            </Button>
+          ) : null}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** How the main view's «Обновить» or «Разрешить» last failed. */
 type UpdateError = "not_found" | "failed" | null;
 
 /**
- * After an update that went through, how long «Ждём Windows…» waits for the status to take the line
- * away before it gives the words and «Обновить» back. Rust decides the line before the command
- * answers (`update_due`), so the next status read, at once, takes it; this is only a floor against
- * a line that would otherwise wait for ever.
+ * After a change that went through, how long «ждём Windows…» waits for the status to take the line
+ * away before it gives the words and the button back. Rust decides the line before the command
+ * answers (`update_due`, `permission_due`), so the next status read, at once, takes it; this is only
+ * a floor against a line that would otherwise wait for ever.
  */
 const DONE_HOLD_MS = 5000;
 
 /**
- * «Автозапуск игры: нужно обновление» + «Обновить», under «Показывать только игру» while the game
- * helper is on and outdated (`HomeDto.game_helper_update`, decided in Rust). The same update as
- * Settings' «Нужно обновление» → «Обновить» (`updateGameHelper`: Windows' prompt, then the setup,
- * the installed launch exe kept); the line goes once Rust reads the new installation. Built like
- * Settings' status lines: 11 px amber words, the compact `xs` button, 24 px tall — quiet next to the
- * row's own controls. While the change runs — the prompt, the setup — the line is a muted «Ждём
- * Windows…» with no button, and it stays so after an update that went through, until the status
- * read again takes the line away (no flash of the amber words and «Обновить» in between; a status
- * that still asks after `DONE_HOLD_MS` gets them back). A failure is the red words Settings uses,
- * «Обновить» there to try again; declining the prompt leaves the line as it was. The words wrap rather than lose their end
- * (they are what to do: ui-rules §5): the Russian takes two lines in the 340 px window (about
- * 175 px beside the button there), one at 400. The row grows by the line (28 px, 36 wrapped): the
- * hero above moves up by half of it; in a short window the hero gives up its air for it
- * (`StatusHero`), so the 340×480 minimum does not scroll.
+ * The game helper asks for its update or its setup: both are `updateGameHelper`, behind Windows'
+ * prompt. While it runs, and after it went through until the status takes the line away
+ * (`DONE_HOLD_MS`), the line only says «ждём Windows…». Declined: the line as it was; failed: red.
  */
-function HelperUpdateLine({ onChanged }: { onChanged: () => void }) {
+function HelperNoteLine({
+  kind,
+  onPress,
+  onChanged,
+}: {
+  kind: "update" | "permission";
+  onPress: () => void;
+  onChanged: () => void;
+}) {
   const t = useT();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<UpdateError>(null);
@@ -421,36 +489,31 @@ function HelperUpdateLine({ onChanged }: { onChanged: () => void }) {
     [],
   );
 
-  useEffect(() => {
-    // biome-ignore lint/suspicious/noConsole: once per showing of the line (Rust logs why)
-    console.debug("[home] the game helper's update line shown under the game-only row");
-    return () => {
-      // biome-ignore lint/suspicious/noConsole: once per hiding of the line
-      console.debug("[home] the game helper's update line gone (updated, or no longer asked for)");
-    };
-  }, []);
-
-  const update = () => {
+  const run = () => {
     if (busy) return;
     // biome-ignore lint/suspicious/noConsole: the owner's press, once per press
-    console.info("[home] «Обновить» pressed by the game helper's update line");
+    console.info(`[home] the game helper's ${kind} line pressed`);
+    onPress();
     setBusy(true);
     setError(null);
+    if (kind === "permission") void sendLine(kind, "pressed", null);
     updateGameHelper().then(
       (next) => {
         const h = next.helper;
-        // Still asked for — declined, or the setup left it outdated: the line as it was.
-        const stillDue = h.enabled && h.mismatch === null && h.outdated;
+        // Still asked for — declined, or the setup left it as it was: the line as it was.
+        const stillDue =
+          h.enabled &&
+          (kind === "update" ? h.mismatch === null && h.outdated : h.mismatch !== null);
         // biome-ignore lint/suspicious/noConsole: once per press
         console.debug(
-          `[home] update_game_helper answered: ${stillDue ? "still outdated (declined, or not updated) — the line back" : "updated — «Ждём Windows…» until the status takes the line away"}`,
+          `[home] the helper's ${kind} answered: ${stillDue ? "still asked for (declined, or not done) — the line back" : "done — «ждём Windows…» until the status takes the line away"}`,
         );
         if (stillDue) {
           setBusy(false);
         } else {
           hold.current = setTimeout(() => {
             console.warn(
-              `[home] the update went through, but the status still shows its line after ${DONE_HOLD_MS} ms: the words and «Обновить» back`,
+              `[home] the helper's ${kind} went through, but the status still shows its line after ${DONE_HOLD_MS} ms: the words and the button back`,
             );
             setBusy(false);
           }, DONE_HOLD_MS);
@@ -458,7 +521,7 @@ function HelperUpdateLine({ onChanged }: { onChanged: () => void }) {
         onChanged();
       },
       (e: unknown) => {
-        console.warn(`[ipc] update_game_helper (main view) failed: ${String(e)}`);
+        console.warn(`[ipc] the helper's ${kind} (main view) failed: ${String(e)}`);
         setError(String(e) === "not_found" ? "not_found" : "failed");
         setBusy(false);
         onChanged();
@@ -466,32 +529,122 @@ function HelperUpdateLine({ onChanged }: { onChanged: () => void }) {
     );
   };
 
-  const text = busy
-    ? t("app.gameHelperWaiting")
+  const asks: TranslationKey =
+    kind === "update" ? "app.gameHelperUpdateHint" : "app.homeHelperPermission";
+  const text: TranslationKey = busy
+    ? "app.homeHelperWaiting"
     : error === "not_found"
-      ? t("app.gameHelperNotFound")
+      ? "app.homeHelperNotFound"
       : error === "failed"
-        ? t("app.gameHelperFailed")
-        : t("app.gameHelperUpdateHint");
-  const tone = busy ? "text-muted" : error !== null ? "text-danger" : "text-attention";
-
+        ? "app.homeHelperFailed"
+        : asks;
+  const label: TranslationKey =
+    kind === "update" ? "app.gameHelperUpdateInstall" : "app.gameHelperConfirm";
   return (
-    <div className="flex min-h-6 basis-full items-center justify-between gap-3">
-      <span className={cn("min-w-0 text-balance font-small text-hint", tone)} aria-live="polite">
-        {text}
-      </span>
-      {busy ? null : (
-        // Above the row's cover; its press zone 32 px tall (the window's floor with a mouse), the
-        // 24 px look of Settings' status lines kept: 6 px over and under it are the button's too.
-        <Button
-          size="xs"
-          className="relative z-10 shrink-0 after:absolute after:inset-x-0 after:-inset-y-1.5 after:content-['']"
-          onClick={update}
-        >
-          {t("app.gameHelperUpdateInstall")}
-        </Button>
-      )}
-    </div>
+    <NoteLine
+      text={t(text)}
+      tone={busy ? "text-muted" : error !== null ? "text-danger" : "text-attention"}
+      button={busy ? null : { label: t(label), onClick: run }}
+    />
+  );
+}
+
+/** Rust is told what became of the line; a failure costs the count or the cross, never the line. */
+function sendLine(...what: Parameters<typeof gameLine>): Promise<void> {
+  return gameLine(...what).catch((e: unknown) =>
+    console.warn(`[ipc] game_line(${what[0]}, ${what[1]}) failed: ${String(e)}`),
+  );
+}
+
+const LAUNCH_NOTE: Record<LaunchNote["kind"], { text: TranslationKey; tone: string }> = {
+  failed: { text: "app.gameHelperGaveUp", tone: "text-danger" },
+  closed: { text: "app.homeGameWasClosed", tone: "text-attention" },
+  offer: { text: "app.homeOfferAutoLaunch", tone: "text-muted" },
+};
+
+/**
+ * What a game's launch wants the owner to know: it did not start in a session, it was closed in one
+ * with nothing to launch it, or — just chosen — whether to launch it. «Автозапуск» opens the game's
+ * page (`onOpenGame`), the cross takes the line away for good. One press at a time.
+ */
+function LaunchNoteLine({
+  note,
+  onChanged,
+  onOpenGame,
+}: {
+  note: LaunchNote;
+  onChanged: () => void;
+  onOpenGame: (game: string | null) => Promise<void>;
+}) {
+  const t = useT();
+  const inFlight = useRef(false);
+  const act = (what: "pressed" | "dismissed") => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    // The page at once, not after the count: a move of the owner's since the press comes later.
+    void Promise.all([
+      sendLine(note.kind, what, note.game),
+      onOpenGame(what === "pressed" ? note.game : null),
+    ]).finally(() => {
+      inFlight.current = false;
+      onChanged();
+    });
+  };
+  return (
+    <NoteLine
+      text={t(LAUNCH_NOTE[note.kind].text)}
+      tone={LAUNCH_NOTE[note.kind].tone}
+      button={{ label: t("app.homeGameAutoLaunch"), onClick: () => act("pressed") }}
+      onDismiss={() => act("dismissed")}
+    />
+  );
+}
+
+const noteKey = (note: GameNote) => `${note.kind}:${"game" in note ? note.game : ""}`;
+
+/** The line last counted as shown, until it goes: the card comes and goes with the window's views. */
+let lastShown: string | null = null;
+
+/** Whether this is the first look at the line `key` (null: none) with the card in sight. */
+export function firstShowing(key: string | null, visible: boolean): boolean {
+  if (key !== lastShown) lastShown = null;
+  if (key === null || !visible || lastShown === key) return false;
+  lastShown = key;
+  return true;
+}
+
+/** Counts each showing of the line once: with the card the zone's phase, in a window on screen. */
+function useNoteShown(note: GameNote | null, visible: boolean) {
+  const key = note && noteKey(note);
+  const latest = useRef(note);
+  latest.current = note;
+  useEffect(() => {
+    const look = () => {
+      const now = latest.current;
+      if (!firstShowing(key, visible && document.visibilityState === "visible") || !now) return;
+      // biome-ignore lint/suspicious/noConsole: once per showing of the line (Rust logs why)
+      console.debug(`[home] the ${now.kind} line shown under the game-only row`);
+      if (now.kind !== "update") void sendLine(now.kind, "shown", "game" in now ? now.game : null);
+    };
+    look();
+    document.addEventListener("visibilitychange", look);
+    return () => document.removeEventListener("visibilitychange", look);
+  }, [key, visible]);
+}
+
+export function GameNoteLine({
+  note,
+  onChanged,
+  onOpenGame,
+}: {
+  note: GameNote;
+  onChanged: () => void;
+  onOpenGame: (game: string | null) => Promise<void>;
+}) {
+  return "game" in note ? (
+    <LaunchNoteLine note={note} onChanged={onChanged} onOpenGame={onOpenGame} />
+  ) : (
+    <HelperNoteLine kind={note.kind} onPress={() => void onOpenGame(null)} onChanged={onChanged} />
   );
 }
 

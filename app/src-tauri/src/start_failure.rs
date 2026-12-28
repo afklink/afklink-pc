@@ -1511,44 +1511,43 @@ mod tests {
             )
             .expect("prepared")
         };
+        let (primary, ru) = (
+            "https://api.afklink.app/api/agent/start-failure",
+            "https://api.ru.afklink.app/api/agent/start-failure",
+        );
+        let order = |entry: &afklink_core::entry::Entry| {
+            let routed = routed(prepared(), entry);
+            (
+                routed.url.to_string(),
+                routed.fallback.map(|url| url.to_string()),
+            )
+        };
+        let ru_first = (ru.to_string(), Some(primary.to_string()));
+        // No sign-in yet has said where this PC is.
         let entry = afklink_core::entry::Entry::in_memory(afklink_core::config::PROD_SERVER_URL);
-        let routed_now = routed(prepared(), &entry);
-        assert_eq!(
-            routed_now.url.as_str(),
-            "https://api.afklink.app/api/agent/start-failure"
-        );
-        assert_eq!(
-            routed_now.fallback.as_ref().map(Url::as_str),
-            Some("https://api.ru.afklink.app/api/agent/start-failure")
-        );
-        // A PC that remembers the RU entry (a record younger than the hold).
+        assert_eq!(order(&entry), ru_first);
+        // What a PC remembers: another country, Russia, and an older build's choice of the RU entry.
         let dir = std::env::temp_dir().join(format!("afklink-beacon-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("dir");
         let file = dir.join(afklink_core::entry::FILE_NAME);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("after 1970")
-            .as_millis();
-        std::fs::write(
-            &file,
-            format!(
-                r#"{{"v":1,"server_url":"{}","prefer":"ru","since_ms":{},"why":"test"}}"#,
-                afklink_core::config::PROD_SERVER_URL,
-                now_ms - 60_000
-            ),
-        )
-        .expect("write");
-        let remembering =
-            afklink_core::entry::Entry::open_at(file, afklink_core::config::PROD_SERVER_URL);
-        let routed_ru = routed(prepared(), &remembering);
+        let remembering = |fields: &str| {
+            std::fs::write(
+                &file,
+                format!(
+                    r#"{{"v":1,"server_url":"{}",{fields},"since_ms":1790000000000,"why":"test"}}"#,
+                    afklink_core::config::PROD_SERVER_URL,
+                ),
+            )
+            .expect("write");
+            let url = afklink_core::config::PROD_SERVER_URL;
+            order(&afklink_core::entry::Entry::open_at(file.clone(), url))
+        };
         assert_eq!(
-            routed_ru.url.as_str(),
-            "https://api.ru.afklink.app/api/agent/start-failure"
+            remembering(r#""home":"other","prefer":"primary""#),
+            (primary.to_string(), Some(ru.to_string()))
         );
-        assert_eq!(
-            routed_ru.fallback.as_ref().map(Url::as_str),
-            Some("https://api.afklink.app/api/agent/start-failure")
-        );
+        assert_eq!(remembering(r#""home":"ru","prefer":"ru""#), ru_first);
+        assert_eq!(remembering(r#""prefer":"ru""#), ru_first);
         let _ = std::fs::remove_dir_all(&dir);
         // A development server: no other way.
         let dev = prepare(

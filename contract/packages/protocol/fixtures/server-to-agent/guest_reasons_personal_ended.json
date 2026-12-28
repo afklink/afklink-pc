@@ -1,0 +1,9 @@
+{
+  "type": "guest_reasons",
+  "telegram_user_id": 67890,
+  "personal": false,
+  "parties": [
+    "Rk9vZEJ1ZGR5UGFydHkxMg"
+  ],
+  "personal_ended": true
+}

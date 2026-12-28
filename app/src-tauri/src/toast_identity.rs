@@ -25,10 +25,11 @@
 //!   lists it with a placeholder and does not say it is needed, the Windows App SDK's own
 //!   registration of unpackaged apps (`RegisterAssets`, `AppNotificationUtility.cpp`) does not write
 //!   it, and our icon draws its own dark rounded plate — a colour would only fill its corners.
-//! - `CustomActivator`, `REG_SZ`: the CLSID of a COM class Windows starts when a toast is clicked
-//!   (step 2, `INotificationActivationCallback`). Not written: these toasts carry no action for the
-//!   app, so there is nothing to activate, and a CLSID with no COM server behind it is worse than
-//!   none.
+//! - `CustomActivator`, `REG_SZ`: the CLSID of the COM class Windows tells of a press on a toast
+//!   (step 2, `INotificationActivationCallback`). Written exactly when this process has registered
+//!   that class and the shell can reach it — Windows 10, not elevated — and removed otherwise: with
+//!   it, Windows 10 reports a press in Action Center too; with no class behind it, Windows reports
+//!   no press at all (`toast_activator`, which decides).
 //!
 //! The page puts the key under `HKEY_LOCAL_MACHINE`, which takes an administrator; it is written
 //! under `HKEY_CURRENT_USER` — the per-user half of the same `Software\Classes` view, which is also
@@ -48,6 +49,10 @@
 
 use std::path::{Path, PathBuf};
 
+use tauri::{AppHandle, Runtime};
+
+use crate::toast_activator::CLSID_TEXT;
+
 /// The icon Windows draws on our toasts: the app icon at 256×256 (9 KB), large enough for every
 /// place the notification platform draws it at any display scale; Windows scales it down.
 static ICON_PNG: &[u8] = include_bytes!("../icons/256x256.png");
@@ -59,9 +64,10 @@ const ICON_FILE: &str = "notification.png";
 /// The key's parent under `HKEY_CURRENT_USER`.
 const AUMID_ROOT: &str = r"Software\Classes\AppUserModelId";
 
-/// The two values written.
+/// The values written.
 const DISPLAY_NAME: &str = "DisplayName";
 const ICON_URI: &str = "IconUri";
+const CUSTOM_ACTIVATOR: &str = "CustomActivator";
 
 /// What notify-rust sends as when no app id is set: `tauri-winrt-notification`'s
 /// `Toast::POWERSHELL_APP_ID`, for the log.
@@ -146,55 +152,73 @@ impl Stored {
         }
     }
 
-    /// Exactly `text`, as `REG_EXPAND_SZ` — the type Microsoft's page gives both values.
-    fn is(&self, text: &str) -> bool {
-        matches!(self, Self::Text { text: t, expand: true } if t == text)
+    /// `text` as `REG_EXPAND_SZ`: the type Microsoft's page gives the name and the icon.
+    fn expand_sz(text: &str) -> Self {
+        Self::Text {
+            text: text.to_string(),
+            expand: true,
+        }
+    }
+
+    /// `text` as `REG_SZ`: the type it gives the activator.
+    fn sz(text: &str) -> Self {
+        Self::Text {
+            text: text.to_string(),
+            expand: false,
+        }
     }
 }
 
-/// The key's two values as they are now. Both [`Stored::Absent`] when there is no key.
+/// The key's values as they are now. All [`Stored::Absent`] when there is no key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Current {
     pub(crate) display_name: Stored,
     pub(crate) icon_uri: Stored,
+    pub(crate) custom_activator: Stored,
 }
 
 /// What they should be. `icon_uri` is `None` when the icon is not on disk: `IconUri` is then left
-/// as it is — a toast without our icon still has our name.
+/// as it is — a toast without our icon still has our name. `activator`: the class is registered and
+/// within the shell's reach; without that `CustomActivator` must not be there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Wanted {
     pub(crate) display_name: String,
     pub(crate) icon_uri: Option<String>,
+    pub(crate) activator: bool,
 }
 
-/// One value to (re)write as `REG_EXPAND_SZ`, and what it held.
+/// One value to change: what it holds and what it should. [`Stored::Absent`] as `new` removes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Write {
     pub(crate) name: &'static str,
     pub(crate) old: Stored,
-    pub(crate) new: String,
+    pub(crate) new: Stored,
 }
 
-/// The values to write: each one whose text differs, whose type is not `REG_EXPAND_SZ`, or that is
-/// missing or unreadable. Empty when the registration is already right.
+/// The values to change: each one whose text or type differs, or that is missing, unreadable or not
+/// wanted. Empty when the registration is already right.
 pub(crate) fn plan(current: &Current, wanted: &Wanted) -> Vec<Write> {
     let mut writes = Vec::new();
-    if !current.display_name.is(&wanted.display_name) {
-        writes.push(Write {
-            name: DISPLAY_NAME,
-            old: current.display_name.clone(),
-            new: wanted.display_name.clone(),
-        });
-    }
-    if let Some(icon_uri) = &wanted.icon_uri {
-        if !current.icon_uri.is(icon_uri) {
-            writes.push(Write {
-                name: ICON_URI,
-                old: current.icon_uri.clone(),
-                new: icon_uri.clone(),
-            });
+    let mut compare = |name, old: &Stored, new: Stored| {
+        if *old != new {
+            let old = old.clone();
+            writes.push(Write { name, old, new });
         }
+    };
+    compare(
+        DISPLAY_NAME,
+        &current.display_name,
+        Stored::expand_sz(&wanted.display_name),
+    );
+    if let Some(icon_uri) = &wanted.icon_uri {
+        compare(ICON_URI, &current.icon_uri, Stored::expand_sz(icon_uri));
     }
+    let activator = if wanted.activator {
+        Stored::sz(CLSID_TEXT)
+    } else {
+        Stored::Absent
+    };
+    compare(CUSTOM_ACTIVATOR, &current.custom_activator, activator);
     writes
 }
 
@@ -234,9 +258,14 @@ pub(crate) fn ensure_icon(dir: &Path, bytes: &[u8]) -> Result<(PathBuf, IconOutc
 }
 
 /// At every start, before the first toast: say whose name toasts go out under, and register `aumid`
-/// (`tauri.conf.json`'s `identifier`) with `product_name` as its display name. Never fails the
-/// start; every failure is a warning.
-pub(crate) fn register_at_startup(aumid: &str, product_name: Option<&str>) {
+/// (`tauri.conf.json`'s `identifier`) with `product_name` as its display name, and with the
+/// notification activator where there is one (`toast_activator`). On the main thread, which the
+/// activator needs. Never fails the start; every failure is a warning.
+pub(crate) fn register_at_startup<R: Runtime>(
+    app: &AppHandle<R>,
+    aumid: &str,
+    product_name: Option<&str>,
+) {
     #[cfg(windows)]
     {
         log_sender(aumid);
@@ -247,14 +276,22 @@ pub(crate) fn register_at_startup(aumid: &str, product_name: Option<&str>) {
             );
             aumid
         });
-        register(aumid, display_name);
+        // The class first: the key may name it only once it is there.
+        let app = app.clone();
+        let activator = crate::toast_activator::turn_on(move || {
+            crate::toast::pressed(&app, "(any, by the activator)")
+        });
+        register(aumid, display_name, activator);
     }
     #[cfg(not(windows))]
-    tracing::debug!(
-        aumid,
-        ?product_name,
-        "toast registration: Windows only; nothing to do"
-    );
+    {
+        let _ = app;
+        tracing::debug!(
+            aumid,
+            ?product_name,
+            "toast registration: Windows only; nothing to do"
+        );
+    }
 }
 
 /// The `debug` line saying which way the plugin's rule goes for this exe, and why.
@@ -288,7 +325,7 @@ fn log_sender(aumid: &str) {
 
 /// The icon on disk, then the key ([`plan`], then write what differs).
 #[cfg(windows)]
-fn register(aumid: &str, display_name: &str) {
+fn register(aumid: &str, display_name: &str, activator: bool) {
     if let Err(e) = check_aumid(aumid) {
         tracing::warn!("toast registration skipped: {e}; toasts may not be shown");
         return;
@@ -297,6 +334,7 @@ fn register(aumid: &str, display_name: &str) {
     let wanted = Wanted {
         display_name: display_name.to_string(),
         icon_uri: place_icon(),
+        activator,
     };
     let current = registry::read(&key).unwrap_or_else(|e| {
         // not-a-key-name: a registry key path
@@ -307,6 +345,8 @@ fn register(aumid: &str, display_name: &str) {
         Current {
             display_name: Stored::Absent,
             icon_uri: Stored::Absent,
+            // Not «absent»: one left there and not wanted is still to be removed.
+            custom_activator: Stored::Other("not read".to_string()),
         }
     });
     let writes = plan(&current, &wanted);
@@ -315,8 +355,10 @@ fn register(aumid: &str, display_name: &str) {
         key = %format!(r"HKCU\{key}"),
         display_name = %current.display_name.describe(),
         icon_uri = %current.icon_uri.describe(),
+        custom_activator = %current.custom_activator.describe(),
         wanted_display_name = %wanted.display_name,
         wanted_icon_uri = wanted.icon_uri.as_deref().unwrap_or("- (left as it is)"),
+        wanted_activator = wanted.activator,
         writes = writes.len(),
         "toast registration: checked"
     );
@@ -328,10 +370,7 @@ fn register(aumid: &str, display_name: &str) {
         );
     }
     if writes.is_empty() {
-        tracing::debug!(
-            aumid,
-            "toast registration: already registered (DisplayName, IconUri); nothing written"
-        );
+        tracing::debug!(aumid, "toast registration: already right; nothing written");
         return;
     }
     let reg = match registry::open_for_write(&key) {
@@ -341,19 +380,19 @@ fn register(aumid: &str, display_name: &str) {
             tracing::warn!(
                 key = %format!(r"HKCU\{key}"),
                 "toast registration not written: key not opened ({e}); toasts may show without \
-                 AFKLink's name or icon, or not at all"
+                 AFKLink's name or icon, or not at all, and a press on one may not open the window"
             );
             return;
         }
     };
     for w in &writes {
-        match registry::set_expand_sz(&reg, w.name, &w.new) {
+        match registry::set(&reg, w.name, &w.new) {
             // not-a-key-name: a registry key path
             Ok(()) => tracing::info!(
                 key = %format!(r"HKCU\{key}"),
                 value = w.name,
                 old = %w.old.describe(),
-                new = %w.new,
+                new = %w.new.describe(),
                 "toast registration written"
             ),
             // not-a-key-name: a registry key path
@@ -361,9 +400,9 @@ fn register(aumid: &str, display_name: &str) {
                 key = %format!(r"HKCU\{key}"),
                 value = w.name,
                 old = %w.old.describe(),
-                new = %w.new,
+                new = %w.new.describe(),
                 "toast registration not written ({e}); toasts may show without AFKLink's name or \
-                 icon, or not at all"
+                 icon, or not at all, and a press on one may not open the window"
             ),
         }
     }
@@ -420,9 +459,9 @@ mod registry {
     use winreg::types::{FromRegValue, ToRegValue};
     use winreg::RegKey;
 
-    use super::{Current, Stored, DISPLAY_NAME, ICON_URI};
+    use super::{Current, Stored, CUSTOM_ACTIVATOR, DISPLAY_NAME, ICON_URI};
 
-    /// Both values; both absent when there is no key.
+    /// All values; all absent when there is no key.
     pub(super) fn read(key: &str) -> std::io::Result<Current> {
         let reg = match RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(key, KEY_READ) {
             Ok(reg) => reg,
@@ -430,6 +469,7 @@ mod registry {
                 return Ok(Current {
                     display_name: Stored::Absent,
                     icon_uri: Stored::Absent,
+                    custom_activator: Stored::Absent,
                 })
             }
             Err(e) => return Err(e),
@@ -437,6 +477,7 @@ mod registry {
         Ok(Current {
             display_name: value(&reg, DISPLAY_NAME),
             icon_uri: value(&reg, ICON_URI),
+            custom_activator: value(&reg, CUSTOM_ACTIVATOR),
         })
     }
 
@@ -465,11 +506,23 @@ mod registry {
         Ok(reg)
     }
 
-    /// `name` = `text` as `REG_EXPAND_SZ` (UTF-16, NUL-terminated, as winreg encodes a string).
-    pub(super) fn set_expand_sz(reg: &RegKey, name: &str, text: &str) -> std::io::Result<()> {
-        let mut raw = text.to_reg_value();
-        raw.vtype = RegType::REG_EXPAND_SZ;
-        reg.set_raw_value(name, &raw)
+    /// Bring `name` to `new`: a string of its type (UTF-16, NUL-terminated, as winreg encodes one),
+    /// or no value.
+    pub(super) fn set(reg: &RegKey, name: &str, new: &Stored) -> std::io::Result<()> {
+        match new {
+            Stored::Text { text, expand } => {
+                let mut raw = text.to_reg_value();
+                if *expand {
+                    raw.vtype = RegType::REG_EXPAND_SZ;
+                }
+                reg.set_raw_value(name, &raw)
+            }
+            Stored::Absent => match reg.delete_value(name) {
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                done => done,
+            },
+            Stored::Other(why) => Err(std::io::Error::other(format!("not a value: {why}"))),
+        }
     }
 }
 
@@ -481,16 +534,14 @@ mod tests {
     const ICON: &str = r"C:\Users\Иван Петров\AppData\Roaming\AFKLink\icons\notification.png";
 
     fn expand(text: &str) -> Stored {
-        Stored::Text {
-            text: text.to_string(),
-            expand: true,
-        }
+        Stored::expand_sz(text)
     }
 
     fn wanted() -> Wanted {
         Wanted {
             display_name: "AFKLink".to_string(),
             icon_uri: Some(ICON.to_string()),
+            activator: false,
         }
     }
 
@@ -499,6 +550,7 @@ mod tests {
         let current = Current {
             display_name: expand("AFKLink"),
             icon_uri: expand(ICON),
+            custom_activator: Stored::Absent,
         };
         assert_eq!(plan(&current, &wanted()), vec![]);
     }
@@ -508,6 +560,7 @@ mod tests {
         let current = Current {
             display_name: Stored::Absent,
             icon_uri: Stored::Absent,
+            custom_activator: Stored::Absent,
         };
         assert_eq!(
             plan(&current, &wanted()),
@@ -515,12 +568,12 @@ mod tests {
                 Write {
                     name: "DisplayName",
                     old: Stored::Absent,
-                    new: "AFKLink".to_string(),
+                    new: expand("AFKLink"),
                 },
                 Write {
                     name: "IconUri",
                     old: Stored::Absent,
-                    new: ICON.to_string(),
+                    new: expand(ICON),
                 },
             ]
         );
@@ -533,19 +586,21 @@ mod tests {
         let current = Current {
             display_name: expand("AFKLink"),
             icon_uri: old_icon.clone(),
+            custom_activator: Stored::Absent,
         };
         assert_eq!(
             plan(&current, &wanted()),
             vec![Write {
                 name: "IconUri",
                 old: old_icon,
-                new: ICON.to_string(),
+                new: expand(ICON),
             }]
         );
         // A renamed product.
         let current = Current {
             display_name: expand("Remoter"),
             icon_uri: expand(ICON),
+            custom_activator: Stored::Absent,
         };
         let writes = plan(&current, &wanted());
         assert_eq!(writes.len(), 1);
@@ -563,6 +618,7 @@ mod tests {
         let current = Current {
             display_name: sz.clone(),
             icon_uri: Stored::Other("type REG_DWORD".to_string()),
+            custom_activator: Stored::Absent,
         };
         let writes = plan(&current, &wanted());
         assert_eq!(
@@ -577,6 +633,7 @@ mod tests {
         let current = Current {
             display_name: expand("afklink"),
             icon_uri: expand(&ICON.to_uppercase()),
+            custom_activator: Stored::Absent,
         };
         assert_eq!(plan(&current, &wanted()).len(), 2);
     }
@@ -587,6 +644,7 @@ mod tests {
         let current = Current {
             display_name: expand("AFKLink"),
             icon_uri: old_icon,
+            custom_activator: Stored::Absent,
         };
         let no_icon = Wanted {
             icon_uri: None,
@@ -596,12 +654,91 @@ mod tests {
         let current = Current {
             display_name: Stored::Absent,
             icon_uri: Stored::Absent,
+            custom_activator: Stored::Absent,
         };
         let writes = plan(&current, &no_icon);
         assert_eq!(
             writes.iter().map(|w| w.name).collect::<Vec<_>>(),
             ["DisplayName"]
         );
+    }
+
+    /// The changes when the name and the icon are right and `CustomActivator` holds `stored`.
+    fn activator_writes(stored: Stored, activator: bool) -> Vec<Write> {
+        let current = Current {
+            display_name: expand("AFKLink"),
+            icon_uri: expand(ICON),
+            custom_activator: stored,
+        };
+        plan(
+            &current,
+            &Wanted {
+                activator,
+                ..wanted()
+            },
+        )
+    }
+
+    #[test]
+    fn the_activator_is_written_unless_it_is_already_right() {
+        assert_eq!(activator_writes(Stored::sz(CLSID_TEXT), true), vec![]);
+        for old in [
+            Stored::Absent,
+            Stored::sz("{00000000-0000-0000-0000-000000000000}"),
+            Stored::expand_sz(CLSID_TEXT),
+            Stored::Other("type REG_DWORD".to_string()),
+        ] {
+            assert_eq!(
+                activator_writes(old.clone(), true),
+                vec![Write {
+                    name: "CustomActivator",
+                    old,
+                    new: Stored::sz(CLSID_TEXT),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn an_activator_out_of_reach_is_removed_and_only_if_there() {
+        assert_eq!(activator_writes(Stored::Absent, false), vec![]);
+        for old in [
+            Stored::sz(CLSID_TEXT),
+            Stored::sz("{00000000-0000-0000-0000-000000000000}"),
+            Stored::Other("not read".to_string()),
+        ] {
+            assert_eq!(
+                activator_writes(old.clone(), false),
+                vec![Write {
+                    name: "CustomActivator",
+                    old,
+                    new: Stored::Absent,
+                }]
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_registry_takes_each_value_and_gives_up_the_activator() {
+        let key = format!(r"Software\AFKLink-test-{}", uuid::Uuid::new_v4());
+        let reg = registry::open_for_write(&key).unwrap();
+        let with = Wanted {
+            activator: true,
+            ..wanted()
+        };
+        for wanted in [with, wanted()] {
+            for w in plan(&registry::read(&key).unwrap(), &wanted) {
+                registry::set(&reg, w.name, &w.new).unwrap();
+            }
+            let now = registry::read(&key).unwrap();
+            assert_eq!(plan(&now, &wanted), vec![], "{now:?}");
+        }
+        // Already gone.
+        registry::set(&reg, CUSTOM_ACTIVATOR, &Stored::Absent).unwrap();
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .delete_subkey(&key)
+            .unwrap();
     }
 
     #[test]

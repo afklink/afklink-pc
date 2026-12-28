@@ -345,7 +345,7 @@ pub(crate) struct StunPeek<'a> {
 }
 
 /// RFC 5389 §6: the fixed value in every STUN header.
-const STUN_MAGIC: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+pub(crate) const STUN_MAGIC: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 const STUN_HEADER: usize = 20;
 const ATTR_USERNAME: u16 = 0x0006;
 const ATTR_USE_CANDIDATE: u16 = 0x0025;
@@ -750,6 +750,13 @@ impl PathBook {
             (StunClass::Request, Some(ufrag), Some(ours)) => ufrag == ours.as_bytes(),
             _ => true,
         }
+    }
+
+    /// Whether `datagram` is the viewer's check of our current ICE generation: only a viewer that has
+    /// our latest answer can make one.
+    pub(crate) fn has_our_answer(&self, datagram: &[u8]) -> bool {
+        let s = peek_stun(datagram);
+        s.class == StunClass::Request && s.recipient_ufrag.is_some() && self.is_current(&s)
     }
 
     /// Count one datagram. `local` is the source str0m named for one it sent; `None` for one

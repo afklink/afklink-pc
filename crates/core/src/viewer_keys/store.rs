@@ -64,7 +64,8 @@
 //! replaces is. In strict mode a key that would be unconfirmed is not added at all
 //! ([`StoreError::KeyUnconfirmed`]). Only the PC clears the mark ([`TrustStore::stage_confirm`],
 //! one key at a time) and removes a key with every key that descends from it
-//! ([`TrustStore::deny_tree_now`]; a descendant the server had removed stays as it was).
+//! ([`TrustStore::deny_tree_now`]; what the server had removed earlier on the way becomes the
+//! PC's removal for the same person's keys and stays as it was for anyone else's).
 //! [`TrustStore::deny_guest_keys_now`] takes the
 //! guest-role keys of an unbound person.
 //!
@@ -150,8 +151,9 @@
 //! removal's origin and time (`pending_by`; a `pc` one is never replaced by a `server` one).
 //! [`TrustStore::deny_tree_now`] («Удалить»), [`TrustStore::deny_person_tree_now`]
 //! («Удалить человека») and [`TrustStore::deny_guest_keys_now`] (a guest unbound) are those
-//! decisions: they do both for exactly the keys the removal takes (the tombstones on a walk stay
-//! as they are); their own write is a write of memory ([`TrustStore::stage_flush`]). The notes (the grant token, attempts, the stored binding list) are
+//! decisions: they do both for exactly the keys the removal takes (of the tombstones on a walk,
+//! the first two make the same person's `server` ones `pc`, `pressed`, in memory at once and in
+//! every later write; the others stay as they are); their own write is a write of memory ([`TrustStore::stage_flush`]). The notes (the grant token, attempts, the stored binding list) are
 //! memory's as well; the token is replaced with the removal's own decision
 //! ([`TrustStore::rotate_grant_token`]). Every change staged from then on, **whatever it is**, is
 //! written as memory has it: the carried keys as tombstones of their origin (a `server` carry
@@ -778,7 +780,8 @@ pub enum Ground {
         /// current one at the stage, as at the first decision.
         token: GrantToken,
     },
-    /// The caller has checked the key's signature over `uid`.
+    /// The caller has checked the key's signature over `uid`, and that the server named the same
+    /// account for the session.
     FirstUse { telegram_user_id: i64 },
     /// A party leader's grant (party spec §5.1): the caller has checked its form, `device_id`,
     /// `key_id`, `role == "guest"` and the signature under the delegation's leader key. Decided
@@ -2792,6 +2795,13 @@ pub struct TrustStore {
     /// snapshot of memory), so a parked removal is superseded by the next write that lands.
     /// An entry goes once the key is no longer active in the list.
     pending_by: HashMap<KeyId, (Origin, i64)>,
+    /// The removed records a removal pressed at the PC made `pc` ([`Self::press_removed`]), until
+    /// the file says so too, each with the change in flight at the press: that one was built
+    /// before it. Memory only.
+    pressed: HashMap<KeyId, Option<u64>>,
+    /// Whoever a party holds here, as last known: the orchestrator's word before a change at the PC
+    /// ([`Self::set_party_guests`]).
+    party_guests: HashMap<i64, PartyHold>,
     /// While damaged: the switch the mode file gave at the load (`None`: missing or unusable,
     /// strict). `None` while healthy ([`Self::damaged_mode`]).
     damaged_mode: Option<bool>,
@@ -2808,6 +2818,15 @@ pub struct TrustStore {
     /// A test's wall clock ([`Self::wall_now`]): the vectors' PC clock, not the machine's.
     #[cfg(test)]
     test_wall: Option<i64>,
+}
+
+/// How parties hold a guest here, as the PC last heard it ([`TrustStore::set_party_guests`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartyHold {
+    /// Empty for a guest only through parties whose party waits for its new leader.
+    pub parties: Vec<GroundId>,
+    /// They have a personal reason too.
+    pub personal: bool,
 }
 
 /// Who made the PC leave a party ([`TrustStore::leave_party_now`]).
@@ -2918,6 +2937,8 @@ impl TrustStore {
                     needs_reopen: false,
                     pending_removal: HashMap::new(),
                     pending_by: HashMap::new(),
+                    pressed: HashMap::new(),
+                    party_guests: HashMap::new(),
                     damaged_mode: None,
                     damaged_raw: None,
                     saved_notes: Notes::default(),
@@ -2948,6 +2969,8 @@ impl TrustStore {
             needs_reopen: false,
             pending_removal: HashMap::new(),
             pending_by: HashMap::new(),
+            pressed: HashMap::new(),
+            party_guests: HashMap::new(),
             damaged_mode: None,
             damaged_raw: None,
             saved_notes: Notes::default(),
@@ -3058,7 +3081,7 @@ impl TrustStore {
         let base = self.saved_notes.clone();
         self.take_load(loaded);
         self.keep_notes("a reopen", mine, &base);
-        let inherited_pending = self.settle_pending(|id| before.contains_key(id));
+        let inherited_pending = self.settle_pending(|id| before.contains_key(id), None);
         if self
             .in_flight
             .as_ref()
@@ -3154,7 +3177,8 @@ impl TrustStore {
     /// «Удалить» at the PC (§10.1 «Нажатие решает сразу»), decided here once, in memory: the key
     /// and every key that descends from it — through `endorse.by`, `grant.by`, `invite.by` and
     /// recoveries, transitively — denied at once and carried by every later write as tombstones
-    /// `pc` (at `now_ms`); the tombstones on the walk stay as they are (their origin too). The
+    /// `pc` (at `now_ms`); the removed records of the key's own person on the walk become `pc`
+    /// ([`Self::press_removed`]), anyone else's stay as they are. The
     /// root may be removed already: its descendants are walked all the same. The grant token is
     /// replaced with the press (§7 «Смена»: every removal press at the PC, even one whose walk
     /// only goes through tombstones), so a grant signed before it is `grant_stale`. A single
@@ -3179,8 +3203,16 @@ impl TrustStore {
             kids = %short_list(&removed),
             "viewer keys: «Удалить» at the PC: the tree denied at once"
         );
+        let person = self.ready().ok().and_then(|list| {
+            list.active(root)
+                .map(|r| r.person.telegram_user_id)
+                .or_else(|| list.tombstone(root).map(|t| t.telegram_user_id))
+        });
         self.deny_now(&removed);
         self.carry_removal(&removed, Removal::Pc, now_ms);
+        if let Some(uid) = person {
+            self.press_removed(uid, &walk);
+        }
         self.rotate_grant_token("«Удалить» at the PC");
         let mut removed = removed;
         let party = self.leave_parties_signed_by(&removed, now_ms);
@@ -3247,7 +3279,8 @@ impl TrustStore {
     /// «Нажатие решает сразу» for «Удалить человека» at the PC (§10.1, §10.2): the walk starts at
     /// the person's active keys, then their tombstones, as «Удалить» from each
     /// ([`Self::deny_tree_now`]) — its active keys, in walk order, denied at once and carried by
-    /// every later write (origin `pc`, at `now_ms`); the tombstones on it stay as they are. Then
+    /// every later write (origin `pc`, at `now_ms`); their own removed records on it become `pc`
+    /// ([`Self::press_removed`]), anyone else's stay as they are. Then
     /// the one shared step of a removal ([`Self::person_removed`]: the token, the attempts). Memory only,
     /// allowed while busy or needing a reopen; a damaged store denies nothing (it denies
     /// everything anyway).
@@ -3267,6 +3300,7 @@ impl TrustStore {
         );
         self.deny_now(&ids);
         self.carry_removal(&ids, Removal::Pc, now_ms);
+        self.press_removed(telegram_user_id, &walk);
         self.person_removed(telegram_user_id, "a person removed at the PC");
         let mut ids = ids;
         let party = self.leave_parties_signed_by(&ids, now_ms);
@@ -3274,7 +3308,139 @@ impl TrustStore {
         TreeRemoval { removed: ids }
     }
 
+    /// A removal pressed at the PC makes `telegram_user_id`'s records on its `walk` that were
+    /// removed earlier as `server` its own, `pc`: a party's leader cannot return them
+    /// (`removed_at` stays; `replaced` too). In memory at once, so every later write carries it;
+    /// kept in [`Self::pressed`] until the file has it ([`Self::settle_pressed`]). A `pc` record
+    /// is noted as well: a change in flight may be bringing its key back.
+    fn press_removed(&mut self, telegram_user_id: i64, walk: &[KeyId]) {
+        let flight = self.in_flight.as_ref().map(|f| f.ticket);
+        let State::Ready(list) = &mut self.state else {
+            return;
+        };
+        let walk: HashSet<&KeyId> = walk.iter().collect();
+        let mut turned = Vec::new();
+        for t in &mut list.tombstones {
+            if t.telegram_user_id != telegram_user_id
+                || !walk.contains(t.key.key_id())
+                || matches!(t.origin, Origin::Replaced { .. })
+            {
+                continue;
+            }
+            if t.origin == Origin::Server {
+                t.origin = Origin::Pc;
+                turned.push(t.key_id().clone());
+            }
+            self.pressed.insert(t.key_id().clone(), flight);
+        }
+        tracing::debug!(
+            user_id = telegram_user_id,
+            kids = %short_list(&turned),
+            noted = self.pressed.len(),
+            in_flight = flight,
+            "viewer keys: a removal at the PC: the person's keys the server removed earlier are \
+             removed at the PC now (a leader returns none)"
+        );
+    }
+
+    /// After the list changed (an install or a load): what the press decided on removed records
+    /// ([`Self::press_removed`]) stands over the list read. A record still `server` there turns
+    /// `pc` again, and so does one whose key was listed at the press and whose earlier `server`
+    /// removal landed since; one the file has as `pc` is done. A key that is listed now came back
+    /// by a change built before the press, and is denied, `pc` — unless `installed`, the change
+    /// just installed, was staged after the press: that is a later decision.
+    fn settle_pressed(&mut self, installed: Option<u64>) {
+        let State::Ready(list) = &mut self.state else {
+            return;
+        };
+        for t in &list.tombstones {
+            if t.origin == Origin::Server
+                && matches!(self.pending_by.get(t.key_id()), Some((Origin::Pc, _)))
+            {
+                self.pressed.insert(t.key_id().clone(), None);
+            }
+        }
+        if self.pressed.is_empty() {
+            return;
+        }
+        let (mut back, mut turned) = (Vec::new(), Vec::new());
+        self.pressed.retain(|id, flight| {
+            if list.keys.iter().any(|r| r.key_id() == id) {
+                if installed.is_none() || installed == *flight {
+                    back.push(id.clone());
+                }
+                return false;
+            }
+            match list.tombstones.iter_mut().find(|t| t.key_id() == id) {
+                Some(t) if t.origin == Origin::Server => {
+                    t.origin = Origin::Pc;
+                    turned.push(id.clone());
+                    true
+                }
+                _ => false,
+            }
+        });
+        tracing::debug!(
+            installed,
+            turned = %short_list(&turned),
+            denied = %short_list(&back),
+            "viewer keys: removed records pressed at the PC settled over the list read (turned: \
+             pc again, the next write has it; denied: a change built before the press brought \
+             the key back)"
+        );
+        if !back.is_empty() {
+            let now_ms = self.wall_now();
+            self.deny_now(&back);
+            self.carry_removal(&back, Removal::Pc, now_ms);
+        }
+    }
+
     // --- Parties (party spec §3, §4, §6): the delegations are notes, decided in memory --------
+
+    /// Whoever a party holds here, as the PC last heard it, and nobody else: what a leave at the PC
+    /// ([`Self::leave_party_now`]) and «Убрать доступ» ([`Self::deny_guest_keys_now`]) go by.
+    pub fn set_party_guests(&mut self, guests: HashMap<i64, PartyHold>) {
+        self.party_guests = guests;
+    }
+
+    /// The keys on the walks of the parties this PC is in ([`TrustList::party_walk`] over its
+    /// delegations): a device that came through a party. One whose way in passes only through a
+    /// party the PC has left is not. Empty while the list is damaged.
+    pub fn through_parties(&self) -> HashSet<KeyId> {
+        self.ready()
+            .map(|list| {
+                let parties = list.notes.parties.iter();
+                parties
+                    .flat_map(|d| list.party_walk(Some(&d.party_id)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The listed guest-role keys that a personal removal left with whoever `party_id` alone still
+    /// held here: a guest only through parties, that one among them and none of the others
+    /// delegated on this PC now — the PC's delegations decide, so two leaves in a row with no
+    /// connection take them too. One whose parties are not named (a new leader waits for the
+    /// owner's yes) is held until the PC is in no party. Never of a holder of a working owner-role
+    /// key.
+    fn left_with_party(&self, party_id: &GroundId) -> Vec<KeyId> {
+        let Ok(list) = self.ready() else {
+            return Vec::new();
+        };
+        let left = &list.notes.parties;
+        let delegated = |p: &GroundId| left.iter().any(|d| d.party_id == *p);
+        let held_by_it = |parties: &[GroundId]| match parties {
+            [] => left.is_empty(),
+            named => named.contains(party_id) && !named.iter().any(delegated),
+        };
+        self.party_guests
+            .iter()
+            .filter(|(_, hold)| !hold.personal && held_by_it(&hold.parties))
+            .filter_map(|(uid, _)| self.person_keys(*uid).ok())
+            .filter(|k| !k.owner_by_keys())
+            .flat_map(|k| k.listed_guest)
+            .collect()
+    }
 
     /// The delegations as memory has them (the window's, the admission's), in join order.
     pub fn delegations(&self) -> Result<&[Delegation], StoreError> {
@@ -3369,7 +3535,9 @@ impl TrustStore {
     /// [`Self::left_by`]; a leave by the server's word ([`PartyLeaveBy::Server`]) does not touch a
     /// person holding a working owner-role key here (keys §10), a leave at the PC or by the
     /// removal of the owner key that signed the delegation takes their guest-role keys too.
-    /// Owner-role keys stay. The keys denied; `Ok(None)`: the PC is not in that party, nothing
+    /// Owner-role keys stay. A leave that is not the server's word also takes the guest-role keys
+    /// left with whoever only this party held ([`Self::left_with_party`]).
+    /// The keys denied; `Ok(None)`: the PC is not in that party, nothing
     /// changes. Allowed while busy or needing a reopen; refused on a damaged list.
     pub fn leave_party_now(
         &mut self,
@@ -3396,12 +3564,18 @@ impl TrustStore {
                 r.role == BindingRole::Owner
                     || (server_word && owner_here(r.person.telegram_user_id))
             });
-        let removed: Vec<KeyId> = removed.iter().map(|r| r.key_id().clone()).collect();
+        let mut removed: Vec<KeyId> = removed.iter().map(|r| r.key_id().clone()).collect();
         let kept = kept.len();
         let Some(notes) = self.notes_mut() else {
             return Err(StoreError::Damaged);
         };
         notes.parties.remove(at);
+        let mut left_over = Vec::new();
+        if !server_word {
+            left_over = self.left_with_party(party_id);
+            left_over.retain(|id| !removed.contains(id));
+            removed.extend(left_over.iter().cloned());
+        }
         self.left_by.insert(party_id.clone(), by);
         self.deny_now(&removed);
         self.carry_removal(&removed, Removal::Server, now_ms);
@@ -3412,6 +3586,7 @@ impl TrustStore {
             by = by.as_str(),
             walk = walk.len(),
             kids = %short_list(&removed),
+            left_over = %short_list(&left_over),
             kept_of_owners = kept,
             "viewer keys: the PC left a party: its delegation gone, its keys denied (server)"
         );
@@ -3451,9 +3626,13 @@ impl TrustStore {
         denied
     }
 
-    /// A guest unbound (spec §10: on the server, `by` `server`; at the PC, `pc`), the keys' part:
-    /// the person's **guest-role** keys denied at once
-    /// and carried by every later write (origin of `by`, at `now_ms`). Owner-role keys stay: the
+    /// A guest unbound (spec §10), the keys' part. On the server's word (`by` `server`): the
+    /// person's **guest-role** keys. At the PC (`pc`, «Убрать доступ»): only those that did not
+    /// come through a party ([`Self::through_parties`]) — a leader decides about a party's guest —
+    /// or all of them when no party holds the person as last known ([`Self::set_party_guests`]):
+    /// their access ends with the press. The grant token is replaced even when none is listed.
+    /// Denied at once and carried by every later write, origin `server` either way
+    /// (a leader's fresh grant returns them), at `now_ms`. Owner-role keys stay: the
     /// key's role is the list's, and an owner's keys leave only through «Удалить» (design §8).
     /// The denied `key_id`s in list order, and how many owner-role keys of theirs stay. Memory
     /// only, allowed while busy or needing a reopen; refused on a list that cannot be read, with
@@ -3465,19 +3644,29 @@ impl TrustStore {
         now_ms: i64,
     ) -> Result<(Vec<KeyId>, usize), StoreError> {
         let keys = self.person_keys(telegram_user_id)?;
-        let guest = keys.listed_guest;
+        let mut guest = keys.listed_guest;
         let owner_keys = keys.listed_owner.len();
+        let listed = guest.len();
+        let party_holds = self.party_guests.contains_key(&telegram_user_id);
+        if by == Removal::Pc && party_holds {
+            let through = self.through_parties();
+            guest.retain(|id| !through.contains(id));
+        }
         tracing::debug!(
             user_id = telegram_user_id,
             by = ?by,
+            party_holds,
             kids = %short_list(&guest),
+            through_parties_stay = listed - guest.len(),
             owner_keys_stay = owner_keys,
             "viewer keys: a guest unbound: their guest-role keys denied at once"
         );
         if !guest.is_empty() {
             self.deny_now(&guest);
-            self.carry_removal(&guest, by, now_ms);
+            self.carry_removal(&guest, Removal::Server, now_ms);
             self.person_removed(telegram_user_id, "a removed person's guest keys leave");
+        } else if by == Removal::Pc {
+            self.rotate_grant_token("«Убрать доступ» at the PC");
         }
         Ok((guest, owner_keys))
     }
@@ -3538,7 +3727,13 @@ impl TrustStore {
     /// them, [`Self::take_load`]).
     /// The keys that inherited the mark in this step are returned (see
     /// [`Self::pending_without_removal`]).
-    fn settle_pending(&mut self, was_active: impl Fn(&KeyId) -> bool) -> Vec<KeyId> {
+    /// `installed`: the change just installed, `None` for a load ([`Self::settle_pressed`]).
+    fn settle_pending(
+        &mut self,
+        was_active: impl Fn(&KeyId) -> bool,
+        installed: Option<u64>,
+    ) -> Vec<KeyId> {
+        self.settle_pressed(installed);
         let State::Ready(list) = &self.state else {
             return Vec::new();
         };
@@ -3660,7 +3855,7 @@ impl TrustStore {
         let base = self.saved_notes.clone();
         self.take_load(loaded);
         self.keep_notes(why, mine, &base);
-        let inherited_pending = self.settle_pending(|id| before.contains_key(id));
+        let inherited_pending = self.settle_pending(|id| before.contains_key(id), None);
         let reloaded = Reloaded {
             inherited_pending,
             ..Reloaded::between(&before, self.active_view().as_ref())
@@ -3813,6 +4008,7 @@ impl TrustStore {
                 }
                 self.pending_removal.clear();
                 self.pending_by.clear();
+                self.pressed.clear();
                 self.stored_last_used.clear();
                 self.disk = None;
                 self.damaged_raw = raw.map(|r| r.map(Arc::new));
@@ -3919,6 +4115,16 @@ impl TrustStore {
             }
         }
         Ok(keys)
+    }
+
+    /// The working, confirmed owner-role keys: the only ones a paused PC may let in. None from a
+    /// list that does not read. Says nothing to the log (asked on every turn of the main loop).
+    pub fn confirmed_owner_keys(&self) -> impl Iterator<Item = &KeyRecord> {
+        self.ready()
+            .ok()
+            .into_iter()
+            .flat_map(|list| &list.keys)
+            .filter(|r| r.role == BindingRole::Owner && !r.unconfirmed && self.works(r))
     }
 
     /// §10.2: where the owner's own device stands for the strict switch — one that works
@@ -4091,12 +4297,13 @@ impl TrustStore {
             bytes,
             base,
             generation,
+            ticket,
             what,
             outcome,
             ..
         } = written;
         if generation == self.generation {
-            self.take_written(next, bytes, &what);
+            self.take_written(next, bytes, &what, ticket);
             return Ok(outcome);
         }
         if self.disk_holds(&bytes) {
@@ -4119,7 +4326,7 @@ impl TrustStore {
                     "viewer keys: the store was reopened after this change was staged, on the \
                      file the write replaced: the written list taken"
                 );
-                self.take_written(next, bytes, &what);
+                self.take_written(next, bytes, &what, ticket);
                 return Ok(outcome);
             }
         }
@@ -4139,7 +4346,7 @@ impl TrustStore {
     }
 
     /// The written list as the store's (no I/O).
-    fn take_written(&mut self, mut next: TrustList, bytes: Bytes, what: &str) {
+    fn take_written(&mut self, mut next: TrustList, bytes: Bytes, what: &str, ticket: u64) {
         let before: HashSet<KeyId> = match &self.state {
             State::Ready(current) => current.keys.iter().map(|r| r.key_id().clone()).collect(),
             State::Damaged(_) => HashSet::new(),
@@ -4174,7 +4381,7 @@ impl TrustStore {
         self.damaged_mode = None;
         self.damaged_raw = None;
         self.generation = self.generation.wrapping_add(1);
-        let inherited = self.settle_pending(|id| before.contains(id));
+        let inherited = self.settle_pending(|id| before.contains(id), Some(ticket));
         if !inherited.is_empty() {
             tracing::debug!(
                 kids = %short_list(&inherited),
@@ -5621,7 +5828,10 @@ impl TrustStore {
     ///
     /// - Healthy store: every active key becomes a tombstone `pc` (so `first_use` stays closed
     ///   for everyone who ever had a key here; a key comes back by a pairing at the PC or a new
-    ///   invited grant over the token the reset replaced);
+    ///   invited grant over the token the reset replaced). The earlier tombstones are dated now
+    ///   (never earlier than they were: the clock may have been set back),
+    ///   so an `endorse` issued between a removal and the reset brings nothing back, and the new
+    ///   devices' attempts go;
     ///   the tombstones, the spent ids, the snapshot and the mode stay. (A full spent list stays
     ///   full: [`Limit::Spent`] then refuses endorse and grant, never pair.)
     /// - Damaged store: refused for [`DamageKind::Unreadable`] ([`StoreError::Unreadable`]:
@@ -5644,12 +5854,13 @@ impl TrustStore {
                 self.rotate_grant_token("a reset at the PC");
                 // Party spec §6: no delegations after a reset (memory decides; the stage below
                 // writes memory's notes).
-                if let Some(n) = self.notes_mut().filter(|n| !n.parties.is_empty()) {
+                if let Some(n) = self.notes_mut() {
                     tracing::info!(
                         parties = n.parties.len(),
                         "viewer keys: a reset at the PC: every delegation goes"
                     );
                     n.parties.clear();
+                    n.attempts.clear();
                 }
             }
             self.try_stage_reset(now_ms)
@@ -5672,6 +5883,8 @@ impl TrustStore {
                 let mut next = list.clone();
                 let removed: Vec<KeyId> = list.keys.iter().map(|r| r.key_id().clone()).collect();
                 let party: HashSet<KeyId> = list.party_walk(None).into_iter().collect();
+                let earlier = next.tombstones.iter_mut();
+                earlier.for_each(|t| t.at = t.at.max(now_ms));
                 next.tombstones.extend(
                     std::mem::take(&mut next.keys)
                         .iter()
@@ -5917,7 +6130,7 @@ impl TrustStore {
     /// is signed over an older one and this removal is covered. So one decision, or a rule run that
     /// takes several people, replaces it once, and a retried write carries the same one. Nothing
     /// while the list is damaged (a repair replaces it). Whether a new token stands unsaved now.
-    fn rotate_grant_token(&mut self, why: &str) -> bool {
+    pub(crate) fn rotate_grant_token(&mut self, why: &str) -> bool {
         let saved = self.saved_notes.grant_token;
         let Some(n) = self.notes_mut() else {
             tracing::debug!(
@@ -6486,7 +6699,7 @@ impl TrustStore {
     /// together). Refused like any change while another is in flight: memory goes with that one's
     /// next successor (each write carries it).
     pub fn stage_flush(&mut self) -> Result<Option<Staged<()>>, StoreError> {
-        let carried = self.carried_now().len();
+        let carried = self.carried_now().len() + self.pressed.len();
         if !self.notes_unsaved() && carried == 0 {
             return Ok(None);
         }
@@ -11569,7 +11782,7 @@ mod tests {
     }
 
     /// A guest unbound ([`TrustStore::deny_guest_keys_now`], then the write of memory): every
-    /// guest-role key of the person, origin `server` (or `pc` at the PC), in one write; owner-role
+    /// guest-role key of the person, origin `server` (at the PC too), in one write; owner-role
     /// keys stay, a person mixing roles included (design §8).
     #[test]
     fn a_guest_unbound_loses_every_guest_key_in_one_write_and_owner_keys_stay() {
@@ -11618,14 +11831,14 @@ mod tests {
         assert_eq!(store.flush(), Ok(true));
         assert_eq!(removed_origin(&store, other.id()), Origin::Server);
         active(&store, mixed.id());
-        // At the PC: origin `pc`.
+        // At the PC: the same origin.
         let pc_guest = add_paired(&mut store, 4, BindingRole::Guest);
         assert_eq!(
             store.deny_guest_keys_now(4, Removal::Pc, NOW + 3),
             Ok((vec![pc_guest.id().clone()], 0))
         );
         assert_eq!(store.flush(), Ok(true));
-        assert_eq!(removed_origin(&store, pc_guest.id()), Origin::Pc);
+        assert_eq!(removed_origin(&store, pc_guest.id()), Origin::Server);
         // Nobody: nothing denied, nothing to write, no change in flight.
         let on_disk = std::fs::read(dir.primary()).unwrap();
         assert_eq!(
@@ -12374,13 +12587,91 @@ mod tests {
             .add(child.new_key(), endorse(root.id(), 1), NOW)
             .unwrap();
         store.remove(root.id(), Removal::Server, NOW).unwrap();
-        // «Удалить» at the PC on the removed root: its descendants go; the root's own removal
-        // stays the server's (a walk changes no tombstone).
+        // «Удалить» at the PC on the removed root: its descendants go, and the root's own removal
+        // is the PC's now, at the time it had.
         let out = remove_tree(&mut store, root.id(), NOW + 1).unwrap();
         assert_eq!(out.removed, vec![child.id().clone()]);
-        assert_eq!(removed_origin(&store, root.id()), Origin::Server);
         assert_eq!(removed_origin(&store, child.id()), Origin::Pc);
-        assert_eq!(removed_origin(&dir.open(), root.id()), Origin::Server);
+        for s in [&store, &dir.open()] {
+            assert_eq!(removed_origin(s, root.id()), Origin::Pc);
+            assert_eq!(removed(s, root.id()).at, NOW);
+        }
+    }
+
+    /// «Удалить все устройства» over a key the server removed: the PC's at once and in the file,
+    /// `removed_at` as it was — over a reload, over a change in flight that brings the key back,
+    /// and over the server removal's own write; another person's record on the walk stays the
+    /// server's, and what is decided after the press stands.
+    #[test]
+    fn a_removal_at_the_pc_takes_over_the_servers() {
+        for (case, end) in [
+            ("written", Some(Origin::Pc)),
+            ("reloaded", Some(Origin::Pc)),
+            ("lift in flight", Some(Origin::Pc)),
+            ("lift of the PC's own in flight", Some(Origin::Pc)),
+            ("removal in flight", Some(Origin::Pc)),
+            ("allowed after", None),
+        ] {
+            let dir = Scratch::new();
+            let mut store = dir.open();
+            let guest = add_paired(&mut store, 2, BindingRole::Guest);
+            let theirs = add_paired(&mut store, 3, BindingRole::Guest);
+            store.remove(theirs.id(), Removal::Server, NOW + 1).unwrap();
+            let lift = Ground::Pair {
+                person: person(2),
+                role: BindingRole::Guest,
+                unconfirmed: false,
+            };
+            let mut flight = None;
+            if case == "removal in flight" {
+                store
+                    .deny_guest_keys_now(2, Removal::Server, NOW + 2)
+                    .unwrap();
+                flight = store.stage_flush().unwrap().map(|s| s.write().unwrap());
+            } else {
+                let by = if case == "lift of the PC's own in flight" {
+                    Removal::Pc
+                } else {
+                    Removal::Server
+                };
+                store.remove(guest.id(), by, NOW + 2).unwrap();
+            }
+            let lifted = case.starts_with("lift");
+            if lifted {
+                let staged = store.stage_add(guest.new_key(), lift.clone(), NOW + 3);
+                let written = staged.unwrap().write().unwrap();
+                store.deny_person_tree_now(2, NOW + 4);
+                store.install(written).unwrap();
+                assert!(matches!(
+                    store.lookup(guest.id()),
+                    Lookup::PendingRemoval(_)
+                ));
+            } else {
+                store.deny_person_tree_now(2, NOW + 4);
+            }
+            if let Some(written) = flight {
+                store.install(written).unwrap();
+            }
+            if case == "reloaded" {
+                assert!(!store.reopen().damaged);
+            }
+            if !lifted {
+                assert_eq!(removed_origin(&store, guest.id()), Origin::Pc, "{case}");
+                assert_eq!(removed(&store, guest.id()).at, NOW + 2, "{case}");
+            }
+            if case == "allowed after" {
+                store.add(guest.new_key(), lift, NOW + 5).unwrap();
+            }
+            store.flush().unwrap();
+            assert_eq!(store.flush(), Ok(false), "{case}: nothing left to write");
+            for s in [&store, &dir.open()] {
+                match &end {
+                    Some(origin) => assert_eq!(removed_origin(s, guest.id()), *origin, "{case}"),
+                    None => drop(active(s, guest.id())),
+                }
+                assert_eq!(removed_origin(s, theirs.id()), Origin::Server, "{case}");
+            }
+        }
     }
 
     /// Not a defect; defence in depth. B — a guest X granted, removed by the
@@ -13698,5 +13989,75 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out.lifted, Some("pc"), "one millisecond later it returns");
+    }
+
+    /// The access reset (a healthy list's): a device removed before it does not come back over an
+    /// `endorse` issued between that removal and the reset, even with its signer paired again; nor
+    /// over one signed for a device the reset took; an old grant is `grant_stale`. The new devices'
+    /// attempts go. One issued after the reset lifts it, as the rule says.
+    #[test]
+    fn nothing_signed_before_a_reset_brings_a_device_back() {
+        let dir = Scratch::new();
+        let mut store = dir.open();
+        let owner = add_paired(&mut store, 1, BindingRole::Owner);
+        let laptop = Device::new();
+        store
+            .add(laptop.new_key(), endorse_at(owner.id(), 1, 1), NOW)
+            .unwrap();
+        store.remove(laptop.id(), Removal::Pc, NOW + 5).unwrap();
+        let attempted = Device::new();
+        let tried = attempt_of(1, &attempted, NOW + 6);
+        assert!(store.note_attempt(tried, NOW + 6));
+        let old_token = store.grant_token().unwrap();
+        store.reset_to_empty(NOW + 10).unwrap();
+        assert!(store.attempts().is_empty());
+        store = dir.open();
+        assert!(store.attempts().is_empty(), "on disk too");
+        assert_eq!(removed(&store, laptop.id()).at, NOW + 10);
+
+        store
+            .add(owner.new_key(), pair(1, BindingRole::Owner), NOW + 20)
+            .unwrap();
+        let between = u64::try_from(NOW + 7).unwrap();
+        assert_eq!(
+            store.add(
+                laptop.new_key(),
+                endorse_at(owner.id(), 2, between),
+                NOW + 21
+            ),
+            Err(removal_error("pc", laptop.id()))
+        );
+        let old = store.grant_token_current(&old_token);
+        assert_eq!(old, Err(StoreError::GrantStale));
+        let after = u64::try_from(NOW + 11).unwrap();
+        store
+            .add(laptop.new_key(), endorse_at(owner.id(), 5, after), NOW + 23)
+            .unwrap();
+    }
+
+    /// The clock was set back between a removal and the reset: the removal keeps its later time, so
+    /// an `endorse` issued in between stays refused with its signer paired again.
+    #[test]
+    fn a_reset_never_dates_a_removal_earlier() {
+        let dir = Scratch::new();
+        let mut store = dir.open();
+        let owner = add_paired(&mut store, 1, BindingRole::Owner);
+        let laptop = add_paired(&mut store, 1, BindingRole::Owner);
+        store.remove(laptop.id(), Removal::Pc, NOW + 120).unwrap();
+        store.reset_to_empty(NOW + 100).unwrap();
+        assert_eq!(removed(&store, laptop.id()).at, NOW + 120);
+        assert_eq!(removed(&store, owner.id()).at, NOW + 100);
+        store
+            .add(owner.new_key(), pair(1, BindingRole::Owner), NOW + 101)
+            .unwrap();
+        let between = u64::try_from(NOW + 110).unwrap();
+        assert_eq!(
+            store.add(
+                laptop.new_key(),
+                endorse_at(owner.id(), 2, between),
+                NOW + 130
+            ),
+            Err(removal_error("pc", laptop.id()))
+        );
     }
 }

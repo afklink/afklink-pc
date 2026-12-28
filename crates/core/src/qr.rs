@@ -8,8 +8,7 @@
 
 use anyhow::Result;
 use base64::prelude::*;
-use qrcode::render::svg;
-use qrcode::QrCode;
+use qrcode::{Color, EcLevel, QrCode, Version};
 
 /// Build the Telegram deep link that opens the Mini App with the pairing code:
 /// `https://t.me/<bot>/<app>?startapp=<code>`.
@@ -180,16 +179,105 @@ pub fn resolve_target(config: LinkNames<'_>, server: LinkNames<'_>) -> Option<Li
     }
 }
 
-/// Render `data` (typically a deep link) as an SVG QR code string.
+/// The QR's dark modules and eyes.
+const INK: &str = "#16161a";
+
+/// The light margin around the modules, in modules: what the standard asks a reader be given. It is
+/// part of the picture, so the frame that shows it needs no padding of its own.
+const QUIET: usize = 4;
+
+/// The brand mark's own SVG, `XPOS`/`YPOS` standing for its place; its ids all begin with `qr-`.
+const MARK: &str = include_str!("qr_mark.svg");
+
+/// The mark's half-width in modules: it takes the middle 7 × 7.
+const MARK_REACH: usize = 3;
+
+/// The code for `data`, and whether the mark goes in its middle. It does on version 4 with error
+/// correction Q, which holds a link of ours and makes good what the mark covers. A longer link gets
+/// a plain code: larger, at the usual M.
+fn encode(data: &str) -> Result<(QrCode, bool)> {
+    match QrCode::with_version(data, Version::Normal(4), EcLevel::Q) {
+        Ok(code) => Ok((code, true)),
+        Err(_) => Ok((
+            QrCode::with_error_correction_level(data, EcLevel::M)?,
+            false,
+        )),
+    }
+}
+
+/// Whether the mark covers the module at (`x`, `y`) of a code `size` modules wide.
+fn under_mark(size: usize, x: usize, y: usize) -> bool {
+    let mid = (size - 1) / 2;
+    x.abs_diff(mid) <= MARK_REACH && y.abs_diff(mid) <= MARK_REACH
+}
+
+/// A rounded rectangle as path data, clockwise.
+fn rounded(x: f64, y: f64, w: f64, h: f64, r: f64) -> String {
+    let (across, down) = (w - 2.0 * r, h - 2.0 * r);
+    let arc = |dx: f64, dy: f64| format!("a{r} {r} 0 0 1 {dx} {dy}");
+    format!(
+        "M{} {y}h{across:.2}{}v{down:.2}{}h{:.2}{}v{:.2}{}z",
+        x + r,
+        arc(r, r),
+        arc(-r, r),
+        -across,
+        arc(-r, -r),
+        -down,
+        arc(r, -r),
+    )
+}
+
+/// The data modules: every dark one but the eyes and those under the mark. A module is a 0.28
+/// square stroked 0.6 wide with round joins — a small key, 0.88 across.
+fn modules_path(code: &QrCode, marked: bool) -> String {
+    use std::fmt::Write as _;
+    let size = code.width();
+    let in_eye =
+        |x: usize, y: usize| (y < 7 && (x < 7 || x >= size - 7)) || (y >= size - 7 && x < 7);
+    let mut d = String::new();
+    for y in 0..size {
+        for x in 0..size {
+            if code[(x, y)] == Color::Dark && !in_eye(x, y) && !(marked && under_mark(size, x, y)) {
+                let _ = write!(d, "M{}.36 {}.36h.28v.28h-.28z", x + QUIET, y + QUIET);
+            }
+        }
+    }
+    d
+}
+
+/// Render `data` (typically a deep link) as an SVG QR code: graphite keys on a light tile, the
+/// three eyes as rounded keys, and the brand mark in the middle where the code can spare it
+/// ([`encode`]) — the look of the website's pairing QR. The tile has square corners and reaches
+/// the picture's edges: the frame that shows it rounds them.
 pub fn qr_svg(data: &str) -> Result<String> {
-    let code = QrCode::new(data.as_bytes())?;
-    let svg = code
-        .render::<svg::Color>()
-        .min_dimensions(220, 220)
-        .dark_color(svg::Color("#111111"))
-        .light_color(svg::Color("#ffffff"))
-        .build();
-    Ok(svg)
+    let (code, marked) = encode(data)?;
+    let size = code.width();
+    let side = size + 2 * QUIET;
+    let modules = modules_path(&code, marked);
+    // The eyes: the ring (7 wide, a hole of 5), the cap (3) and the cap's lit top edge.
+    let (mut ring, mut cap, mut lit) = (String::new(), String::new(), String::new());
+    for (x, y) in [(0, 0), (size - 7, 0), (0, size - 7)] {
+        let (x, y) = ((x + QUIET) as f64, (y + QUIET) as f64);
+        ring += &rounded(x, y, 7.0, 7.0, 2.0);
+        ring += &rounded(x + 1.0, y + 1.0, 5.0, 5.0, 1.0);
+        cap += &rounded(x + 2.0, y + 2.0, 3.0, 3.0, 0.9);
+        lit += &rounded(x + 2.35, y + 2.2, 2.3, 0.45, 0.22);
+    }
+    let mark = if marked {
+        let at = (QUIET + (size - 1) / 2) as f64 - 2.5;
+        format!(
+            r##"<path fill="#1b1b1f" d="{}"/>{}"##,
+            rounded(at, at, 6.0, 6.0, 1.6),
+            MARK.trim_end()
+                .replace("XPOS", &at.to_string())
+                .replace("YPOS", &at.to_string())
+        )
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {side} {side}"><defs><linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f3f3f5"/><stop offset="1" stop-color="#e3e3e7"/></linearGradient></defs><rect width="{side}" height="{side}" fill="url(#tile)"/><path fill="{INK}" stroke="{INK}" stroke-width=".6" stroke-linejoin="round" d="{modules}"/><path fill="{INK}" fill-rule="evenodd" d="{ring}"/><path fill="{INK}" d="{cap}"/><path fill="#fff" fill-opacity=".16" d="{lit}"/>{mark}</svg>"##
+    ))
 }
 
 /// Render `data` as an SVG QR code and wrap it in a `data:` URI (for `<img>`).
@@ -308,6 +396,114 @@ mod tests {
             resolve_target(NONE, names(Some(&"x".repeat(65)), Some("app"))),
             None
         );
+    }
+
+    /// A pairing link as long as ours is.
+    const LINK: &str = "https://t.me/afklink_bot/app?startapp=482913";
+
+    /// The link with the longest name a bot can have (32).
+    fn longest_link() -> String {
+        deep_link(&format!("{}_bot", "a".repeat(28)), "app", "482913")
+    }
+
+    /// The mark goes on version 4 with Q; a link too long for it gets a plain code at M.
+    #[test]
+    fn a_link_that_fits_has_the_mark_a_longer_one_does_not() {
+        for (link, version, level, marked) in [
+            (LINK.to_string(), 4, EcLevel::Q, true),
+            (longest_link(), 5, EcLevel::M, false),
+        ] {
+            let (code, has_mark) = encode(&link).expect("a code");
+            assert_eq!(
+                (code.version(), code.error_correction_level(), has_mark),
+                (Version::Normal(version), level, marked),
+                "{link}"
+            );
+            let svg = qr_svg(&link).expect("a picture");
+            assert_eq!(svg.contains("qr-bodyPath"), marked, "{link}");
+        }
+    }
+
+    /// The codeword of every data module, in the order the standard places them: pairs of columns
+    /// from the right, up and down in turn, the vertical timing column skipped.
+    fn codeword_at(code: &QrCode) -> std::collections::HashMap<(usize, usize), usize> {
+        let size = code.width();
+        let mut at = std::collections::HashMap::new();
+        let mut bit = 0;
+        let mut right = size - 1;
+        let mut up = true;
+        loop {
+            for step in 0..size {
+                let y = if up { size - 1 - step } else { step };
+                for x in [right, right - 1] {
+                    if !code.is_functional(x, y) {
+                        at.insert((x, y), bit / 8);
+                        bit += 1;
+                    }
+                }
+            }
+            up = !up;
+            right = match right {
+                1 => return at,
+                8 => 5,
+                r => r - 2,
+            };
+        }
+    }
+
+    /// Everything the mark covers can be put right: it hides no alignment pattern (nor any other
+    /// function module), and in no block more codewords than half its correction ones. Version 4
+    /// with Q has two equal blocks, interleaved, of 26 correction codewords each (ISO/IEC 18004,
+    /// table 9).
+    #[test]
+    fn the_mark_hides_no_more_than_the_correction_makes_good() {
+        let (code, marked) = encode(LINK).expect("a code");
+        assert!(marked);
+        let size = code.width();
+        let at = codeword_at(&code);
+        assert_eq!(at.len() / 8, 100, "version 4's codewords");
+        let mut hidden = [
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        ];
+        let mut modules = 0;
+        for y in 0..size {
+            for x in 0..size {
+                if under_mark(size, x, y) {
+                    modules += 1;
+                    assert!(!code.is_functional(x, y), "({x}, {y})");
+                    let codeword = at[&(x, y)];
+                    hidden[codeword % 2].insert(codeword);
+                }
+            }
+        }
+        assert_eq!(modules, 49);
+        for block in &hidden {
+            assert!(block.len() <= 26 / 2, "{} codewords hidden", block.len());
+        }
+    }
+
+    /// The picture's own margin is the four modules a reader needs, on a tile that reaches the
+    /// edges; each id is defined once.
+    #[test]
+    fn the_picture_has_its_quiet_zone_and_unique_ids() {
+        for link in [LINK.to_string(), longest_link()] {
+            let (code, _) = encode(&link).expect("a code");
+            let svg = qr_svg(&link).expect("a picture");
+            let side = code.width() + 8;
+            assert!(svg.contains(&format!(r#"viewBox="0 0 {side} {side}""#)));
+            assert!(svg.contains(&format!(r#"<rect width="{side}" height="{side}" fill="#)));
+            assert!(!svg.contains("XPOS") && !svg.contains("YPOS"));
+            let mut ids: Vec<&str> = svg
+                .split(" id=\"")
+                .skip(1)
+                .filter_map(|rest| rest.split('"').next())
+                .collect();
+            let all = ids.len();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), all, "an id defined twice");
+        }
     }
 
     #[test]

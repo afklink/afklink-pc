@@ -114,6 +114,18 @@
         "secure_desktop": {
           "type": "boolean",
           "const": true
+        },
+        "pause_state": {
+          "type": "boolean",
+          "const": true
+        },
+        "game_line": {
+          "type": "boolean",
+          "const": true
+        },
+        "way": {
+          "type": "string",
+          "const": "ru"
         }
       },
       "required": [
@@ -331,6 +343,41 @@
       "properties": {
         "type": {
           "type": "string",
+          "const": "guest_reasons"
+        },
+        "telegram_user_id": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "personal": {
+          "type": "boolean"
+        },
+        "parties": {
+          "maxItems": 256,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{21}[AQgw]$"
+          }
+        },
+        "personal_ended": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "type",
+        "telegram_user_id",
+        "personal",
+        "parties"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
           "const": "owner_changed"
         },
         "telegram_user_id": {
@@ -486,6 +533,22 @@
       "properties": {
         "type": {
           "type": "string",
+          "const": "access_reset_done"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "ok"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
           "const": "session_request"
         },
         "session_id": {
@@ -533,6 +596,45 @@
             "urls",
             "username",
             "credential"
+          ]
+        },
+        "pc_relay": {
+          "type": "object",
+          "properties": {
+            "urls": {
+              "minItems": 1,
+              "maxItems": 2,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^turns?:[^:?]+:\\d{1,5}\\?transport=tcp$"
+              }
+            },
+            "username": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "credential": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{1,32}$"
+            },
+            "relay_ip": {
+              "type": "string",
+              "format": "ipv4",
+              "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])$"
+            }
+          },
+          "required": [
+            "urls",
+            "username",
+            "credential",
+            "id",
+            "relay_ip"
           ]
         },
         "quality_profile": {
@@ -589,6 +691,10 @@
         "sdp": {
           "type": "string",
           "maxLength": 49152
+        },
+        "on_pause": {
+          "type": "boolean",
+          "const": true
         },
         "proof": {
           "type": "object",

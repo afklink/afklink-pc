@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use afklink_transport::{
     self as transport, AgentToServer, BindingInfo, LinkShaper, PeerCloser, PeerControl, PeerEvent,
@@ -25,12 +25,15 @@ use crate::input_session::{InputSession, InputSilence};
 use crate::reconnect::{self, Next, OnReplaced, Refusal, Wait};
 use crate::relay::{Link, LinkChange, Relay};
 use crate::session_log::SessionLog;
-use crate::sync::lock;
+use crate::sync::{lock, try_lock};
 use crate::traits::{Capturer, Encoder, InputInjector};
 use crate::types::Frame;
+use afklink_protocol::metrics::PauseSource;
 use afklink_protocol::{end_reason, InputMessage};
 
+mod access_reset;
 pub mod media_feed;
+pub use access_reset::AccessReset;
 
 /// "No pin request is pending", in the cell the event task writes and the control task reads.
 ///
@@ -84,6 +87,14 @@ pub struct SessionInfo {
     /// how long the viewer has been in control, for the tray's menu line and tooltip and the
     /// window's timer. Monotonic, so a clock change on the PC does not move it. `None` until then.
     pub connected_at: Option<Instant>,
+    /// Signed by a confirmed owner key of this PC's list: the owner's own device, by its key and
+    /// not by the server's word.
+    pub owner_device: bool,
+    /// The device whose key the session is signed with, as the list names it (the parts of its
+    /// label). `None` for an unsigned session.
+    pub device: Option<crate::journal::TrustedDevice>,
+    /// Let in while the PC was paused (it stays so once the pause is lifted).
+    pub on_pause: bool,
 }
 
 impl SessionInfo {
@@ -343,9 +354,9 @@ pub struct PairKeyView {
     /// unconfirmed one, and a `pc_allow` key is forgotten at `BindingAdded`) — the window says so
     /// instead of «Добавится без подтверждения».
     pub not_trusted_session: bool,
-    /// The time (unix ms, the PC's clock) of the removed record of THIS request's key when that
-    /// removal was made at this PC (origin `pc`, spec §5, §10 «Одно правило возврата»); a
-    /// `server` or `replaced` removal, a removal still pending, no key: none. A fact about the
+    /// The time (unix ms, the PC's clock) of the removed record of THIS request's key: removed at
+    /// this PC or by the server (origin `pc` or `server`, spec §5, §10 «Одно правило возврата»); a
+    /// `replaced` one, a removal still pending, no key: none. A fact about the
     /// key for the window: it gates nothing. Read once with the key line (it does not change
     /// while the window is open).
     pub removed_here_at: Option<i64>,
@@ -397,6 +408,16 @@ struct PairReading {
 }
 
 impl AgentState {
+    /// The pause and whom it lets in, together.
+    pub fn pause(&self) -> (bool, crate::config::PausePass) {
+        (self.paused, self.pause_pass.clone())
+    }
+
+    /// The PC is paused and its pause lets some of the owner's devices in now.
+    pub fn pause_open_to_owner(&self) -> bool {
+        self.paused && !self.pause_lets_in.is_empty()
+    }
+
     /// Whether «Разрешить» on the request on screen under `request_id` asks «Кто это?»
     /// ([`PendingPair::asks_role_now`]). `None`: no such request on screen.
     pub fn pair_asks_role(&self, request_id: &str) -> Option<bool> {
@@ -429,6 +450,9 @@ pub struct AgentState {
     /// (retrying slowly). Cleared by the next attempt that ends any other way. See
     /// `crate::reconnect`.
     pub refused: Option<Refusal>,
+    /// Why the last session that this PC itself kept out could not come. Set by that session's end
+    /// alone; cleared by a session that connects and by a new link to the server.
+    pub way_hint: Option<transport::WayHint>,
     /// The owner's pairing panel: open, closed, or paired while open (the window closes it on
     /// that). Decides whether a code that arrives is shown and whether a new connection asks for
     /// one. See `crate::pairing`.
@@ -463,10 +487,21 @@ pub struct AgentState {
     /// and how recent ones ended (`crate::owner_request`). The roles themselves are on `bindings`.
     pub owner_requests: crate::owner_request::OwnerRequests,
     pub sessions: Vec<SessionInfo>,
-    /// Set by the kill switch: every new session request is refused with `paused_on_pc` until the
-    /// owner resumes ([`AgentCommand::Resume`]). Kept in config.json (`Config::paused`), so a restart
-    /// of the process or an update does not end it: only the owner's «Возобновить» does.
+    /// Set by the kill switch: every new session is refused with `paused_on_pc` until the owner
+    /// resumes ([`AgentCommand::Resume`]), but for the owner's devices of [`Self::pause_pass`]. Kept
+    /// in config.json (`Config::paused`), so a restart of the process or an update does not end it:
+    /// only the owner's «Возобновить» does. Changed only together with `pause_pass`, under one hold
+    /// of the state's lock.
     pub paused: bool,
+    /// The keys this pause lets in: the owner's confirmed ones as the pause was set, less those
+    /// whose sessions were ended at the PC since. It only ever shrinks while the PC is paused, and
+    /// is empty while it is not. A key here still has to pass at its offer
+    /// (`Admission::pause_lets_in`).
+    pub pause_pass: crate::config::PausePass,
+    /// Those of [`Self::pause_pass`] that would pass now, as the admission's rule last answered
+    /// ([`Agent::refresh_pause`]): what the window and the server show. Set in one hold of the lock
+    /// with the pause itself, then at every turn of the loop, connected or not. Decides no offer.
+    pub pause_lets_in: Vec<crate::viewer_keys::KeyId>,
     /// The agent saw a viewer's controls not reach a game for want of the input driver: presses into
     /// a window running as administrator while this agent is not and the driver is not open — three
     /// in a row within two seconds (`crate::input_reach`). The window's «Управление в играх» row then says
@@ -481,6 +516,8 @@ pub struct AgentState {
     /// held ten seconds after the last dropped press); false with no session. The desktop app's
     /// «Управление не доходит до игры…» toast follows it, once a session.
     pub input_blocked: bool,
+    /// The access reset (`access_reset`): going on, or what it left; `None` otherwise.
+    pub access_reset: Option<AccessReset>,
 }
 
 /// Commands the UI/CLI sends to the running agent.
@@ -507,8 +544,8 @@ pub enum AgentCommand {
         /// changes nothing and the request still waits.
         shown: Option<u64>,
     },
-    /// «Отвязать» on a person. A guest's binding goes at once (`unbind`); the owner's waits for the
-    /// owner's confirmation in Telegram (`owner_request` `unbind_owner`), as the roles in
+    /// «Убрать доступ» on a guest: the binding goes at once (`unbind`). «Отвязать» on the owner waits
+    /// for the owner's confirmation in Telegram (`owner_request` `unbind_owner`), as the roles in
     /// [`AgentState::bindings`] say who is who.
     Unbind(i64),
     /// «Сделать владельцем» on a guest: `owner_request` `make_owner`, which the owner confirms in
@@ -516,11 +553,12 @@ pub enum AgentCommand {
     MakeOwner(i64),
     /// «Отменить запрос»: withdraw the PC's pending request to the owner.
     CancelOwnerRequest,
-    /// End every session and pause: new session requests are refused until [`Self::Resume`], across
-    /// restarts and updates (`Config::paused`). The PC is not locked.
-    KillSwitch,
+    /// End every session and pause: new sessions are refused until [`Self::Resume`], but for the
+    /// owner's confirmed devices that were not connected (`AgentState::pause_pass`), across restarts
+    /// and updates (`Config::paused`). The PC is not locked. Carries where it was pressed.
+    KillSwitch(PauseSource),
     /// The owner resumed after the kill switch: session requests are accepted again.
-    Resume,
+    Resume(PauseSource),
     /// The owner ended every session on this PC without pausing — the window's «Прервать сеанс»,
     /// the tray's, or the owner's hotkey: every live session and every request still waiting for
     /// its offer end with `owner_ended`, and new requests are accepted as before. Served offline
@@ -552,6 +590,9 @@ pub enum AgentCommand {
     /// The system resumed from sleep (not a cancelled shutdown): the device keys' nonce book
     /// starts over and a new batch goes out (spec §2.2). Served offline too.
     ResumedFromSleep,
+    /// «Сбросить доступ к этому ПК», pressed under its question
+    /// ([`AgentControl::reset_access`]; `access_reset`).
+    ResetAccess,
 }
 
 impl AgentCommand {
@@ -564,14 +605,15 @@ impl AgentCommand {
             Self::Unbind(_) => "unbind",
             Self::MakeOwner(_) => "make_owner",
             Self::CancelOwnerRequest => "cancel_owner_request",
-            Self::KillSwitch => "kill_switch",
-            Self::Resume => "resume",
+            Self::KillSwitch(_) => "kill_switch",
+            Self::Resume(_) => "resume",
             Self::EndSessions => "end_sessions",
             Self::SetName(_) => "set_name",
             Self::Retry => "retry",
             Self::EndForExit { .. } => "end_for_exit",
             Self::Trusted(_) => "trusted",
             Self::ResumedFromSleep => "resumed_from_sleep",
+            Self::ResetAccess => "reset_access",
         }
     }
 }
@@ -669,7 +711,7 @@ pub enum AgentEvent {
     /// The backend refused this agent with a fatal code, on the handshake or on a live connection.
     /// Sent for every refused attempt; [`AgentState::refused`] holds the current one.
     SignalingRefused(Refusal),
-    /// A session's capture, encoder and peer are running.
+    /// A session's encoder and peer are running; its capture is starting.
     SessionStarted {
         session_id: String,
         telegram_user_id: i64,
@@ -677,8 +719,17 @@ pub enum AgentEvent {
     /// A session ended, with the reason the backend is told (`afklink_protocol::end_reason`, held
     /// to `SESSION_END_REASONS`), or `end_reason::local::SERVER_ENDED` when the backend ended it and
     /// nothing is told — or, when it never got as far as [`AgentEvent::SessionStarted`], why its
-    /// setup failed.
+    /// setup failed. Not announced for a request this Windows is too old for.
     SessionEnded { session_id: String, reason: String },
+    /// A session failed in a way its end's reason alone does not tell, said right before that
+    /// [`AgentEvent::SessionEnded`]: the device key check refused its offer (`detail`: the verdict's
+    /// code), or it ended without a picture ([`AgentEvent::NO_FRAME`]), which is said a moment
+    /// after the end when the viewer's goodbye came before the server's word. Never for the sessions
+    /// and requests a switch of «Доверенные устройства» ends, whose reason reads the same.
+    SessionFailed {
+        session_id: String,
+        detail: &'static str,
+    },
     /// The owner let a new guest in from Telegram by his invite (`binding_added.via: invite`), and
     /// nobody at the PC was asked: the person at it is told at once — the desktop app's toast
     /// «Новый гость: {user}» over «По приглашению владельца». Sent once per guest: not for a
@@ -700,10 +751,23 @@ pub enum AgentEvent {
         device: crate::journal::TrustedDevice,
         how: NewDeviceHow,
     },
+    /// The paused PC let the owner's confirmed device in: the person at the PC is told at once (the
+    /// desktop app's toast). Once per session, as its first answer goes out.
+    EnteredOnPause {
+        session_id: String,
+        telegram_user_id: i64,
+        name: crate::PersonName,
+        device: crate::journal::TrustedDevice,
+    },
     /// Something about the PC's parties the person at the PC is told of (party spec §5.4, §6),
     /// after it is in the list's file; `party` the party's name as the join signed it. The
     /// desktop app's toasts, from the contract's `notify.party*.native`.
     Party { party: String, event: PartyEvent },
+}
+
+impl AgentEvent {
+    /// [`AgentEvent::SessionFailed`]'s detail for a session that ended without a picture.
+    pub const NO_FRAME: &'static str = "no_frame";
 }
 
 /// What [`AgentEvent::Party`] tells.
@@ -805,6 +869,10 @@ pub const EVENT_CAPACITY: usize = 64;
 /// look is a lock and a comparison.
 const PAIRING_TICK: Duration = Duration::from_millis(500);
 
+/// How often a PC in Russia that sits on the configured address checks whether the RU entry answers
+/// again (`crate::entry`, «Home»): the name, TCP and TLS, no sign-in.
+const RU_CHECK_EVERY: Duration = Duration::from_secs(600);
+
 /// How long a `session_request` may wait for its offer (device keys spec §3.4): a Pending
 /// request counts against the trust windows, so a server could hold them shut with requests
 /// alone. Past this the agent ends it, `no_session_request`; checked on the pairing tick.
@@ -847,7 +915,8 @@ pub struct AgentControl {
     /// What each session captures — the monitor, or the bound game's window only — decided per
     /// session from the owner's settings and the viewer's role (`crate::game_access`); every live
     /// session switches to a new decision at once. The settings change only through
-    /// [`Self::set_game_only`], [`Self::set_game_only_for_guests`] and [`Self::set_game_binding`],
+    /// [`Self::set_game_only`], [`Self::set_game_only_for_guests`], [`Self::set_whole_screen`] and
+    /// [`Self::set_game_binding`] — and, for a person who loses access, [`Agent::drop_whole_screen`] —
     /// which keep them equal to config.json.
     game_access: Arc<crate::game_access::GameAccess>,
     /// The game helper launched the game and waits for its window: every live session's heartbeat
@@ -860,6 +929,9 @@ pub struct AgentControl {
     trusted: tokio::sync::watch::Receiver<Arc<crate::trusted::TrustedView>>,
     /// The keys live sessions are signed with, for the window's «сеанс с него прервётся».
     live_keys: Arc<Mutex<LiveKeys>>,
+    /// For the access reset's question only (`access_reset`).
+    injector: Arc<dyn InputInjector>,
+    trust_windows: Arc<crate::own_windows::TrustWindows>,
 }
 
 /// The keys live sessions are signed with (full `key_id`s), and a generation that moves with each
@@ -953,21 +1025,21 @@ impl AgentControl {
         told
     }
 
-    /// The pause («Прервать все сеансы», [`AgentState::paused`]) written to config.json now, on this
-    /// thread, when the state has it — for a process about to go without its orchestrator (the
+    /// The pause («Прервать все сеансы», [`AgentState::paused`]) and whom it lets in, written to
+    /// config.json now, on this thread, when the state has it — for a process about to go without its orchestrator (the
     /// desktop app's `supervise`): the orchestrator saves it from the blocking pool, and that save
     /// may still be pending, or may have failed, when the process relaunches. Written whatever the
     /// config in memory says, since a failed save leaves the memory saying paused and the file not.
     /// Takes the state's lock, lets it go, then the config's for the write: never both. Blocking (a
     /// file write): a thread of its own, never an async task's. Logs what it did.
     pub fn keep_pause_blocking(&self, why: &str) -> PauseKept {
-        let paused = lock(&self.state).paused;
+        let (paused, pass) = lock(&self.state).pause();
         if !paused {
             tracing::debug!(why, "the pause: not paused; nothing to keep");
             return PauseKept::NotPaused;
         }
         let mut config = lock(&self.config);
-        config.paused = true;
+        config.set_pause(true, pass);
         let kept = match config.save_even_in_place() {
             Ok(crate::config::Saved::Whole | crate::config::Saved::InPlace) => PauseKept::Saved,
             Ok(crate::config::Saved::NoFile) => {
@@ -1154,7 +1226,7 @@ impl AgentControl {
         lock(&self.config).game_only_for_guests
     }
 
-    /// Turn «Только для гостей» on or off: game-only for guests' sessions only, or for everyone —
+    /// Turn «Только для гостей» on or off: the owner sees the whole screen, or the game only —
     /// every live session decided again at once (`crate::game_access`), and saved. Only the desktop
     /// app on this PC calls this, as [`Self::set_game_only`].
     pub fn set_game_only_for_guests(&self, enabled: bool) -> Result<()> {
@@ -1166,9 +1238,9 @@ impl AgentControl {
             c.game_only_for_guests = enabled;
             changed = true;
             Some(if enabled {
-                "the owner turned «Только для гостей» on: game-only for guests only"
+                "the owner turned «Только для гостей» on: he sees the whole screen"
             } else {
-                "the owner turned «Только для гостей» off: game-only for everyone"
+                "the owner turned «Только для гостей» off: he sees the game only"
             })
         });
         if changed {
@@ -1178,6 +1250,74 @@ impl AgentControl {
             );
         }
         saved
+    }
+
+    /// The accounts that see the whole screen under game-only (`Config::whole_screen_guests`).
+    pub fn whole_screen_guests(&self) -> std::collections::BTreeSet<i64> {
+        lock(&self.config).whole_screen_guests.clone()
+    }
+
+    /// A person's switch on «Кто видит весь экран»: the owner's is [`Self::set_game_only_for_guests`],
+    /// anyone else's a place in `Config::whole_screen_guests`, in force at once and saved. On is
+    /// refused for an account the server's list gives no role here: a window left open must not let
+    /// in someone already gone.
+    pub fn set_whole_screen(
+        &self,
+        telegram_user_id: i64,
+        on: bool,
+    ) -> std::result::Result<(), crate::config::Refused> {
+        if self.game_access.listed_role(telegram_user_id).is_owner() {
+            // A failed save is logged there, and here below.
+            let _ = self.set_game_only_for_guests(on);
+            if on {
+                return Ok(());
+            }
+        }
+        let (mut refused, mut has_someone) = (false, None);
+        let _ = self.change_game(|c| {
+            let had = !c.whole_screen_guests.is_empty();
+            // Removals that found the config held (`Agent::drop_whole_screen`): before this change,
+            // or a late one would take away a choice made after it.
+            let settled = !self
+                .game_access
+                .settle(&mut c.whole_screen_guests)
+                .is_empty();
+            // Read with the config held, after that: a person's removal tells the game access first
+            // and takes the config, or leaves its removal to be settled, after
+            // (`Agent::sync_game_roles`), so either it is seen here, or it drops what is put here.
+            let role = self.game_access.listed_role(telegram_user_id);
+            refused = on && role == crate::game_access::ViewerRole::Unknown;
+            let list = &mut c.whole_screen_guests;
+            let changed = if refused {
+                false
+            } else if on {
+                list.insert(telegram_user_id)
+            } else {
+                list.remove(&telegram_user_id)
+            };
+            has_someone = Some(!list.is_empty()).filter(|&has| has != had);
+            (changed || settled).then_some(if !changed {
+                "people without access left the whole screen's list"
+            } else if on {
+                "the owner let a person see the whole screen"
+            } else {
+                "the owner stopped a person from seeing the whole screen"
+            })
+        });
+        if let Some(has) = has_someone {
+            crate::agent_events::setting_changed(
+                afklink_protocol::metrics::PcSettingKey::WholeScreenGuests,
+                afklink_protocol::metrics::PcSettingValue::Flag(has),
+            );
+        }
+        if refused {
+            tracing::debug!(
+                telegram_user_id,
+                "«Кто видит весь экран»: refused, the server's list gives this account no role here"
+            );
+            return Err(crate::config::Refused::Other("no access to this PC"));
+        }
+        Ok(())
     }
 
     /// The connected sessions game-only applies to now, by id: the game helper acts only for these —
@@ -1273,6 +1413,7 @@ impl AgentControl {
             tracing::debug!(
                 game_only = c.game_only,
                 for_guests = c.game_only_for_guests,
+                whole_screen = c.whole_screen_guests.len(),
                 game = %c.game().map_or("-", crate::game::GameBinding::shown_name),
                 "game-only setting unchanged"
             );
@@ -1281,6 +1422,7 @@ impl AgentControl {
         tracing::info!(
             game_only = c.game_only,
             for_guests = c.game_only_for_guests,
+            whole_screen = c.whole_screen_guests.len(),
             game = %c.game().map_or("-", crate::game::GameBinding::shown_name),
             exe = %c.game().map_or("-", |g| g.exe_path.as_str()),
             class = %c.game().map_or("-", |g| g.window_class.as_str()),
@@ -1296,8 +1438,8 @@ impl AgentControl {
     }
 
     /// Put `config`'s game settings in force for the sessions (`crate::game_access::GameAccess::
-    /// set_policy`; `why`: what changed them) — the call every change of them makes. `config` is
-    /// [`Self::config`], held by the caller (the order: the config, then the game access).
+    /// set_policy`; `why`: what changed them). `config` is [`Self::config`], held by the caller (the
+    /// order: the config, then the game access).
     pub fn take_game_policy(&self, config: &Config, why: &str) -> bool {
         self.game_access
             .set_policy(crate::game_access::GamePolicy::from_config(config), why)
@@ -1338,6 +1480,8 @@ impl AgentControl {
 /// Internal signals from per-session tasks to the orchestrator loop.
 enum SessionSignal {
     Connected(String),
+    /// The session's first capture is up (`crate::pipeline::start_first_capture`).
+    CaptureUp(String),
     /// The session's peer ended; end the session with `end.reason()` (`PeerEnd::reason`), so a
     /// network change that outlived the grace window (`ice_timeout`) is not recorded as the viewer
     /// hanging up (`peer_closed`). The journal also hears whether the viewer said goodbye
@@ -1346,9 +1490,10 @@ enum SessionSignal {
         id: String,
         end: transport::PeerEnd,
     },
-    /// The capture -> encode pipeline could not be brought back; end the session with `reason`,
-    /// one of the agreed `SESSION_END_REASONS` (`capture_lost`, `encoder_error`). Sent by the encode
-    /// thread when it gives up, and by the heartbeat task when that thread is stuck in a call.
+    /// The capture -> encode pipeline did not come up or could not be brought back; end the session
+    /// with `reason`, one of the agreed `SESSION_END_REASONS` (`capture_error`, `capture_lost`,
+    /// `encoder_error`). Sent by the encode thread when it gives up, and by the heartbeat task when
+    /// that thread is stuck in a call.
     PipelineFailed {
         id: String,
         reason: &'static str,
@@ -1363,6 +1508,7 @@ impl SessionSignal {
     fn kind(&self) -> (&'static str, &str) {
         match self {
             Self::Connected(id) => ("connected", id),
+            Self::CaptureUp(id) => ("capture_up", id),
             Self::Closed { id, .. } => ("closed", id),
             Self::PipelineFailed { id, .. } => ("pipeline_failed", id),
             Self::Trusted(done) => (done.kind(), "-"),
@@ -1379,8 +1525,11 @@ struct Session {
     signals: SignalSender,
     /// Ends the peer whatever its queues hold; see `close_peer`.
     closer: PeerCloser,
-    /// Shared with the encode thread, which restarts the capture inside it. See `end_session`.
+    /// Shared with the encode thread, which starts and restarts the capture inside it. See
+    /// `end_session`.
     capturer: Arc<Mutex<Box<dyn Capturer>>>,
+    /// Its first capture came up ([`SessionSignal::CaptureUp`]).
+    capture_up: bool,
     stop: Arc<AtomicBool>,
     input: Arc<InputSession>,
     /// Where the session's `session_stats` come from: the telemetry task's reports, and the
@@ -1395,6 +1544,11 @@ struct Session {
     /// How far the peer got and over which pair (`transport::PeerPath`): the path half of the
     /// session's `session_end.detail` when the agent ends it.
     path: Arc<transport::PeerPathCell>,
+    /// Its share of the watch for a person at the PC (`crate::person_at_pc`), from its start:
+    /// held for its drop.
+    _person: crate::person_at_pc::Share,
+    /// Its share of the PC's display and sleep (`crate::display_power`): gone with the session.
+    watch: Option<crate::display_power::WatchGuard>,
     /// The session's places (`crate::places`), for the tests that look into a live session's.
     #[cfg(test)]
     places: Arc<crate::places::PlacesCell>,
@@ -1658,6 +1812,9 @@ impl StatsSource {
         let (held_ms, holds) = self.bg.totals(now);
         stats.bg_hold_ms = Some(held_ms);
         stats.bg_holds = Some(holds);
+        if let Some(display) = self.bg.display(now) {
+            self.summary.note_display(display);
+        }
         stats.summary = self.summary.checked(now, &self.counters).map(Box::new);
         stats
     }
@@ -1746,11 +1903,13 @@ fn log_final_summary(session_id: &str, stats: &afklink_transport::AgentSessionSt
         input = %input,
         input_path = s.input_path.map_or("-", |p| p.as_str()),
         input_blocked_n = ?s.input_blocked_n,
+        layout_follow = ?s.layout_follow,
         capture_mode = s.capture_mode.map_or("-", |m| m.as_str()),
         driver = s.driver.map_or("-", |d| d.as_str()),
         dropped_rate = ?s.dropped_rate,
         bytes_socket = ?s.bytes_socket,
         bytes_relay = ?s.bytes_relay,
+        pc_relay = ?s.pc_relay,
         "session summary (final report)"
     );
 }
@@ -1823,6 +1982,8 @@ struct Pending {
     /// STUN servers ("host:port") for server-reflexive gathering, from the session's ICE URLs.
     /// All of them rather than the first: see `transport::stun_servers`.
     stun_servers: Vec<String>,
+    /// The relay this PC may open for itself in the session.
+    pc_relay: Option<afklink_protocol::PcRelay>,
     /// The quality policy the session will run on, chosen at its `session_request` (the server's
     /// profile or the fallback, `crate::quality_policy::SessionPolicy::for_session`).
     policy: crate::quality_policy::SessionPolicy,
@@ -1956,22 +2117,68 @@ fn role_of(
         .and_then(|b| b.role)
 }
 
-/// Write the pause as `state` has it now into config.json (`Config::paused`; `why`: what changed it),
+/// How the last write of the pause went ([`persist_pause`]); its lock lets one write at a time.
+#[derive(Debug, Default)]
+struct LastPauseWrite {
+    failed: bool,
+}
+
+/// Save the whole screen's list after people were taken off it (`emptied`: nobody was left), and
+/// count its emptying — unless the owner has chosen somebody since. Blocking: a file write.
+fn save_whole_screen(config: &Mutex<Config>, emptied: bool) {
+    let (saved, empty) = {
+        let c = lock(config);
+        (c.save(), c.whole_screen_guests.is_empty())
+    };
+    if let Err(e) = saved {
+        tracing::warn!(
+            "the whole screen's list not saved to config.json: {e:#}; in force until exit"
+        );
+    }
+    if emptied && empty {
+        crate::agent_events::setting_changed(
+            afklink_protocol::metrics::PcSettingKey::WholeScreenGuests,
+            afklink_protocol::metrics::PcSettingValue::Flag(false),
+        );
+    }
+}
+
+/// The removals that found the config held ([`Agent::drop_whole_screen`]), once it is free.
+/// Blocking, for as long as it is held. Nothing to do when the owner's own change settled them
+/// first ([`AgentControl::set_whole_screen`]).
+fn settle_whole_screen(config: &Mutex<Config>, access: &crate::game_access::GameAccess) {
+    let (gone, emptied) = {
+        let list = &mut lock(config).whole_screen_guests;
+        (access.settle(list), list.is_empty())
+    };
+    if gone.is_empty() {
+        tracing::debug!("«Кто видит весь экран»: nobody left to take off the list");
+        return;
+    }
+    save_whole_screen(config, emptied);
+}
+
+/// Write the pause and whom it lets in as `state` has them now into config.json, as one pair
+/// (`Config::set_pause`; `why`: what changed it),
 /// one write at a time (`one_at_a_time`). On the blocking pool ([`Agent::save_pause`]): the config's
 /// lock is held for the write, as for every other save, and the file is replaced whole — or, when
 /// another program holds it past the replace's retries, written over in place
 /// (`Config::save_even_in_place`), since a pause that is not on disk ends at the next start. Never
 /// both locks at once. Every outcome is logged; a failure leaves the pause in force for this run.
+///
+/// The config in memory has the pair from here on, whatever the file took: an unrelated save carries
+/// it. So after a write that failed, being equal to it says nothing of the file, and the next press
+/// writes again.
 fn persist_pause(
     config: &Mutex<Config>,
     state: &Mutex<AgentState>,
-    one_at_a_time: &Mutex<()>,
+    one_at_a_time: &Mutex<LastPauseWrite>,
     why: &str,
 ) {
-    let _one = lock(one_at_a_time);
-    let paused = lock(state).paused;
+    let mut last = lock(one_at_a_time);
+    let (paused, pass) = lock(state).pause();
     let mut c = lock(config);
-    if c.paused == paused {
+    if c.paused == paused && c.pause_pass == pass && !last.failed {
         tracing::debug!(
             paused,
             why,
@@ -1979,7 +2186,14 @@ fn persist_pause(
         );
         return;
     }
-    c.paused = paused;
+    tracing::debug!(
+        paused,
+        pass = pass.len(),
+        why,
+        after_a_failure = last.failed,
+        "the pause and whom it lets in go to config.json together"
+    );
+    c.set_pause(paused, pass);
     let path = c
         .path()
         .map_or_else(|| "-".to_string(), |p| p.display().to_string());
@@ -1993,7 +2207,9 @@ fn persist_pause(
     } else {
         "the next start would be paused again until «Возобновить»"
     };
-    match c.save_even_in_place() {
+    let saved = c.save_even_in_place();
+    last.failed = saved.is_err();
+    match saved {
         Ok(crate::config::Saved::Whole) => tracing::debug!(
             paused,
             why,
@@ -2017,6 +2233,26 @@ fn persist_pause(
             %path,
             "the pause not saved to config.json: {e:#}; in force for this run, but {lost}"
         ),
+    }
+}
+
+/// The keys of the sessions a press at the PC ends ([`Agent::keys_being_cut`]): what leaves the
+/// list a pause lets in.
+#[derive(Debug, PartialEq, Eq)]
+enum CutKeys {
+    Known(crate::config::PausePass),
+    /// An unsigned session of the owner is among them: any of the owner's devices.
+    Unknown,
+}
+
+impl CutKeys {
+    /// What is left of `pass` without them.
+    fn leave_of(&self, mut pass: crate::config::PausePass) -> crate::config::PausePass {
+        match self {
+            Self::Known(cut) => pass.retain(|k| !cut.contains(k)),
+            Self::Unknown => pass.clear(),
+        }
+        pass
     }
 }
 
@@ -2124,6 +2360,23 @@ fn binding_changes(previous: &[BindingInfo], now: &[BindingInfo]) -> BindingChan
         "access: two binding lists compared by id"
     );
     changes
+}
+
+/// The guests of both lists who had a personal reason in `previous` and are held only by parties
+/// `now`. A person who was or is the owner is none of them.
+fn personal_ended_since(previous: &[BindingInfo], now: &[BindingInfo]) -> Vec<i64> {
+    let guest = |b: &&BindingInfo| b.role != Some(afklink_protocol::BindingRole::Owner);
+    let personal: std::collections::HashSet<i64> = previous
+        .iter()
+        .filter(guest)
+        .filter(|b| !b.party_only())
+        .map(|b| b.telegram_user_id)
+        .collect();
+    now.iter()
+        .filter(guest)
+        .filter(|b| b.party_only() && personal.contains(&b.telegram_user_id))
+        .map(|b| b.telegram_user_id)
+        .collect()
 }
 
 /// Why «Новый гость: {user}» does not go out for a binding by the owner's invite, or `None` when it
@@ -2299,6 +2552,9 @@ fn signal_peer(
     }
 }
 
+/// The page's reason when it gave up waiting for a picture: always a failure, whatever this PC sent.
+const VIEWER_GAVE_UP: &str = "viewer_connect_timeout";
+
 /// How a signaling connection ended, for `Agent::run` to decide what comes next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Served {
@@ -2312,6 +2568,9 @@ enum Served {
         code: String,
         message: Option<String>,
     },
+    /// This agent left the connection for the RU entry, which answers again (`crate::entry`):
+    /// reconnect at once.
+    BackToRu,
     /// The command channel closed: nothing can command this agent any more, so it stops.
     Stopped,
     /// The signaling relay has stopped, which only a bug can do: nothing could reach the backend
@@ -2328,6 +2587,50 @@ enum WaitEnd {
     Retry,
     /// The command channel closed: the agent stops.
     Stopped,
+}
+
+/// The commands to the agent, in order.
+struct Commands {
+    rx: mpsc::UnboundedReceiver<AgentCommand>,
+    /// Came during a connection attempt and need its outcome: first in line once it is over.
+    kept: std::collections::VecDeque<AgentCommand>,
+}
+
+impl Commands {
+    fn new(rx: mpsc::UnboundedReceiver<AgentCommand>) -> Self {
+        let kept = std::collections::VecDeque::new();
+        Self { rx, kept }
+    }
+
+    /// Cancel-safe, as the channel's own `recv`.
+    async fn recv(&mut self) -> Option<AgentCommand> {
+        match self.kept.pop_front() {
+            Some(cmd) => Some(cmd),
+            None => self.rx.recv().await,
+        }
+    }
+}
+
+/// What is served while no connection is up ([`offline_event`]).
+enum OfflineEvent {
+    PairingTick,
+    /// `None`: the command channel closed.
+    Command(Option<AgentCommand>),
+    Signal(Option<SessionSignal>),
+}
+
+/// The next thing to serve while no connection is up: in a wait between attempts and during an
+/// attempt. Cancel-safe: what it gave up on is still in its channel.
+async fn offline_event(
+    pairing_tick: &mut tokio::time::Interval,
+    command: impl std::future::Future<Output = Option<AgentCommand>>,
+    sess_ev_rx: &mut mpsc::UnboundedReceiver<SessionSignal>,
+) -> OfflineEvent {
+    tokio::select! {
+        _ = pairing_tick.tick() => OfflineEvent::PairingTick,
+        cmd = command => OfflineEvent::Command(cmd),
+        sig = sess_ev_rx.recv() => OfflineEvent::Signal(sig),
+    }
 }
 
 /// The refusal an `error` frame's code amounts to, with the backend's detail; `None` when the code
@@ -2414,6 +2717,8 @@ pub struct Agent {
     #[cfg(test)]
     panic_before_register: bool,
     pending: HashMap<String, Pending>,
+    /// The access reset going on: no new session meanwhile.
+    reset: Option<access_reset::Run>,
     sess_ev_tx: mpsc::UnboundedSender<SessionSignal>,
     commands_rx: Option<mpsc::UnboundedReceiver<AgentCommand>>,
     sess_ev_rx: Option<mpsc::UnboundedReceiver<SessionSignal>>,
@@ -2502,6 +2807,11 @@ pub struct Agent {
     entry: Arc<crate::entry::Entry>,
     /// The signaling connection's time limits: production's, shorter only in tests.
     signaling_limits: transport::signaling::Limits,
+    /// Which address goes last at the next connect, by way (`crate::entry::Endpoint`): each name
+    /// has its own addresses.
+    last_failed: [transport::LastFailed; 2],
+    /// [`RU_CHECK_EVERY`], unless a test shortened it.
+    ru_check_every: Duration,
     /// Draws each wait of the ordinary backoff from zero up to its value (`crate::reconnect`).
     jitter: reconnect::Jitter,
     /// The accounts whose pairing request was approved on this PC and whose `binding_added` has not
@@ -2516,7 +2826,7 @@ pub struct Agent {
     /// kept; taken by the first handshake.
     last_known_bindings: Option<Vec<BindingInfo>>,
     /// One pause write to config.json at a time ([`Agent::save_pause`]).
-    pause_writes: Arc<Mutex<()>>,
+    pause_writes: Arc<Mutex<LastPauseWrite>>,
     /// The last pause write handed to the blocking pool, for the tests to wait for.
     pause_save: Option<tokio::task::JoinHandle<()>>,
     /// Session teardowns running on their own threads (`crate::offload::detach`), for the exit to
@@ -2524,9 +2834,11 @@ pub struct Agent {
     /// Shared with the sessions' event tasks, which hand the input's close off at a peer's end
     /// ([`keep_teardown`]); the lock is held only to push, prune or copy, never across a wait.
     teardowns: Teardowns,
-    /// How long a session's start waits for its blocking steps together — the encoder, the
-    /// capture's start, the input's opening (`crate::offload::START_LIMIT`; shorter in tests).
+    /// How long a session's start waits for its blocking steps together — the encoder and
+    /// the input's opening (`crate::offload::START_LIMIT`; shorter in tests).
     setup_limit: Duration,
+    /// This Windows' build ([`Agent::with_windows_build`]); `None`: unknown.
+    windows_build: Option<u32>,
     /// Whether sessions are served places (`crate::places::PLACES_ENABLED`; a test turns it on to
     /// drive the whole session with them).
     places_enabled: bool,
@@ -2580,6 +2892,17 @@ pub struct Agent {
     /// The PC's secure-desktop watch (`crate::secure_desktop`), told the live sessions on every turn
     /// of the loop; `None`: no watch in this process (tests, the bench), and nothing is sent.
     secure_desktop: Option<Arc<crate::secure_desktop::SecureDesktop>>,
+    /// Whether a person is at the PC (`crate::person_at_pc`): watched for while there is a session.
+    person: Arc<crate::person_at_pc::PersonWatch>,
+    /// The PC's display and sleep (`crate::display_power`), told who watches; `None`: Windows' own.
+    display_power: Option<Arc<crate::display_power::DisplayPower>>,
+    /// This connection's `agent_ready.pause_state`: `pause_state` (and the event queue's
+    /// `pause_changed`) go only on such a one.
+    pause_state_on: bool,
+    /// This connection's `agent_ready.game_line`: the event queue's `game_line`.
+    game_line_on: bool,
+    /// The pause last told on this connection, and the keys it lets in (`None`: not told yet).
+    pause_state_sent: Option<(bool, Vec<String>)>,
     /// This connection's `agent_ready.secure_desktop`: `secure_desktop_ongoing` (and the event
     /// queue's `secure_desktop_ended`) go only on such a one.
     secure_desktop_on: bool,
@@ -2645,6 +2968,8 @@ struct Keyed {
     kid: Option<crate::viewer_keys::KeyId>,
     /// The session's identity from the key record (spec §3.4 step 10), when signed.
     identity: Option<crate::admission::SessionIdentity>,
+    /// Decided while the PC was paused: an admitted one is the owner's entry on pause.
+    on_pause: bool,
 }
 
 /// `session_nonces` every minute while a connection lives (spec §2.2 (b)).
@@ -2707,6 +3032,13 @@ const INPUT_JOBS: [&str; 4] = ["input-open", "input-end", "input-close", "releas
 /// log and to the viewer; restarting the app frees the lock.
 const START_REFUSE_STUCK: usize = 3;
 
+/// The first Windows build that can capture the screen: Windows 10 1903, where
+/// `Windows.Graphics.Capture` can be given a monitor or a window without its picker.
+const OLDEST_WINDOWS_BUILD: u32 = 18_362;
+
+/// `ended_detail` of the `capture_error` that ends a session on an older one.
+const WINDOWS_OLD: &str = "windows_old";
+
 /// How often a serving connection looks at the event queue: what is now known taken leaves it
 /// (`agent_events::EventQueue::confirm`), and what the hour's budget held back may go.
 const EVENTS_TICK: Duration = Duration::from_secs(5);
@@ -2725,13 +3057,15 @@ impl Agent {
                  (controls did not reach an administrator's window without the driver)"
             );
         }
-        // The kill switch's pause outlives a restart and an update: in force before the first
-        // connection, so no session request of this run can be accepted until the owner resumes.
+        // The kill switch's pause outlives a restart and an update, with whom it lets in: in force
+        // before the first connection, so only those can start a session until the owner resumes.
         if config.paused {
             tracing::warn!(
+                pass = config.pause_pass.len(),
                 "connections paused on this PC (carried over from config.json: «Приостановить \
-                 доступ» was pressed and not resumed): every session request is refused \
-                 (paused_on_pc) until the owner presses «Возобновить»"
+                 доступ» was pressed and not resumed): every session is refused (paused_on_pc) \
+                 until the owner presses «Возобновить», but for the owner's devices the pause lets \
+                 in (pass)"
             );
         } else {
             tracing::debug!("connections not paused at start (config.json)");
@@ -2739,6 +3073,11 @@ impl Agent {
         let state = Arc::new(Mutex::new(AgentState {
             input_not_reaching: config.input_not_reaching,
             paused: config.paused,
+            pause_pass: if config.paused {
+                config.pause_pass.clone()
+            } else {
+                crate::config::PausePass::new()
+            },
             ..AgentState::default()
         }));
         // Logs the settings; each session's mode is decided when it starts.
@@ -2784,6 +3123,8 @@ impl Agent {
             goodbyes: goodbyes.clone(),
             trusted: trusted_view,
             live_keys: live_keys.clone(),
+            injector: backends.injector.clone(),
+            trust_windows: crate::own_windows::TrustWindows::global(),
         };
 
         let reach = Arc::new(crate::input_reach::ReachMonitor::new(
@@ -2800,6 +3141,7 @@ impl Agent {
             #[cfg(test)]
             panic_before_register: false,
             pending: HashMap::new(),
+            reset: None,
             sess_ev_tx,
             commands_rx: Some(cmd_rx),
             sess_ev_rx: Some(sess_ev_rx),
@@ -2831,13 +3173,16 @@ impl Agent {
             steps: crate::step_watch::StepWatch::new(),
             entry,
             signaling_limits: transport::signaling::LIMITS,
+            last_failed: Default::default(),
+            ru_check_every: RU_CHECK_EVERY,
             jitter: reconnect::Jitter::from_os(),
             approved_here: HashMap::new(),
             last_known_bindings: None,
-            pause_writes: Arc::new(Mutex::new(())),
+            pause_writes: Arc::default(),
             pause_save: None,
             teardowns: Teardowns::default(),
             setup_limit: crate::offload::START_LIMIT,
+            windows_build: None,
             places_enabled: crate::places::PLACES_ENABLED,
             window_table: Arc::new(crate::game::WindowTable::new()),
             window_source: None,
@@ -2866,6 +3211,11 @@ impl Agent {
             grant_token_sent: None,
             party_on: false,
             secure_desktop: None,
+            person: Arc::clone(crate::person_at_pc::process()),
+            display_power: None,
+            pause_state_on: false,
+            game_line_on: false,
+            pause_state_sent: None,
             secure_desktop_on: false,
             party_state_sent: None,
             party_seen: None,
@@ -3381,14 +3731,16 @@ impl Agent {
         // (the first under its id, spec §5) — for a repeat, the first's, never the repeat's card.
         let waiting = self.admission.pair_waiting(request_id);
         let reg = waiting.and_then(|(_, k)| k).cloned();
-        // §5: «Удалено из доверенных: {when}» — the time of this key's own removed record when
-        // that removal was made at this PC (origin `pc`); no other removal gives a date.
+        // §5: «Удалено из доверенных: {when}» — the time of this key's own removed record, true
+        // of a removal at this PC and of the server's alike («Убрать доступ» at the PC writes
+        // `server`); a key a recovery replaced was not removed and has no date.
         let mut removed_here_at = None;
         let key_state = match (outcome, &reg) {
             // A key held for the request: this one's, or — a repeat — the first's.
             (_, Some(reg)) => match self.trusted.store().map(|s| s.lookup(reg.key.key_id())) {
                 Some(crate::viewer_keys::Lookup::Removed(t)) => {
-                    removed_here_at = (t.origin == crate::viewer_keys::Origin::Pc).then_some(t.at);
+                    let replaced = matches!(t.origin, crate::viewer_keys::Origin::Replaced { .. });
+                    removed_here_at = (!replaced).then_some(t.at);
                     // not-a-key-name: a viewer device key's id, short (`kid`), never a keyboard key
                     tracing::debug!(
                         %request_id,
@@ -3399,7 +3751,7 @@ impl Agent {
                         if removed_here_at.is_some() {
                             "the removal line carries its time"
                         } else {
-                            "not at this PC's press, no date"
+                            "replaced by a recovery, no date"
                         }
                     );
                     "was_removed"
@@ -3727,6 +4079,7 @@ impl Agent {
                 );
                 self.journal_declined(&sid, verdict, None);
                 if self.pending.contains_key(&sid) || self.offers_waiting.contains_key(&sid) {
+                    self.tell_refused(&sid, verdict);
                     self.refuse_offer(sid, verdict, outgoing);
                 }
                 continue;
@@ -4268,6 +4621,86 @@ impl Agent {
         }
         self.admission
             .session_ended(&mut self.trusted, &e.session_id);
+    }
+
+    /// The device key check refused an offer of `session_id`: said before its end
+    /// ([`AgentEvent::SessionFailed`]). Called where an offer is decided, and only there: the ends of
+    /// a switch of the mode and of a removed key come through [`Self::end_keyed`]. An offer decided
+    /// in strict mode before [`Self::sweep_mode`] saw the switch is the switch's end too.
+    fn tell_refused(&self, session_id: &str, verdict: crate::admission::Verdict) {
+        let by_switch = self.mode_strict == Some(false) && self.admission_strict();
+        tracing::debug!(
+            session = session_id,
+            reason = verdict_code(verdict),
+            by_switch,
+            "device keys: an offer refused at the check; told as a failure unless the switch of \
+             the mode did it"
+        );
+        if !by_switch {
+            self.emit(AgentEvent::SessionFailed {
+                session_id: session_id.into(),
+                detail: verdict.code,
+            });
+        }
+    }
+
+    /// A running session is about to end with `end` — the peer's own `ended_detail`, or the reason
+    /// the server passed on: said first when it ends without a picture
+    /// ([`AgentEvent::NO_FRAME`]). The viewer's own timeout always is one; a connection that broke or
+    /// a viewer that could not start only when no frame was encoded or DTLS never came up. Any other
+    /// end (a person's, a pause, an unbind, a restart) never is.
+    fn tell_no_frame(&self, session_id: &str, end: &str) {
+        let Some(sess) = self.sessions.get(session_id) else {
+            return;
+        };
+        let frames = sess.stats.counters.frames_encoded.load(Ordering::Relaxed);
+        let stage = sess.path.get().stage;
+        use afklink_protocol::metrics::ended_detail;
+        let no_picture = frames == 0 || stage != afklink_protocol::PeerStage::Connected;
+        let failed = match end {
+            VIEWER_GAVE_UP => true,
+            ended_detail::RTC
+            | ended_detail::VPN
+            | ended_detail::PC_NETWORK
+            | "viewer_start_failed"
+            | "ice_failed" => no_picture,
+            _ => false,
+        };
+        tracing::debug!(
+            session = session_id,
+            end,
+            frames_encoded = frames,
+            stage = stage.as_str(),
+            failed,
+            "whether the session ends without a picture through a failure"
+        );
+        if failed {
+            self.emit(AgentEvent::SessionFailed {
+                session_id: session_id.into(),
+                detail: AgentEvent::NO_FRAME,
+            });
+        }
+    }
+
+    /// The server's word on a session its viewer's goodbye ended a moment ago: a page that gives up
+    /// waiting says goodbye peer to peer at once, and that lands before its reason. Told now, after
+    /// the session's end; the goodbye itself told nothing ([`Self::tell_no_frame`]), and the journal
+    /// gives the server's word once, so a session is told once at most.
+    fn tell_no_frame_late(&self, session_id: &str, end: &str) {
+        let failed = end == VIEWER_GAVE_UP;
+        tracing::debug!(
+            session = session_id,
+            end,
+            failed,
+            "whether the session the viewer's goodbye ended had failed without a picture, by the \
+             server's word after it"
+        );
+        if failed {
+            self.emit(AgentEvent::SessionFailed {
+                session_id: session_id.into(),
+                detail: AgentEvent::NO_FRAME,
+            });
+        }
     }
 
     /// Refuse a session before its peer exists: the viewer told the reason and its
@@ -4836,7 +5269,8 @@ impl Agent {
         (names.first_name, names.username)
     }
 
-    /// A signed session's role from its key record, for `game_access` and the windows' guard.
+    /// A signed session's role from its key record, for `game_access` and the windows' guard, and
+    /// whether the server named the record's account too.
     fn admission_pin(&self, session_id: &str) -> Option<crate::game_access::Pin> {
         let (signed, verdict, id) = self.admission.session(session_id)?;
         if !(signed && id.from_record) {
@@ -4850,6 +5284,7 @@ impl Agent {
                 crate::game_access::ViewerRole::Guest
             },
             owner_key: owner && verdict == crate::admission::Verdict::SIGNED,
+            same_account: self.admission.requested_account(session_id) == Some(id.telegram_user_id),
         })
     }
 
@@ -4910,6 +5345,19 @@ impl Agent {
         self
     }
 
+    /// This Windows' build, as the capture reads it: one that cannot capture the screen ends every
+    /// admitted offer ([`Self::spawn_admitted`]).
+    #[must_use]
+    pub fn with_windows_build(mut self, build: Result<u32, String>) -> Self {
+        tracing::debug!(
+            ?build,
+            oldest = OLDEST_WINDOWS_BUILD,
+            "the Windows build sessions are started by"
+        );
+        self.windows_build = build.ok();
+        self
+    }
+
     /// Choose the way to the server through `entry` (`crate::entry`): the app's and the CLI's, which
     /// remembers the RU entry across starts and which the app's HTTP (the updater, «Отправить логи»)
     /// reads too. Built for this agent's `server_url`; one built for another is still used, and said.
@@ -4965,6 +5413,14 @@ impl Agent {
         self
     }
 
+    /// Tell `power` who watches, of the pause and of the sessions ended here (`crate::display_power`).
+    #[must_use]
+    pub fn with_display_power(mut self, power: Arc<crate::display_power::DisplayPower>) -> Self {
+        tracing::debug!("display power: told of the sessions");
+        self.display_power = Some(power);
+        self
+    }
+
     /// The secure-desktop watch's turn (`crate::secure_desktop`): the live sessions told, and the
     /// episode's `secure_desktop_ongoing` sent on this connection if it is due and the connection
     /// takes it. Takes the watch's leaf mutex for the step only.
@@ -5015,7 +5471,11 @@ impl Agent {
             Instant::now(),
             crate::agent_events::now_ms(),
             limit,
-            self.secure_desktop_on,
+            crate::agent_events::Takes {
+                secure_desktop: self.secure_desktop_on,
+                pause_state: self.pause_state_on,
+                game_line: self.game_line_on,
+            },
         );
         if due.is_empty() {
             tracing::trace!(link, why, "agent events: nothing to send");
@@ -5211,11 +5671,11 @@ impl Agent {
     /// The backend's end of a session for the journal, with its own reason — the viewer's, passed
     /// on — which the `SessionEnded` that follows only calls `server_ended`. It closes a running
     /// session's entry, or replaces the reason of one its peer's end closed a moment before
-    /// ([`Self::journal_peer_end`]).
-    fn journal_server_end(&self, session_id: &str, reason: &str) {
-        if let Some(journal) = &self.journal {
-            journal.session_ended_by_server(session_id, reason, crate::journal::now_ms());
-        }
+    /// ([`Self::journal_peer_end`]); true when that end was the viewer's goodbye.
+    fn journal_server_end(&self, session_id: &str, reason: &str) -> bool {
+        self.journal.as_ref().is_some_and(|journal| {
+            journal.session_ended_by_server(session_id, reason, crate::journal::now_ms())
+        })
     }
 
     /// A session's peer ended as `peer_closed` (`end`), for the journal: its entry is closed now —
@@ -5792,9 +6252,10 @@ impl Agent {
         initial: &[BindingInfo],
         outgoing: &mpsc::UnboundedSender<AgentToServer>,
     ) -> Option<Refusal> {
-        let (was_refused, first_list, changes) = {
+        let (was_refused, first_list, changes, personal_ended) = {
             let mut s = lock(&self.state);
             s.connected = true;
+            forget_way_hint(&mut s, "a new link to the server");
             // Bindings removed or added while this agent was away (unbound in the Mini App, a guest
             // let in by the owner's invite): no `binding_removed` or `binding_added` reached it, so
             // the journal — and for a new guest the person at the PC — hears of them from the new
@@ -5808,6 +6269,10 @@ impl Agent {
                     .take()
                     .map(|previous| ("the previous run's last list", previous))
             };
+            let personal_ended = compared_with
+                .as_ref()
+                .map(|(_, previous)| personal_ended_since(previous, initial))
+                .unwrap_or_default();
             let changes = compared_with
                 .map(|(against, previous)| (against, binding_changes(&previous, initial)));
             s.bindings = initial.to_vec();
@@ -5815,8 +6280,13 @@ impl Agent {
             // What was asked of the owner while offline goes out now; a request still pending is
             // re-sent by the server right after `agent_ready` (`crate::owner_request`).
             s.owner_requests.reconnected(crate::journal::now_ms());
-            (s.refused.take(), first_list, changes)
+            (s.refused.take(), first_list, changes, personal_ended)
         };
+        // The server's list says how an access reset stands: whatever it still waited for is over.
+        if self.reset.is_some() {
+            let people = (!initial.is_empty()).then_some(AccessReset::Half);
+            self.reset_over(people, "the server's list");
+        }
         log_roles(initial, "agent_ready");
         tracing::debug!(
             bindings = initial.len(),
@@ -5843,6 +6313,8 @@ impl Agent {
                 "access: the first list of this run, and no earlier one to compare it with"
             ),
         }
+        // Personal access that ended while this agent was away, as `guest_reasons` would have said.
+        self.personal_access_ended(personal_ended, "agent_ready");
         // §10 «Сверка со списком сервера»: the rule by this list — whoever it takes loses their
         // sessions and pending requests at once (the keys' ones by the key sweep, not the mode
         // part of it: the connection's `key_mode` goes once it serves), not at the write's
@@ -5873,6 +6345,13 @@ impl Agent {
     pub fn with_on_replaced(mut self, on_replaced: OnReplaced) -> Self {
         tracing::debug!(?on_replaced, "replaced by another process: policy set");
         self.on_replaced = on_replaced;
+        self
+    }
+
+    /// The RU entry checked more often, so a test need not wait ten minutes.
+    #[cfg(test)]
+    fn with_ru_check_every(mut self, every: Duration) -> Self {
+        self.ru_check_every = every;
         self
     }
 
@@ -5948,7 +6427,7 @@ impl Agent {
     /// agent any more, and an error when it cannot go on: the relay is gone, or `replaced` under
     /// [`OnReplaced::Stop`] (the CLI).
     pub async fn run(mut self) -> Result<()> {
-        let mut commands_rx = self.commands_rx.take().expect("commands_rx");
+        let mut commands_rx = Commands::new(self.commands_rx.take().expect("commands_rx"));
         let mut sess_ev_rx = self.sess_ev_rx.take().expect("sess_ev_rx");
         // One relay for the agent's whole life: sessions outlive connections. See `crate::relay`.
         let relay = self.relay.take().expect("relay");
@@ -5957,6 +6436,8 @@ impl Agent {
         self.start_hw_read();
         let outbox = self.outbox.clone();
         let mut backoff = reconnect::BACKOFF_FIRST;
+        // The attempt now made is the first on the way failures have just switched to.
+        let mut first_try = false;
         loop {
             // A goodbye holds the agent offline (`crate::goodbye`): said while it was connected, or
             // during the wait before this attempt. No attempt until the hold is lifted or runs out.
@@ -5991,6 +6472,7 @@ impl Agent {
             // for right after the configured address's name or route failed once more in a long run.
             // It follows at once, never after the backoff's wait, so a PC whose own network was down
             // and came back starts the next round on the configured address (`crate::entry`).
+            let mut back_to_ru = false;
             let refusal = loop {
                 let probe;
                 let refusal = match self
@@ -5999,7 +6481,7 @@ impl Agent {
                 {
                     Ok(Served::Disconnected(end)) => {
                         let verdict = match &end {
-                            Some(end) => crate::entry::classify_end(end),
+                            Some(end) => crate::entry::classify_end(attempt.endpoint, end),
                             None => crate::entry::Verdict {
                                 weight: crate::entry::Weight::Neutral,
                                 why: "it ended before it was served (a goodbye's hold)".into(),
@@ -6023,6 +6505,11 @@ impl Agent {
                             },
                         );
                         refusal_of(&code, message, "a live connection")
+                    }
+                    // The entry has moved already; the connection left worked, so it weighs nothing.
+                    Ok(Served::BackToRu) => {
+                        back_to_ru = true;
+                        break None;
                     }
                     // Said by `connect_and_serve`, which saw the channel close.
                     Ok(Served::Stopped) => {
@@ -6070,6 +6557,9 @@ impl Agent {
                 );
                 attempt = next;
             };
+            // A switch decided by such a first try waits the backoff out: two ways that both fail at
+            // once would otherwise hand the agent to each other without a pause.
+            first_try = !first_try && self.entry.switched();
             let was_connected = {
                 let mut s = lock(&self.state);
                 let was = std::mem::replace(&mut s.connected, false);
@@ -6097,6 +6587,13 @@ impl Agent {
                 backoff = reconnect::BACKOFF_FIRST;
                 continue;
             }
+            // Left by choice for an entry that answered a moment ago: nothing to wait for, whatever
+            // the backoff had grown to.
+            if back_to_ru {
+                tracing::debug!("reconnecting at once: the RU entry answers");
+                backoff = reconnect::BACKOFF_FIRST;
+                continue;
+            }
             let next = reconnect::next(
                 refusal.as_ref().map(|(r, _)| r),
                 backoff,
@@ -6111,7 +6608,9 @@ impl Agent {
             let wait = match next {
                 // The backoff's wait is drawn up to its value; `backoff` keeps the value itself,
                 // which the wait's end doubles.
-                Next::Wait(Wait::Backoff(cap)) => Wait::Backoff(self.jitter.full(cap)),
+                Next::Wait(Wait::Backoff(value)) => {
+                    Wait::Backoff(self.jitter.full(reconnect::cap(value, first_try)))
+                }
                 Next::Wait(wait) => wait,
                 Next::Stop => {
                     self.stop_after_replaced(&outbox).await;
@@ -6128,7 +6627,9 @@ impl Agent {
                 tracing::info!(
                     wait_ms = d.as_millis() as u64,
                     backoff_ms = backoff.as_millis() as u64,
-                    "reconnecting in {:.1}s (drawn up to the backoff)",
+                    first_try,
+                    "reconnecting in {:.1}s (drawn up to the backoff; to 2 s for the first try on \
+                     a way just switched to)",
                     d.as_secs_f64()
                 );
             }
@@ -6390,14 +6891,15 @@ impl Agent {
     /// that ended offline from its own timeouts. An opened pairing panel is recorded, and its code
     /// is asked for on the next connection (`crate::pairing`), so the window is not left waiting
     /// for a code nobody asked for. Retry ends the wait. The rest needs a live backend and is
-    /// ignored with a log rather than silently eaten.
+    /// ignored with a log rather than silently eaten. An attempt serves the same commands
+    /// (`connect_and_serve`), and keeps those that need its outcome.
     ///
     /// A goodbye's hold ([`Wait::Held`]) also ends when the hold is lifted (`crate::goodbye`), and
     /// lifts it itself when its limit passes or the owner retries.
     async fn wait_offline(
         &mut self,
         wait: Wait,
-        commands_rx: &mut mpsc::UnboundedReceiver<AgentCommand>,
+        commands_rx: &mut Commands,
         sess_ev_rx: &mut mpsc::UnboundedReceiver<SessionSignal>,
         outbox: &mpsc::UnboundedSender<AgentToServer>,
     ) -> WaitEnd {
@@ -6423,9 +6925,7 @@ impl Agent {
         // A pairing request kept across the break closes at its deadline while offline too.
         let mut pairing_tick = pairing_tick();
         loop {
-            self.reconcile_admission();
-            // The trusted devices' window: `clean` as the sessions stand after the last step.
-            self.trusted.sync_live(self.trust_window_live());
+            self.offline_turn();
             tokio::select! {
                 () = &mut deadline, if limit.is_some() => {
                     if held {
@@ -6462,25 +6962,12 @@ impl Agent {
                         }
                     }
                 }
-                _ = pairing_tick.tick() => {
-                    let _step = self.steps.begin("pairing_tick", "-", None);
-                    self.tick_pairing();
-                    // Parked trusted-device removals, every minute (`crate::trusted::PARKED_RETRY`),
-                    // and the binding list's rule once a skipped person's grace ended (§10).
-                    self.trusted.tick(Instant::now());
-                    self.end_ruled(outbox, "the pairing tick");
-                    self.expire_held_pairs(Instant::now(), outbox);
-                    self.forget_old_approvals(Instant::now());
-                    // A request kept across the break holds the trust windows shut as long as it
-                    // is Pending: its 30 s run offline too (its end is held for the connection).
-                    self.expire_pending_requests(Instant::now(), outbox);
-                }
-                cmd = commands_rx.recv() => match cmd {
-                    None => {
+                event = offline_event(&mut pairing_tick, commands_rx.recv(), sess_ev_rx) => match event {
+                    OfflineEvent::Command(None) => {
                         tracing::info!("command channel closed: the agent stops");
                         return WaitEnd::Stopped;
                     }
-                    Some(AgentCommand::Retry) => {
+                    OfflineEvent::Command(Some(AgentCommand::Retry)) => {
                         tracing::info!(
                             wait = wait.label(),
                             waited_s = started.elapsed().as_secs(),
@@ -6491,51 +6978,70 @@ impl Agent {
                         }
                         return WaitEnd::Retry;
                     }
-                    Some(
-                        cmd @ (AgentCommand::KillSwitch
-                        | AgentCommand::Resume
-                        | AgentCommand::EndSessions
-                        | AgentCommand::SetName(_)
-                        | AgentCommand::Unbind(_)
-                        | AgentCommand::MakeOwner(_)
-                        | AgentCommand::CancelOwnerRequest
-                        | AgentCommand::RequestPairing
-                        | AgentCommand::CancelPairing
-                        | AgentCommand::EndForExit { .. }
-                        | AgentCommand::Trusted(_)
-                        | AgentCommand::ResumedFromSleep),
-                    ) => {
-                        tracing::debug!(
-                            wait = wait.label(),
-                            "serving {cmd:?} while signaling is offline; what it tells the \
-                             backend is held for the next connection"
-                        );
-                        let _step = self.steps.begin("command", cmd.kind(), None);
-                        self.handle_command(cmd, outbox).await;
-                    }
-                    Some(other) => {
+                    OfflineEvent::Command(Some(other @ AgentCommand::RespondToPair { .. })) => {
                         tracing::debug!(
                             wait = wait.label(),
                             "ignoring {other:?} while signaling is offline: it needs a live \
                              backend"
                         );
                     }
-                },
-                sig = sess_ev_rx.recv() => {
-                    if let Some(sig) = sig {
-                        let (kind, session) = sig.kind();
-                        let _step = self.steps.begin("session_signal", kind, Some(session));
-                        self.handle_session_signal(sig, outbox);
-                    }
+                    event => self.serve_offline(event, wait.label(), outbox).await,
                 },
             }
         }
     }
 
+    /// Serve `event` with no connection up (`during`, for the log).
+    async fn serve_offline(
+        &mut self,
+        event: OfflineEvent,
+        during: &'static str,
+        outbox: &mpsc::UnboundedSender<AgentToServer>,
+    ) {
+        match event {
+            OfflineEvent::PairingTick => {
+                let _step = self.steps.begin("pairing_tick", "-", None);
+                self.tick_pairing();
+                // Parked trusted-device removals, every minute (`crate::trusted::PARKED_RETRY`),
+                // and the binding list's rule once a skipped person's grace ended (§10).
+                self.trusted.tick(Instant::now());
+                self.end_ruled(outbox, "the pairing tick");
+                self.expire_held_pairs(Instant::now(), outbox);
+                self.forget_old_approvals(Instant::now());
+                // A request kept across the break holds the trust windows shut as long as it
+                // is Pending: its 30 s run offline too (its end is held for the connection).
+                self.expire_pending_requests(Instant::now(), outbox);
+            }
+            OfflineEvent::Command(Some(cmd)) => {
+                tracing::debug!(
+                    during,
+                    "serving {cmd:?} while signaling is offline; what it tells the backend is \
+                     held for the next connection"
+                );
+                let _step = self.steps.begin("command", cmd.kind(), None);
+                self.handle_command(cmd, outbox).await;
+            }
+            OfflineEvent::Signal(Some(sig)) => {
+                let (kind, session) = sig.kind();
+                let _step = self.steps.begin("session_signal", kind, Some(session));
+                self.handle_session_signal(sig, outbox);
+            }
+            OfflineEvent::Command(None) | OfflineEvent::Signal(None) => {}
+        }
+    }
+
+    /// What every turn of an offline loop starts with.
+    fn offline_turn(&mut self) {
+        self.reconcile_admission();
+        // The trusted devices' window: `clean` as the sessions stand after the last step.
+        self.trusted.sync_live(self.trust_window_live());
+        self.refresh_pause();
+    }
+
     async fn connect_and_serve(
         &mut self,
         attempt: &crate::entry::Attempt,
-        commands_rx: &mut mpsc::UnboundedReceiver<AgentCommand>,
+        commands_rx: &mut Commands,
         sess_ev_rx: &mut mpsc::UnboundedReceiver<SessionSignal>,
     ) -> Result<Served> {
         // The fingerprint into the hello, once it is read (the first attempt waits a moment for it).
@@ -6552,18 +7058,47 @@ impl Agent {
             why = %attempt.why,
             "connecting to {url} as device {device_id}"
         );
-        let sig = transport::connect_with(
+        let connect = transport::connect_with(
             SignalingConfig {
                 url,
                 device_id,
                 pubkey_b64,
                 user_agent: self.user_agent.clone(),
                 hello: self.hello.clone(),
+                last_failed: self.last_failed[attempt.endpoint as usize].clone(),
             },
             signer,
             self.signaling_limits,
-        )
-        .await
+        );
+        tokio::pin!(connect);
+        // The person at the PC does not wait for the attempt: a live session's picture and input go
+        // on meanwhile, so «Пауза» and the rest are served as in a wait between attempts. The
+        // attempt itself goes on whatever is pressed.
+        let outbox = self.outbox.clone();
+        let mut pairing_tick = pairing_tick();
+        let sig = loop {
+            self.offline_turn();
+            let command = commands_rx.rx.recv();
+            let event = tokio::select! {
+                sig = &mut connect => break sig,
+                event = offline_event(&mut pairing_tick, command, sess_ev_rx) => event,
+            };
+            match event {
+                OfflineEvent::Command(None) => {
+                    tracing::info!("command channel closed during an attempt: the agent stops");
+                    return Ok(Served::Stopped);
+                }
+                OfflineEvent::Command(Some(
+                    cmd @ (AgentCommand::Retry
+                    | AgentCommand::RespondToPair { .. }
+                    | AgentCommand::ResetAccess),
+                )) => {
+                    tracing::debug!("{cmd:?} during an attempt: kept until the attempt is over");
+                    commands_rx.kept.push_back(cmd);
+                }
+                event => self.serve_offline(event, "attempt", &outbox).await,
+            }
+        }
         .context("signaling connect")?;
 
         // This connection's id, and its goodbye handle for whoever says goodbye from now on — unless
@@ -6589,14 +7124,18 @@ impl Agent {
             drop(sig);
             return Ok(Served::Disconnected(None));
         }
-        // Authenticated: the way works this far; through the RU entry, remembered for the next start.
-        self.entry.connected(attempt.endpoint);
+        // Authenticated: the way works this far, and the server has said whether this PC is in Russia;
+        // both remembered for the next start.
+        self.entry.connected(attempt.endpoint, sig.way_ru);
 
         self.nonce_pool = sig.nonce_pool;
         self.grant_token_on = sig.grant_token;
         self.grant_token_sent = None;
         self.party_on = sig.party;
         self.party_state_sent = None;
+        self.pause_state_on = sig.pause_state;
+        self.game_line_on = sig.game_line;
+        self.pause_state_sent = None;
         self.secure_desktop_on = sig.secure_desktop;
         tracing::debug!(
             secure_desktop = self.secure_desktop_on,
@@ -6668,6 +7207,7 @@ impl Agent {
         } = sig;
         // Kept for the end: how the pump ended is what the way to the server weighs.
         let pump_health = health.clone();
+        let peer = sig.peer;
         self.link_health = Some(health);
         // Handed to the relay before anything is produced on this connection — the PC's name, the
         // re-announce below — so none of it is taken for "offline". The ordering argument is in
@@ -6727,6 +7267,9 @@ impl Agent {
         self.grant_token_sent = None;
         self.party_on = false;
         self.party_state_sent = None;
+        self.pause_state_on = false;
+        self.pause_state_sent = None;
+        self.game_line_on = false;
         self.secure_desktop_on = false;
         self.nonce_deferred = None;
         // Nothing can say goodbye on this connection any more.
@@ -6745,16 +7288,69 @@ impl Agent {
         }
         Ok(match served {
             // The pump said how it ended before `incoming` ended, which is what ended `serve`.
-            Served::Disconnected(_) => Served::Disconnected(pump_health.end()),
+            Served::Disconnected(_) => {
+                let end = pump_health.end();
+                // An address the connection broke on so early goes last at the next attempt.
+                let weight =
+                    end.map(|end| crate::entry::classify_end(attempt.endpoint, &end).weight);
+                if let (Some(peer), Some(crate::entry::Weight::Strike)) = (peer, weight) {
+                    self.last_failed[attempt.endpoint as usize].note(peer);
+                }
+                Served::Disconnected(end)
+            }
             other => other,
         })
+    }
+
+    /// Who would lose by this connection's end now: somebody on the PC, on the way to it or pairing
+    /// with it, or a message not read yet (`queued`), which may be any of them. `None`: nobody.
+    fn in_use(&self, queued: usize) -> Option<&'static str> {
+        let pairing = {
+            let s = lock(&self.state);
+            s.pending_pair.is_some() || s.pairing_panel == crate::pairing::PairingPanel::Open
+        };
+        [
+            (!self.sessions.is_empty(), "a session"),
+            (!self.pending.is_empty(), "a session request"),
+            (!self.admitted_ready.is_empty(), "an admitted offer"),
+            (!self.held_pairs.is_empty(), "a pairing answer to send"),
+            (pairing, "pairing"),
+            (queued > 0, "a message not read yet"),
+        ]
+        .into_iter()
+        .find_map(|(is, what)| is.then_some(what))
+    }
+
+    /// The RU entry was checked from the configured address (`crate::entry`, «Home»): whether to
+    /// leave this connection for it. Not while it is in use; the next check asks again.
+    fn leaves_for_ru(
+        &self,
+        checked: Result<std::net::SocketAddr, transport::ConnectFailed>,
+        queued: usize,
+    ) -> bool {
+        let in_use = self.in_use(queued);
+        match (checked, in_use) {
+            (Ok(peer), None) => {
+                tracing::info!(%peer, "RU entry check: it answers; reconnecting there");
+                self.entry.ru_answers();
+                true
+            }
+            (checked, _) => {
+                tracing::debug!(
+                    ?checked,
+                    in_use,
+                    "RU entry check: staying on this connection"
+                );
+                false
+            }
+        }
     }
 
     /// Serve one connection until it ends or the agent is told to stop.
     async fn serve(
         &mut self,
         mut incoming: mpsc::UnboundedReceiver<ServerToAgent>,
-        commands_rx: &mut mpsc::UnboundedReceiver<AgentCommand>,
+        commands_rx: &mut Commands,
         sess_ev_rx: &mut mpsc::UnboundedReceiver<SessionSignal>,
         outbox: &mpsc::UnboundedSender<AgentToServer>,
     ) -> Served {
@@ -6769,6 +7365,12 @@ impl Agent {
         let mut nonce_tick =
             tokio::time::interval_at(tokio::time::Instant::now() + NONCE_ROTATE, NONCE_ROTATE);
         nonce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // A PC in Russia on the configured address: whether its own entry answers again. The check
+        // is a task of its own: the system verifies a certificate in one blocking call.
+        let every = self.ru_check_every;
+        let mut ru_tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        ru_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ru_check = None;
         loop {
             // Sessions that left by any path are told to the admission; the pairing panel too.
             self.reconcile_admission();
@@ -6783,6 +7385,12 @@ impl Agent {
             // The pairing tick below turns this loop at least every half second, so the cue goes
             // within that of falling due.
             self.sync_secure_desktop(outbox);
+            // The pause as it stands after the last step: first on this connection, then at every
+            // change of it or of the keys it lets in (a key, a binding, a cut session).
+            self.send_pause_state(outbox);
+            if self.reset_turn(outbox) {
+                return Served::Disconnected(None);
+            }
             // Each branch's work is a step of the orchestrator's (`crate::step_watch`): a watcher
             // outside the runtime names one that does not end.
             tokio::select! {
@@ -6807,6 +7415,37 @@ impl Agent {
                 )), if self.nonce_deferred.is_some() => {
                     let _step = self.steps.begin("nonce_batch", "deferred", None);
                     self.send_nonce_batch(outbox, "deferred refill");
+                }
+                _ = ru_tick.tick(), if ru_check.is_none() => {
+                    let in_use = self.in_use(incoming.len());
+                    if let Some(url) = self.entry.ru_to_return() {
+                        tracing::debug!(url, in_use, "RU entry check: due (skipped while in use)");
+                        if in_use.is_none() {
+                            ru_check = Some(tokio::spawn(transport::reachable(
+                                url.to_string(),
+                                self.signaling_limits,
+                                self.last_failed[crate::entry::Endpoint::Ru as usize].clone(),
+                            )));
+                        }
+                    }
+                }
+                checked = async {
+                    match ru_check.as_mut() {
+                        Some(check) => check.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    ru_check = None;
+                    let leaves = match checked {
+                        Ok(checked) => self.leaves_for_ru(checked, incoming.len()),
+                        Err(e) => {
+                            tracing::warn!("RU entry check: its task failed: {e}");
+                            false
+                        }
+                    };
+                    if leaves {
+                        return Served::BackToRu;
+                    }
                 }
                 () = events_queued(events.as_deref()) => {
                     let _step = self.steps.begin("agent_events", "queued", None);
@@ -7447,6 +8086,13 @@ impl Agent {
                 // §10: the binding list changed — the rule by it (a newcomer is named now).
                 self.bring_to_rule("binding_added", outgoing);
             }
+            ServerToAgent::GuestReasons {
+                telegram_user_id,
+                personal,
+                parties,
+                personal_ended,
+            } => self.guest_reasons(telegram_user_id, personal, parties, personal_ended),
+            ServerToAgent::AccessResetDone { ok } => self.reset_answered(ok, outgoing),
             ServerToAgent::BindingRemoved { telegram_user_id } => {
                 tracing::info!("binding removed: {telegram_user_id}");
                 let removed = {
@@ -7627,7 +8273,27 @@ impl Agent {
                 turn,
                 quality_profile,
                 nonce_pc,
+                pc_relay,
             } => {
+                // Asked of every request, a refused one too: four refused guests would otherwise
+                // leave the server without a number for the owner.
+                if self.admission_on() && self.admission.wants_batch(nonce_pc.as_deref()) {
+                    self.want_nonce_batch(outgoing);
+                }
+                if self.reset.is_some() {
+                    // The access reset is going on.
+                    let (code, detail) = (end_reason::OWNER_ENDED, None);
+                    let verdict = crate::admission::Verdict { code, detail };
+                    return self.refuse_offer(session_id, verdict, outgoing);
+                }
+                let (on_pause, may_wait) = {
+                    let s = lock(&self.state);
+                    // On pause a request waits for its offer only if one could pass: some key would
+                    // now, and the person is the owner by the bindings.
+                    let owner = role_of(&s.bindings, telegram_user_id)
+                        == Some(afklink_protocol::BindingRole::Owner);
+                    (s.paused, s.pause_open_to_owner() && owner)
+                };
                 // Strict mode: the binding does not decide (spec §3.4); the key record does, at
                 // the offer. The pause still does.
                 let strict = self.admission_on() && self.admission_strict();
@@ -7644,7 +8310,7 @@ impl Agent {
                             detail: None,
                         },
                     );
-                } else if lock(&self.state).paused {
+                } else if on_pause && !may_wait {
                     // The kill switch paused connections: refused until the owner resumes on
                     // this PC. The viewer is told so and may try again later.
                     tracing::info!(
@@ -7652,52 +8318,10 @@ impl Agent {
                         telegram_user_id,
                         reason = end_reason::PAUSED_ON_PC,
                         "session request refused: connections are paused on this PC (kill switch) \
-                         until the owner resumes"
+                         until the owner resumes, and this request cannot be one the pause lets in"
                     );
-                    // «Отклонено: ПК на паузе» in the journal, once per person per pause: a viewer
-                    // that retries every few seconds is one attempt to the owner. Only for someone
-                    // bound now: strict mode lets an unbound request get this far, and the server
-                    // can name anyone.
-                    let binding = lock(&self.state)
-                        .bindings
-                        .iter()
-                        .find(|b| b.telegram_user_id == telegram_user_id)
-                        .map(|b| b.first_name.clone());
-                    if self.journal.is_some() && binding.is_none() {
-                        tracing::debug!(
-                            telegram_user_id,
-                            "connection journal: an attempt on pause by someone not bound now; not \
-                             journaled"
-                        );
-                    } else if self.journal.is_some() {
-                        if self.paused_journaled.insert(telegram_user_id) {
-                            let first_name = binding.flatten();
-                            self.journal_event(
-                                crate::journal::Kind::Paused,
-                                telegram_user_id,
-                                first_name.as_deref(),
-                                username.as_deref(),
-                            );
-                        } else {
-                            tracing::debug!(
-                                telegram_user_id,
-                                "connection journal: this person's attempt on pause is already in \
-                                 the journal for this pause; not again"
-                            );
-                        }
-                    }
-                    self.emit(AgentEvent::SessionEnded {
-                        session_id: session_id.clone(),
-                        reason: end_reason::PAUSED_ON_PC.into(),
-                    });
-                    send_to_backend(
-                        outgoing,
-                        AgentToServer::SessionEnd {
-                            session_id,
-                            reason: Some(end_reason::PAUSED_ON_PC.into()),
-                            detail: None,
-                        },
-                    );
+                    self.journal_paused(telegram_user_id, username.as_deref());
+                    self.refuse_offer(session_id, crate::admission::Verdict::PAUSED, outgoing);
                 } else {
                     // Before the request's own line, so it is the first of the session's file.
                     if let Some(log) = &self.session_log {
@@ -7715,11 +8339,21 @@ impl Agent {
                     );
                     // An empty list is logged, loudly, by `spawn_peer`.
                     let stun_servers = transport::stun_servers(&turn.urls);
+                    let named = pc_relay.is_some();
+                    let pc_relay = pc_relay.and_then(afklink_protocol::PcRelayWire::read);
+                    if named && pc_relay.is_none() {
+                        tracing::warn!(
+                            session = %session_id,
+                            "session_request: pc_relay is not what the contract says; the session \
+                             goes on without a relay of this PC's own"
+                        );
+                    }
                     // The URLs only: the TURN username and credential stay out of the log.
                     tracing::debug!(
                         session = %session_id,
                         ice_urls = ?turn.urls,
                         stun_servers = ?stun_servers,
+                        pc_relay = pc_relay.as_ref().map_or("-", |r| r.id.as_str()),
                         pending = self.pending.len() + 1,
                         "session request accepted; waiting for the viewer's offer"
                     );
@@ -7747,15 +8381,13 @@ impl Agent {
                                 first_name: first_name.as_deref(),
                                 username: username.as_deref(),
                                 nonce_pc: nonce_pc.as_deref(),
+                                on_pause,
                             },
                         );
                         if d.ignored {
                             return;
                         }
                         self.admission_ids.insert(session_id.clone());
-                        if d.want_batch {
-                            self.want_nonce_batch(outgoing);
-                        }
                     } else {
                         self.trusted.session_began("session_request", &session_id);
                     }
@@ -7765,6 +8397,7 @@ impl Agent {
                             telegram_user_id,
                             username,
                             stun_servers,
+                            pc_relay,
                             policy,
                             since: Instant::now(),
                         },
@@ -7859,10 +8492,16 @@ impl Agent {
                 // The journal gets the backend's own reason — the viewer's, passed on — which the
                 // `SessionEnded` below only calls `server_ended`; and it may come just after the
                 // peer's own end closed the entry (the viewer's goodbye lands first).
-                self.journal_server_end(
+                let after_goodbye = self.journal_server_end(
                     &session_id,
                     reason.as_deref().unwrap_or(end_reason::local::SERVER_ENDED),
                 );
+                let end = reason.as_deref().unwrap_or("-");
+                if after_goodbye {
+                    self.tell_no_frame_late(&session_id, end);
+                } else {
+                    self.tell_no_frame(&session_id, end);
+                }
                 // Local only (`notify_backend` false): nothing goes back, the label is for the
                 // agent's own event and log.
                 self.end_session(
@@ -7943,6 +8582,7 @@ impl Agent {
                 self.tell_panel(false, "the panel closed");
                 send_to_backend(outgoing, AgentToServer::PairingCancel);
             }
+            AgentCommand::ResetAccess => self.reset_access(outgoing),
             AgentCommand::RespondToPair {
                 request_id,
                 accept,
@@ -7971,8 +8611,10 @@ impl Agent {
                 }
                 // An answer only for a request that still waits — not one answered already,
                 // cancelled, expired or forgotten at the bound. Nothing goes; a window still
-                // showing it closes.
-                if self.admission_on() && !self.admission.pair_still_waiting(&request_id) {
+                // showing it closes. During the access reset none waits: an approval would add its
+                // key behind the wipe.
+                let waits = self.reset.is_none() && self.admission.pair_still_waiting(&request_id);
+                if self.admission_on() && !waits {
                     self.answer_not_waiting(&request_id, accept, "the guard");
                     return;
                 }
@@ -8163,10 +8805,15 @@ impl Agent {
                 // the bindings too, §10).
                 let bound = match &request.ask {
                     crate::trusted::TrustedAsk::RemovePerson { telegram_user_id } => {
-                        self.admission.bound_role(*telegram_user_id)
+                        let uid = *telegram_user_id;
+                        // At the press, whatever the trusted list answers: less is the safe side.
+                        self.drop_whole_screen(move |id| id == uid, "«Удалить человека» at the PC");
+                        self.admission.bound_role(uid)
                     }
                     _ => None,
                 };
+                // A leave of a party, pressed or caused by a removal, goes by it.
+                self.trusted.set_party_guests(self.party_guests());
                 self.trusted.command_at(request, live, bound);
                 // A removal is denied at once: its keys' sessions end now (spec §10).
                 self.sweep_keys(outgoing);
@@ -8237,9 +8884,9 @@ impl Agent {
                     send_to_backend(outgoing, AgentToServer::OwnerRequestCancel { request_id });
                 }
             }
-            AgentCommand::KillSwitch => self.kill_switch(outgoing),
+            AgentCommand::KillSwitch(source) => self.kill_switch(source, outgoing),
             AgentCommand::EndSessions => self.end_sessions(outgoing),
-            AgentCommand::Resume => self.resume(),
+            AgentCommand::Resume(source) => self.resume(source),
             AgentCommand::SetName(raw) => self.set_name(&raw, outgoing),
             // Served here only while connected (a wait between attempts takes it itself, in
             // `wait_offline`), where there is nothing to retry.
@@ -8404,18 +9051,52 @@ impl Agent {
     ///
     /// It does not lock the workstation: only the connections are cut, and the PC stays usable at
     /// the desk. What keeps a viewer from simply connecting again is the pause
-    /// ([`AgentState::paused`]): every `session_request` is refused with `paused_on_pc` until
-    /// [`AgentCommand::Resume`]. It is kept in config.json (`Config::paused`), so neither a restart
-    /// of the process nor an update ends it: a pause held only in memory would let an automatic
+    /// ([`AgentState::paused`]): every session is refused with `paused_on_pc` until
+    /// [`AgentCommand::Resume`], but one signed by a key of [`AgentState::pause_pass`] — the owner's
+    /// confirmed devices as the pause is set, less those it cuts. A press on a pause already set ends
+    /// the sessions again and only takes their keys off that list. The pause is kept in config.json
+    /// (`Config::paused`), so neither a restart of the process nor an update ends it: a pause held only in memory would let an automatic
     /// update quietly let back in whoever the owner had shut out. The updater also installs nothing
-    /// while paused (`Defer::Paused` in the desktop app). Pairing stays allowed: it takes the
-    /// owner's own action at this PC, and a binding made while paused cannot open a session until
-    /// the owner resumes anyway.
+    /// while paused (`Defer::Paused` in the desktop app). Pairing and the trusted devices' windows
+    /// stay usable: they take the owner's own action at this PC, and a key added or confirmed while
+    /// paused is not in the pause's list, so it opens no session until the owner resumes.
     ///
     /// Served offline too (`wait_offline`): the ends go into the outbox for the next connection, and
     /// the pause holds from this moment whatever the connection does.
-    fn kill_switch(&mut self, outgoing: &mpsc::UnboundedSender<AgentToServer>) {
-        let was_paused = std::mem::replace(&mut lock(&self.state).paused, true);
+    fn kill_switch(
+        &mut self,
+        source: PauseSource,
+        outgoing: &mpsc::UnboundedSender<AgentToServer>,
+    ) {
+        if let Some(power) = &self.display_power {
+            power.show("the pause", Instant::now());
+        }
+        // Read before anything ends: the ends take the sessions and their keys away.
+        let cut = self.keys_being_cut();
+        let fresh: crate::config::PausePass = self
+            .trusted
+            .store()
+            .into_iter()
+            .flat_map(crate::viewer_keys::TrustStore::confirmed_owner_keys)
+            .map(|r| r.key_id().clone())
+            .collect();
+        let owner_keys = fresh.len();
+        let (was_paused, listed) = lock(&self.state).pause();
+        let pass = cut.leave_of(if was_paused { listed } else { fresh });
+        let left = pass.len();
+        self.set_pause(true, pass);
+        let pass = left;
+        tracing::info!(
+            source = source.as_str(),
+            was_paused,
+            owner_keys,
+            ?cut,
+            pass,
+            "the pause: how many of the owner's devices it lets in"
+        );
+        if !was_paused {
+            self.record_pause_changed(true, source);
+        }
         if !was_paused && !self.paused_journaled.is_empty() {
             tracing::debug!(
                 people = self.paused_journaled.len(),
@@ -8427,6 +9108,7 @@ impl Agent {
             live = self.sessions.len(),
             requests = self.pending.len(),
             was_paused,
+            source = source.as_str(),
             "KILL SWITCH: ending every session; new connections are refused until the owner resumes"
         );
         // Teardowns of earlier sessions still running hold what the release below needs (the
@@ -8453,9 +9135,10 @@ impl Agent {
             sessions,
             requests,
             teardowns_running = ?self.teardowns_running(),
-            "connections paused: every session request is refused (paused_on_pc) until the owner \
-             resumes (Resume in the window or the tray, `resume` on the CLI) — a restart or an \
-             update does not end it"
+            pass,
+            "connections paused: every session is refused (paused_on_pc) until the owner resumes \
+             (Resume in the window or the tray, `resume` on the CLI), but for the owner's devices \
+             the pause lets in (pass) — a restart or an update does not end it"
         );
         // After the teardown: the pause has been in force in memory since the first line, and the
         // disk write must not hold the sessions' ends up.
@@ -8494,8 +9177,9 @@ impl Agent {
 
     /// The owner ended every session on this PC without pausing ([`AgentCommand::EndSessions`]):
     /// the kill switch's ends — the release of every held key and button first, then each live
-    /// session and each request waiting for its offer — with `owner_ended`, and nothing kept: no
-    /// pause, no config write. A guest may connect again at once.
+    /// session and each request waiting for its offer — with `owner_ended`. It pauses nothing: a
+    /// guest may connect again at once. On a paused PC the pause stays, and the devices cut here
+    /// leave the list it lets in (written to config.json), as with the kill switch.
     ///
     /// The journal labels these ends «Прерван на ПК» (`journal::ENDED_ON_PC`), as the kill switch's,
     /// not «Прерван владельцем», which is the bot's button: the entry is closed with that label
@@ -8504,6 +9188,10 @@ impl Agent {
     /// Served offline too (`wait_offline`): the ends go into the outbox for the next connection.
     /// Never waits: the release and the teardowns run on threads of their own.
     fn end_sessions(&mut self, outgoing: &mpsc::UnboundedSender<AgentToServer>) {
+        // With nothing to end too: pressed blind on a black monitor, it lights it.
+        if let Some(power) = &self.display_power {
+            power.show("sessions ended on this PC", Instant::now());
+        }
         let paused = lock(&self.state).paused;
         if self.sessions.is_empty() && self.pending.is_empty() {
             tracing::info!(
@@ -8516,8 +9204,7 @@ impl Agent {
             live = self.sessions.len(),
             requests = self.pending.len(),
             paused,
-            "END SESSIONS on this PC: ending every session and request without pausing; new \
-             connections are accepted"
+            "END SESSIONS on this PC: ending every session and request; the pause stays as it is"
         );
         let earlier = self.teardowns_running();
         if !earlier.is_empty() {
@@ -8526,6 +9213,20 @@ impl Agent {
                 abandoned = crate::offload::abandoned(),
                 "end sessions: teardowns of earlier sessions are still running; the release and the \
                  ends below are handed off all the same and may wait behind them"
+            );
+        }
+        if paused {
+            let cut = self.keys_being_cut();
+            let (_, listed) = lock(&self.state).pause();
+            let was = listed.len();
+            let pass = cut.leave_of(listed);
+            let left = pass.len();
+            self.set_pause(true, pass);
+            tracing::info!(
+                ?cut,
+                was,
+                pass = left,
+                "end sessions on a paused PC: the devices cut leave the ones its pause lets in"
             );
         }
         // As the kill switch: before any teardown can fail with a button still held.
@@ -8541,11 +9242,171 @@ impl Agent {
             sessions,
             requests,
             teardowns_running = ?self.teardowns_running(),
-            "sessions ended on this PC (owner_ended): access stays open"
+            paused,
+            "sessions ended on this PC (owner_ended): access stays as it was"
         );
+        if paused {
+            self.save_pause("sessions ended on a paused PC");
+        }
     }
 
-    /// Keep the pause in config.json (`Config::paused`) as the state has it now (`why`: the kill
+    /// The keys of the live sessions a press at the PC is about to end; before they end, since their
+    /// keys go with them. Not a request's: nobody was connected by it, and one whose setup failed
+    /// stays pending with its key.
+    fn keys_being_cut(&self) -> CutKeys {
+        let mut keys = crate::config::PausePass::new();
+        for (id, session) in self.sessions.iter() {
+            if let Some(kid) = self.keyed.get(id.as_str()).and_then(|k| k.kid.as_ref()) {
+                keys.insert(kid.clone());
+            } else if role_of(&lock(&self.state).bindings, session.telegram_user_id)
+                == Some(afklink_protocol::BindingRole::Owner)
+            {
+                tracing::info!(
+                    session = %id,
+                    "the pause: an unsigned session of the owner is cut: which device it was \
+                     cannot be told, so this pause lets nobody in"
+                );
+                return CutKeys::Unknown;
+            }
+        }
+        CutKeys::Known(keys)
+    }
+
+    /// `pause_changed` for the server's counters, into the event queue: off the main loop, since
+    /// the queue writes its file. Without a queue (the CLI) nothing.
+    fn record_pause_changed(&self, paused: bool, source: PauseSource) {
+        let Some(queue) = self.event_queue.clone() else {
+            tracing::debug!(
+                paused,
+                "the pause: no event queue; pause_changed not counted"
+            );
+            return;
+        };
+        let event = afklink_protocol::metrics::AgentEvent {
+            at: crate::agent_events::now_ms(),
+            event: afklink_protocol::metrics::AgentEventKind::PauseChanged { paused, source },
+        };
+        let job = move || {
+            queue.record(event);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(job)),
+            Err(_) => job(),
+        }
+    }
+
+    /// The keys of `pass` that would be let in now, by the admission's one rule.
+    fn pause_lets_in(&self, pass: &crate::config::PausePass) -> Vec<crate::viewer_keys::KeyId> {
+        self.trusted
+            .store()
+            .into_iter()
+            .flat_map(|store| self.admission.pause_lets_in(store, pass))
+            .map(|r| r.key_id().clone())
+            .collect()
+    }
+
+    /// Set the pause, whom it lets in and who of them passes now, all in one hold of the state's
+    /// lock: a reader (the pause's toast) never sees one without the others. `pass` is empty with
+    /// `paused` false. Only the main loop writes them, so what it read before stands.
+    fn set_pause(&self, paused: bool, pass: crate::config::PausePass) {
+        let lets_in = self.pause_lets_in(&pass);
+        let mut s = lock(&self.state);
+        s.paused = paused;
+        s.pause_pass = pass;
+        s.pause_lets_in = lets_in;
+    }
+
+    /// Ask the admission again who of the pause's list passes now, for the state: on every turn of
+    /// the loop, connected or not, since a key or a binding may have changed in the last step.
+    fn refresh_pause(&self) {
+        let (paused, pass) = lock(&self.state).pause();
+        let now = self.pause_lets_in(&pass);
+        let mut s = lock(&self.state);
+        if s.pause_lets_in != now {
+            let was = std::mem::replace(&mut s.pause_lets_in, now).len();
+            let now = s.pause_lets_in.len();
+            drop(s);
+            tracing::info!(
+                paused,
+                listed = pass.len(),
+                was,
+                now,
+                "the pause: how many of its devices pass has changed (a key, a binding)"
+            );
+        }
+    }
+
+    /// The PC's pause to the server (`pause_state`), only on a connection whose `agent_ready` said
+    /// so, and only when it differs from the last one told there: the serving loop asks on every
+    /// turn. The keys are the state's own answer, refreshed first. On the main loop: a channel send.
+    fn send_pause_state(&mut self, outgoing: &mpsc::UnboundedSender<AgentToServer>) {
+        self.refresh_pause();
+        if !self.pause_state_on {
+            return;
+        }
+        let now = {
+            let s = lock(&self.state);
+            let keys = s.pause_lets_in.iter().map(|k| k.as_str().to_string());
+            (s.paused, keys.collect::<Vec<_>>())
+        };
+        if self.pause_state_sent.as_ref() == Some(&now) {
+            return;
+        }
+        let sent = send_to_backend(
+            outgoing,
+            AgentToServer::PauseState {
+                paused: now.0,
+                pass: (!now.1.is_empty()).then(|| now.1.clone()),
+            },
+        );
+        tracing::info!(
+            paused = now.0,
+            pass = now.1.len(),
+            first = self.pause_state_sent.is_none(),
+            sent,
+            "the pause: pause_state sent"
+        );
+        if sent {
+            self.pause_state_sent = Some(now);
+        }
+    }
+
+    /// «Отклонено: ПК на паузе» in the journal, once per person per pause: a viewer that retries
+    /// every few seconds is one attempt to the owner. Only for someone bound now: strict mode lets
+    /// an unbound request get this far, and the server can name anyone.
+    fn journal_paused(&mut self, telegram_user_id: i64, username: Option<&str>) {
+        if self.journal.is_none() {
+            return;
+        }
+        let binding = lock(&self.state)
+            .bindings
+            .iter()
+            .find(|b| b.telegram_user_id == telegram_user_id)
+            .map(|b| b.first_name.clone());
+        let Some(first_name) = binding else {
+            tracing::debug!(
+                telegram_user_id,
+                "connection journal: an attempt on pause by someone not bound now; not journaled"
+            );
+            return;
+        };
+        if self.paused_journaled.insert(telegram_user_id) {
+            self.journal_event(
+                crate::journal::Kind::Paused,
+                telegram_user_id,
+                first_name.as_deref(),
+                username,
+            );
+        } else {
+            tracing::debug!(
+                telegram_user_id,
+                "connection journal: this person's attempt on pause is already in the journal for \
+                 this pause; not again"
+            );
+        }
+    }
+
+    /// Keep the pause in config.json (`Config::set_pause`) as the state has it now (`why`: the kill
     /// switch or the owner's resume) — off the async worker, on the blocking pool, where the config's
     /// lock is taken and the file written ([`persist_pause`]); in a test without a runtime, here.
     /// Writes go one at a time, and each writes what the state says when it runs, so a kill switch
@@ -8575,7 +9436,7 @@ impl Agent {
         }
     }
 
-    /// «Отвязать» on a person. A guest's binding — or any binding on a
+    /// «Убрать доступ» on a guest, «Отвязать» on the owner. A guest's binding — or any binding on a
     /// server older than roles — goes with `unbind`, at once. The owner's waits for the owner's
     /// confirmation in Telegram: `owner_request` `unbind_owner`, and the row says
     /// «Ждём подтверждения» until the server says how it went. Who is the owner is the server's
@@ -8606,14 +9467,18 @@ impl Agent {
                 ""
             }
         );
+        // Now, not at the server's answer: they may stay a guest through a party.
+        self.drop_whole_screen(move |id| id == uid, "«Убрать доступ» at the PC");
         send_to_backend(
             outgoing,
             AgentToServer::Unbind {
                 telegram_user_id: uid,
             },
         );
-        // A person removed at the PC (spec §10, origin `pc`): their keys leave the trusted list
-        // too. The owner's unbind above does not touch keys (he confirms in Telegram).
+        // Their keys leave the trusted list too: those that did not come through a party, or all of
+        // them when none holds the person as last known — the PC may hear no `binding_removed` for
+        // long. The owner's unbind above does not touch keys (he confirms in Telegram).
+        self.trusted.set_party_guests(self.party_guests());
         let live = self.trust_window_live();
         if self.admission_on() {
             // §10: the guest keys denied in memory at the press, then one write.
@@ -8627,6 +9492,98 @@ impl Agent {
         } else {
             self.trusted.untrust_guest(uid, live);
         }
+        // The removed keys' sessions end now: a party may hold the person, and then no
+        // `binding_removed` follows.
+        self.sweep_keys(outgoing);
+    }
+
+    /// `guest_reasons`: why a guest already on the list is one now. Only their `via` and `parties`
+    /// change here; the last reason's end is `binding_removed`, and the owner is never spoken of.
+    /// Not `binding_added`'s path: a pairing panel and a key waiting for a binding are untouched.
+    fn guest_reasons(
+        &mut self,
+        uid: i64,
+        personal: bool,
+        parties: Vec<String>,
+        personal_ended: bool,
+    ) {
+        use afklink_protocol::{BindingRole, BindingVia};
+        let was_personal = {
+            let mut s = lock(&self.state);
+            let known = s
+                .bindings
+                .iter_mut()
+                .find(|b| b.telegram_user_id == uid && b.role != Some(BindingRole::Owner));
+            known.map(|b| {
+                let was = !b.party_only();
+                b.via = (!personal).then_some(BindingVia::Party);
+                b.parties.clone_from(&parties);
+                was
+            })
+        };
+        let ended = was_personal.is_some_and(|was| personal_ended || (was && !personal));
+        tracing::info!(
+            telegram_user_id = uid,
+            known_guest = was_personal.is_some(),
+            was_personal,
+            personal,
+            parties = parties.len(),
+            personal_ended,
+            "guest_reasons: {}",
+            match (was_personal, ended) {
+                (None, _) => "not a guest on this PC's list (or the owner): ignored",
+                (_, true) => "personal access ended; the guest stays",
+                (_, false) => "the guest's reasons replaced",
+            }
+        );
+        if ended {
+            self.personal_access_ended(vec![uid], "guest_reasons");
+        }
+    }
+
+    /// `uids`' personal access ended while a party still holds them: what came with it goes —
+    /// their place in «Кто видит весь экран» and, by the grant token replaced, the owner's unused
+    /// permissions. Keys, attempts and sessions stay: the party lets them in.
+    fn personal_access_ended(&mut self, uids: Vec<i64>, why: &'static str) {
+        if uids.is_empty() {
+            return;
+        }
+        tracing::info!(
+            people = uids.len(),
+            why,
+            "personal access ended, the guests stay through a party: the whole screen is taken \
+             back and the grant token replaced"
+        );
+        let gone: std::collections::HashSet<i64> = uids.into_iter().collect();
+        self.drop_whole_screen(move |id| gone.contains(&id), why);
+        self.trusted.personal_access_ended(why);
+    }
+
+    /// The guests a party holds here, as last known: this run's list, or before its first one the
+    /// previous run's.
+    fn party_guests(&self) -> HashMap<i64, crate::viewer_keys::PartyHold> {
+        use crate::viewer_keys::{GroundId, PartyHold};
+        let s = lock(&self.state);
+        let list = if s.bindings_known {
+            &s.bindings
+        } else {
+            self.last_known_bindings.as_ref().unwrap_or(&s.bindings)
+        };
+        list.iter()
+            .filter(|b| b.party_only() || !b.parties.is_empty())
+            .filter(|b| b.role != Some(afklink_protocol::BindingRole::Owner))
+            .map(|b| {
+                let hold = PartyHold {
+                    parties: b
+                        .parties
+                        .iter()
+                        .filter_map(|p| GroundId::parse(p))
+                        .collect(),
+                    personal: !b.party_only(),
+                };
+                (b.telegram_user_id, hold)
+            })
+            .collect()
     }
 
     /// Open a request to the owner — unless one is in flight already (at most one per PC: the row
@@ -8653,7 +9610,9 @@ impl Agent {
     }
 
     /// `owner_changed`: the account named is the owner now and every other binding a guest; `None`
-    /// — the PC has no owner. The whole truth about roles, applied to every binding.
+    /// — the PC has no owner. The whole truth about roles, applied to every binding. The owner has no
+    /// guest's reasons: theirs are dropped, or a later change of owner would show them as a guest
+    /// only through a party.
     fn owner_changed(&mut self, owner: Option<i64>) {
         use afklink_protocol::BindingRole;
         let mut s = lock(&self.state);
@@ -8669,6 +9628,10 @@ impl Agent {
             if b.role != Some(role) {
                 changed += 1;
                 b.role = Some(role);
+            }
+            if role == BindingRole::Owner {
+                b.via = None;
+                b.parties.clear();
             }
         }
         let listed = owner.is_none_or(|o| s.bindings.iter().any(|b| b.telegram_user_id == o));
@@ -8696,12 +9659,25 @@ impl Agent {
     }
 
     /// Tell the per-session game-only decisions the server's list as it stands now (`why`: the
-    /// message that changed it). With «Только для гостей» on, a live session whose viewer's role
-    /// changed moves to its new mode at once (`crate::game_access`). Called wherever the list
+    /// message that changed it). A live session whose viewer's role changed moves to the mode it
+    /// calls for at once (`crate::game_access`), and whoever the list does not name loses the
+    /// whole screen for good; a role alone takes it from nobody. Called wherever the list
     /// changes: `agent_ready`, `binding_added`, `binding_removed`, `owner_changed`.
     fn sync_game_roles(&mut self, why: &str) {
-        let bindings = lock(&self.state).bindings.clone();
+        let mut s = lock(&self.state);
+        if s.bindings.is_empty() {
+            // Nobody is left of a reset that had left people.
+            s.access_reset = s.access_reset.filter(|r| *r != AccessReset::Half);
+        }
+        let bindings = s.bindings.clone();
+        drop(s);
         self.game_access.set_roles(&bindings, why);
+        let named: std::collections::BTreeSet<i64> =
+            bindings.iter().map(|b| b.telegram_user_id).collect();
+        self.drop_whole_screen(
+            move |id| !named.contains(&id),
+            "no binding on the server's list",
+        );
         // Device keys (spec §10, §10.2): the admission's copy of the server's word — who the PC
         // knows and whose attempts count — and with it the trust list's bound owners («owner on
         // this PC», the second step of «Разрешить»). A binding with no role (a server older than
@@ -8726,12 +9702,80 @@ impl Agent {
         }));
     }
 
+    /// Take the accounts `gone` names off «Кто видит весь экран» (`Config::whole_screen_guests`;
+    /// `cause`: why they go): in force at once, then saved and counted off the async worker. Back on
+    /// this PC, they see the games only until the owner chooses them again.
+    ///
+    /// Never waits for the config, which another thread holds for as long as its write takes: then
+    /// the game access alone takes them off, for good ([`crate::game_access::GameAccess::take_off`]),
+    /// and a thread of its own, watched (`crate::offload`), has the list and the file follow.
+    fn drop_whole_screen(&self, gone: impl Fn(i64) -> bool + Send + 'static, cause: &'static str) {
+        let emptied = {
+            let Some(mut c) = try_lock(&self.config) else {
+                let first = self.game_access.take_off(gone, cause);
+                tracing::debug!(
+                    cause,
+                    waits_already = !first,
+                    "«Кто видит весь экран»: the config is held elsewhere; taken off in force, the \
+                     list follows"
+                );
+                if first {
+                    let (config, access) = (self.config.clone(), self.game_access.clone());
+                    crate::offload::detach_for("whole-screen-list", cause, move || {
+                        settle_whole_screen(&config, &access);
+                    });
+                }
+                return;
+            };
+            if c.whole_screen_guests.is_empty() {
+                return;
+            }
+            let mut accounts = Vec::new();
+            c.whole_screen_guests.retain(|&id| {
+                let goes = gone(id);
+                if goes {
+                    accounts.push(id);
+                }
+                !goes
+            });
+            if accounts.is_empty() {
+                tracing::debug!(
+                    cause,
+                    listed = c.whole_screen_guests.len(),
+                    "«Кто видит весь экран»: nobody to take off the list"
+                );
+                return;
+            }
+            tracing::info!(
+                ?accounts,
+                cause,
+                "«Кто видит весь экран»: people taken off the list"
+            );
+            let policy = crate::game_access::GamePolicy::from_config(&c);
+            self.game_access.set_policy(policy, cause);
+            c.whole_screen_guests.is_empty()
+        };
+        let config = self.config.clone();
+        let job = move || save_whole_screen(&config, emptied);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(job)),
+            Err(_) => job(),
+        }
+    }
+
     /// The owner's Resume after the kill switch: session requests are accepted again, and the pause
     /// leaves config.json (the next start is not paused either).
-    fn resume(&mut self) {
+    fn resume(&mut self, source: PauseSource) {
         self.paused_journaled.clear();
-        if std::mem::replace(&mut lock(&self.state).paused, false) {
-            tracing::info!("connections resumed by the owner: session requests are accepted again");
+        let was_paused = lock(&self.state).paused;
+        self.set_pause(false, crate::config::PausePass::new());
+        if was_paused {
+            tracing::info!(
+                source = source.as_str(),
+                "connections resumed by the owner: session requests are accepted again"
+            );
+            self.admission.pause_lifted(&mut self.trusted);
+            self.record_pause_changed(false, source);
         } else {
             tracing::debug!("owner asked to resume while not paused: nothing to do");
         }
@@ -8818,6 +9862,7 @@ impl Agent {
             SessionSignal::Connected(id) => {
                 let started = {
                     let mut s = lock(&self.state);
+                    forget_way_hint(&mut s, "a session connected");
                     if let Some(info) = s.sessions.iter_mut().find(|x| x.session_id == id) {
                         info.connected = true;
                         // The first connect only: the timer counts from when the viewer took
@@ -8830,7 +9875,7 @@ impl Agent {
                             session = %id,
                             telegram_user_id = info.telegram_user_id,
                             timer_started = first,
-                            "session connected: the viewer is receiving"
+                            "session connected"
                         );
                         first.then(|| {
                             (
@@ -8844,11 +9889,13 @@ impl Agent {
                         None
                     }
                 };
-                // From now on, and not from its request, the game helper may act for it: an
-                // attempt that never connects never touches the game (`crate::game_access`).
-                self.game_access.connected(&id);
-                // The video came up: the session's entry in the journal opens now. Attempts that
-                // never got this far are not kept. «Только игра» is this session's own: with
+                if let Some(watch) = self.sessions.get(&id).and_then(|s| s.watch.as_ref()) {
+                    watch.0.connected(Instant::now());
+                }
+                self.let_helper_act(&id);
+                // The viewer's input is live: the session's entry in the journal opens now, and stays
+                // even if the capture never comes up. Attempts that never connected are not kept.
+                // «Только игра» is this session's own: with
                 // «Только для гостей» on, the owner's session is not one (`crate::game_access`).
                 if let (Some(journal), Some((user, name, username))) = (&self.journal, started) {
                     journal.session_started(
@@ -8865,6 +9912,12 @@ impl Agent {
                         crate::journal::now_ms(),
                     );
                 }
+            }
+            SessionSignal::CaptureUp(id) => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.capture_up = true;
+                }
+                self.let_helper_act(&id);
             }
             SessionSignal::Closed { id, end } => {
                 let reason = end.reason();
@@ -8894,13 +9947,28 @@ impl Agent {
                 } else {
                     self.journal_peer_end(&id, end);
                 }
-                self.end_session_with(&id, true, reason, peer_ended_detail(end), outgoing);
+                if let transport::PeerEnd::NoWay(hint) = end {
+                    // A pause or a replacement may have ended it while the route was read.
+                    let shown = self.sessions.contains_key(&id);
+                    tracing::info!(
+                        session = %id,
+                        hint = hint.as_str(),
+                        shown,
+                        "way hint: shown in the window if the session is still here"
+                    );
+                    if shown {
+                        lock(&self.state).way_hint = Some(hint);
+                    }
+                }
+                let ended_detail = peer_ended_detail(end);
+                self.tell_no_frame(&id, ended_detail.unwrap_or(reason));
+                self.end_session_with(&id, true, reason, ended_detail, outgoing);
             }
             SessionSignal::PipelineFailed { id, reason } => {
                 if self.sessions.contains_key(&id) {
                     tracing::warn!(
                         reason,
-                        "session {id}: the capture pipeline could not be brought back; ending it"
+                        "session {id}: the capture pipeline is given up on; ending it"
                     );
                     self.end_session(&id, true, reason, outgoing);
                 } else {
@@ -8910,6 +9978,26 @@ impl Agent {
                     );
                 }
             }
+        }
+    }
+
+    /// The game helper may act for `id` once it is connected and its capture is up, whichever comes
+    /// last: an attempt that never gets a picture never touches the game (`crate::game_access`).
+    fn let_helper_act(&self, id: &str) {
+        let capture_up = self.sessions.get(id).is_some_and(|s| s.capture_up);
+        let connected = lock(&self.state)
+            .sessions
+            .iter()
+            .any(|s| s.session_id == id && s.connected);
+        if capture_up && connected {
+            self.game_access.connected(id);
+        } else {
+            tracing::debug!(
+                session = id,
+                capture_up,
+                connected,
+                "the game helper does not act for the session yet"
+            );
         }
     }
 
@@ -8949,6 +10037,7 @@ impl Agent {
                         detail = v.detail.unwrap_or("-"),
                         "re-offer refused: the session ends"
                     );
+                    self.tell_refused(&session_id, v);
                     if live {
                         self.end_session_with(&session_id, true, v.code, v.detail, outgoing);
                     } else {
@@ -9024,7 +10113,12 @@ impl Agent {
         // instead (spec §3.4), the binding does not.
         let bound = is_bound(&lock(&self.state).bindings, request.telegram_user_id);
         let strict = self.admission_on() && self.admission_strict();
-        if !strict && !bound {
+        let pause = {
+            let s = lock(&self.state);
+            s.paused.then(|| s.pause_pass.clone())
+        };
+        // On pause the decision below refuses it in either mode, by the pause's own rule.
+        if !strict && !bound && pause.is_none() {
             tracing::warn!(
                 "offer for {session_id} from user {} no longer bound: ignoring",
                 request.telegram_user_id
@@ -9041,27 +10135,10 @@ impl Agent {
             );
             return;
         }
-        // The same belt for the pause: the kill switch clears `pending` and refuses new requests,
-        // so a request can only be here if that ever changes — and then it must not stream.
-        if lock(&self.state).paused {
-            tracing::info!(
-                session = %session_id,
-                reason = end_reason::PAUSED_ON_PC,
-                "offer for a request refused: connections are paused on this PC"
-            );
-            self.pending.remove(&session_id);
-            self.emit(AgentEvent::SessionEnded {
-                session_id: session_id.clone(),
-                reason: end_reason::PAUSED_ON_PC.into(),
-            });
-            send_to_backend(
-                outgoing,
-                AgentToServer::SessionEnd {
-                    session_id,
-                    reason: Some(end_reason::PAUSED_ON_PC.into()),
-                    detail: None,
-                },
-            );
+        let (uid, username) = (request.telegram_user_id, request.username.clone());
+        // Without the admission nobody can prove a key: a pause is closed to all.
+        if pause.is_some() && !self.admission_on() {
+            self.refuse_offer(session_id, crate::admission::Verdict::PAUSED, outgoing);
             return;
         }
 
@@ -9075,6 +10152,7 @@ impl Agent {
                     sdp: &offer_sdp,
                     proof: proof.as_ref(),
                     is_bound: bound,
+                    pause: pause.as_ref(),
                 },
                 now_ms,
             );
@@ -9106,10 +10184,23 @@ impl Agent {
                     .filter(|_| d.verdict.is_signed())
                     .map(|k| k.kid.clone()),
                 identity: d.identity.clone(),
+                on_pause: pause.is_some(),
             };
             match d.outcome {
                 crate::admission::Outcome::Refuse => {
-                    self.journal_declined(&session_id, d.verdict, proof.as_ref());
+                    if d.verdict == crate::admission::Verdict::PAUSED {
+                        self.journal_paused(uid, username.as_deref());
+                    } else if pause.is_some() {
+                        tracing::debug!(
+                            session = %session_id,
+                            reason = verdict_code(d.verdict),
+                            "connection journal: an offer on pause the viewer tries again with a \
+                             fresh number; not journaled"
+                        );
+                    } else {
+                        self.journal_declined(&session_id, d.verdict, proof.as_ref());
+                    }
+                    self.tell_refused(&session_id, d.verdict);
                     self.refuse_offer(session_id, d.verdict, outgoing);
                     return;
                 }
@@ -9196,6 +10287,32 @@ impl Agent {
         offer_sdp: String,
         outgoing: &mpsc::UnboundedSender<AgentToServer>,
     ) {
+        // Asked once the viewer is admitted, so nobody else learns of it. Unknown is not old: the
+        // capture is tried.
+        let too_old = self.windows_build.is_some_and(|b| b < OLDEST_WINDOWS_BUILD);
+        tracing::info!(
+            session = %session_id,
+            build = ?self.windows_build,
+            too_old,
+            "whether this Windows is too old to capture the screen; if it is, no peer is made"
+        );
+        if too_old {
+            self.drop_admitted_request(&session_id);
+            // The session's log closes, and no `SessionEnded` is announced: the desktop app reports
+            // that reason automatically, and this is no fault — it would be told every day.
+            let reason = end_reason::CAPTURE_ERROR;
+            self.log_ended(&session_id, reason);
+            let detail = refusal_detail(&session_id, Some(WINDOWS_OLD), None);
+            send_to_backend(
+                outgoing,
+                AgentToServer::SessionEnd {
+                    session_id,
+                    reason: Some(reason.into()),
+                    detail,
+                },
+            );
+            return;
+        }
         #[cfg(test)]
         if self.hold_peers {
             tracing::debug!(session = %session_id, "offer: a test holds the peer; still a request");
@@ -9203,10 +10320,17 @@ impl Agent {
         }
         // `pending` holds this session: checked just above, and nothing in between removes it. (Were
         // it gone, the viewer would be account 0: no role, so game-only would apply — the safe side.)
-        let (stun_servers, viewer, session_policy) = self
+        let (stun_servers, pc_relay, viewer, session_policy) = self
             .pending
             .get(&session_id)
-            .map(|p| (p.stun_servers.clone(), p.telegram_user_id, p.policy.clone()))
+            .map(|p| {
+                (
+                    p.stun_servers.clone(),
+                    p.pc_relay.clone(),
+                    p.telegram_user_id,
+                    p.policy.clone(),
+                )
+            })
             .unwrap_or_else(|| {
                 // Unreachable, as above; and were it reached, the compiled profile is the safe side.
                 tracing::warn!(
@@ -9215,6 +10339,7 @@ impl Agent {
                 );
                 (
                     Vec::new(),
+                    None,
                     0,
                     crate::quality_policy::SessionPolicy::fallback(
                         crate::quality_policy::FallbackReason::Absent,
@@ -9222,54 +10347,38 @@ impl Agent {
                 )
             });
         let setup_started = Instant::now();
-        let peer =
-            match transport::spawn_peer_with(&offer_sdp, stun_servers, self.link_shaper.clone())
-                .await
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!("failed to create peer: {e:#}");
-                    // The request is over: out of `pending` (it would hold the trusted devices'
-                    // window and keep a later offer of the id for a duplicate), and the admission
-                    // hears of its end now, not at the next loop turn.
-                    let had_request = self.pending.remove(&session_id).is_some();
-                    let admitted = self.admission_ids.remove(&session_id);
-                    self.keyed.remove(&session_id);
-                    if admitted {
-                        self.admission.session_ended(&mut self.trusted, &session_id);
-                    }
-                    tracing::debug!(
-                        session = %session_id,
-                        had_request,
-                        admitted,
-                        "offer: no peer; the request is dropped and the admission told"
-                    );
-                    self.emit(AgentEvent::SessionEnded {
-                        session_id: session_id.clone(),
-                        reason: end_reason::PEER_ERROR.into(),
-                    });
-                    // No peer, so no path to tell of.
-                    send_to_backend(
-                        outgoing,
-                        AgentToServer::SessionEnd {
-                            session_id,
-                            reason: Some(end_reason::PEER_ERROR.into()),
-                            detail: None,
-                        },
-                    );
-                    return;
-                }
-            };
+        let peer = match transport::spawn_peer_with(
+            &offer_sdp,
+            stun_servers,
+            pc_relay,
+            self.link_health.clone(),
+            self.link_shaper.clone(),
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("failed to create peer: {e:#}");
+                self.drop_admitted_request(&session_id);
+                self.emit(AgentEvent::SessionEnded {
+                    session_id: session_id.clone(),
+                    reason: end_reason::PEER_ERROR.into(),
+                });
+                // No peer, so no path to tell of.
+                send_to_backend(
+                    outgoing,
+                    AgentToServer::SessionEnd {
+                        session_id,
+                        reason: Some(end_reason::PEER_ERROR.into()),
+                        detail: None,
+                    },
+                );
+                return;
+            }
+        };
 
         // Relay the answer immediately.
-        let answered = send_to_backend(
-            outgoing,
-            AgentToServer::Sdp {
-                session_id: session_id.clone(),
-                sdp_type: SdpType::Answer,
-                sdp: peer.answer_sdp.clone(),
-            },
-        );
+        let answered = self.send_first_answer(&session_id, &peer.answer_sdp, outgoing);
         tracing::info!(
             session = %session_id,
             offer_bytes = offer_sdp.len(),
@@ -9280,7 +10389,7 @@ impl Agent {
         );
         // The answer is only queued: the relay task takes it to the socket once this task yields.
         // `start_pipeline` yields at its first blocking step (each runs on a thread of its own and
-        // is awaited), so the answer is on the wire while the capture comes up, never behind it.
+        // is awaited), so the answer is on the wire while the encoder and the input come up.
         self.start_pipeline(
             session_id,
             peer,
@@ -9292,8 +10401,103 @@ impl Agent {
         .await;
     }
 
+    /// An admitted request that gets no peer is over: out of `pending` (it would hold the trusted
+    /// devices' window and keep a later offer of the id for a duplicate), and the admission hears of
+    /// its end now, not at the next loop turn.
+    fn drop_admitted_request(&mut self, session_id: &str) {
+        let had_request = self.pending.remove(session_id).is_some();
+        let admitted = self.admission_ids.remove(session_id);
+        self.keyed.remove(session_id);
+        if admitted {
+            self.admission.session_ended(&mut self.trusted, session_id);
+        }
+        tracing::debug!(
+            session = session_id,
+            had_request,
+            admitted,
+            "offer: no peer; the request is dropped and the admission told"
+        );
+    }
+
+    /// The first answer of an admitted session, to the backend; whether it was queued. One the
+    /// paused PC let in says so (the server's cue to tell the owner), and is told of here too — the
+    /// journal and the desktop app's toast do not depend on the server.
+    fn send_first_answer(
+        &self,
+        session_id: &str,
+        answer_sdp: &str,
+        outgoing: &mpsc::UnboundedSender<AgentToServer>,
+    ) -> bool {
+        let on_pause = self.keyed.get(session_id).is_some_and(|k| k.on_pause);
+        let sent = send_to_backend(
+            outgoing,
+            AgentToServer::Sdp {
+                session_id: session_id.into(),
+                sdp_type: SdpType::Answer,
+                sdp: answer_sdp.into(),
+                on_pause: on_pause.then_some(true),
+            },
+        );
+        if on_pause {
+            self.tell_pause_entry(session_id);
+        }
+        sent
+    }
+
+    /// The owner's device came in on pause: the journal's line and [`AgentEvent::EnteredOnPause`].
+    fn tell_pause_entry(&self, session_id: &str) {
+        let Some((person, device)) = self
+            .key_record_of(session_id)
+            .map(|r| (r.person.clone(), crate::journal::TrustedDevice::of(r)))
+        else {
+            tracing::error!(
+                session = session_id,
+                "an entry on pause without its key's record: not journaled, no toast"
+            );
+            return;
+        };
+        let name = crate::person_name(
+            person.telegram_user_id,
+            person.first_name.as_deref(),
+            person.username.as_deref(),
+        );
+        tracing::info!(
+            session = session_id,
+            telegram_user_id = person.telegram_user_id,
+            kind = device.kind,
+            platform = device.platform,
+            journal = self.journal.is_some(),
+            "the paused PC let the owner's confirmed device in"
+        );
+        if let Some(journal) = &self.journal {
+            journal.trusted_event(
+                crate::journal::Kind::PausedEntry,
+                Some(crate::journal::Person {
+                    user: person.telegram_user_id,
+                    name: &name.text,
+                    username: person.username.as_deref(),
+                }),
+                Some(device.clone()),
+                crate::journal::now_ms(),
+            );
+        }
+        self.emit(AgentEvent::EnteredOnPause {
+            session_id: session_id.into(),
+            telegram_user_id: person.telegram_user_id,
+            name,
+            device,
+        });
+    }
+
+    /// The listed record of the key a session is signed with, while it is in the list.
+    fn key_record_of(&self, session_id: &str) -> Option<&crate::viewer_keys::KeyRecord> {
+        let kid = self.keyed.get(session_id)?.kid.as_ref()?;
+        Some(self.trusted.store()?.listed(kid)?.record)
+    }
+
     /// End a session whose setup failed before it was registered: the viewer told why (`reason`),
-    /// its peer closed, its capture decision dropped. Nothing else of it exists yet.
+    /// its peer closed, its capture decision dropped, its request gone. Nothing else of it exists
+    /// yet; the admission hears of its end at the loop's next reconcile, as of any that left.
     fn abort_setup(
         &mut self,
         session_id: String,
@@ -9302,11 +10506,15 @@ impl Agent {
         reason: &'static str,
         outgoing: &mpsc::UnboundedSender<AgentToServer>,
     ) {
+        // Left in `pending`, it would hold the trusted devices' window (`Self::trust_window_live`)
+        // until the next connection, with no session behind it.
+        let had_request = self.pending.remove(&session_id).is_some();
         tracing::debug!(
             session = %session_id,
             reason,
             setup_failed = true,
-            "session setup given up; the viewer is told why"
+            had_request,
+            "session setup given up; its request is dropped and the viewer is told why"
         );
         self.game_access.close(&session_id);
         close_peer(closer, &session_id);
@@ -9325,11 +10533,13 @@ impl Agent {
         );
     }
 
-    /// The rest of a session's start, its peer made and its answer queued: the encoder, the capture,
-    /// the input, the tasks, the registration. Every step that can block runs on a thread of its own
-    /// and is awaited under [`Self::setup_limit`] (`crate::offload::run_bounded`): a step that does
-    /// not come back in time ends the session with a reason, and the orchestrator carries on
-    /// serving.
+    /// The rest of a session's start, its peer made and its answer queued: the encoder, the input,
+    /// the tasks, the registration. The capture starts on the session's encode thread, awaited by
+    /// nobody (`crate::pipeline::start_first_capture`): the registered session gets its candidates,
+    /// re-offers and its end meanwhile, like any other. Every other step that can block runs on a
+    /// thread of its own and is awaited under [`Self::setup_limit`]
+    /// (`crate::offload::run_bounded`): a step that does not come back in time ends the session with
+    /// a reason, and the orchestrator carries on serving.
     async fn start_pipeline(
         &mut self,
         session_id: String,
@@ -9344,8 +10554,8 @@ impl Agent {
         // probe target before the controller exists reads it, and the controller is built on it.
         let policy = session_policy.policy.clone();
         // One limit for the blocking steps together, not one each: the orchestrator serves nothing
-        // else while it awaits them (every other session's signals wait in its queue), so three
-        // stuck steps must not cost three limits.
+        // else while it awaits them (every other session's signals wait in its queue), so two
+        // stuck steps must not cost two limits.
         let deadline = Instant::now() + self.setup_limit;
         let left = || deadline.saturating_duration_since(Instant::now());
 
@@ -9393,8 +10603,8 @@ impl Agent {
         //
         // What is captured is the owner's choice on this PC for this viewer, decided now and again
         // whenever it changes mid-session: the primary monitor, or the bound game's window only —
-        // with «Только для гостей» on, the latter for guests only, by the role the server gave the
-        // viewer's binding (`crate::game_access`). In game mode the monitor capturer is never made —
+        // the latter for everyone but the people who see the whole screen, by the viewer's account
+        // and role (`crate::game_access`). In game mode the monitor capturer is never made —
         // here or at any restart. See `crate::game`.
         let game_status = Arc::new(crate::game::GameStatus::new());
         let bindings = lock(&self.state).bindings.clone();
@@ -9440,6 +10650,7 @@ impl Agent {
         let places = Arc::new(if self.places_enabled {
             // Weak: the access keeps the session's cell (`set_places`) until the session ends.
             let access = Arc::downgrade(&self.game_access);
+            let listed = access.clone();
             places.with_games(crate::places::GamesSource {
                 table: self.window_table.clone(),
                 policy: Arc::new(move || {
@@ -9448,6 +10659,7 @@ impl Agent {
                         .map(|a| a.policy().games)
                         .unwrap_or_default()
                 }),
+                no_game: Arc::new(move || listed.upgrade().is_some_and(|a| a.no_game())),
                 launch: self.helper_launch.clone(),
             })
         } else {
@@ -9456,7 +10668,7 @@ impl Agent {
         if places.enabled() {
             self.game_access.set_places(&session_id, places.clone());
         }
-        let session_capture = crate::game::SessionCapture::new(
+        let mut session_capture = crate::game::SessionCapture::new(
             self.backends.clone(),
             capture_mode.clone(),
             game_status.clone(),
@@ -9468,8 +10680,7 @@ impl Agent {
             capture = %session_capture.mode().describe(),
             "capture mode at session start"
         );
-        // The encoder first, on a thread of its own: its library's start is not ours to bound. Made
-        // before the capture, so an encoder that cannot be had leaves no capture to stop.
+        // The encoder first, on a thread of its own: its library's start is not ours to bound.
         //
         // `encoder_error` on failure, the agreed spelling in `SESSION_END_REASONS`. This said
         // `encode_error`, which no viewer mapped; the Mini App still accepts both.
@@ -9550,14 +10761,18 @@ impl Agent {
         let counters = Arc::new(SessionCounters::default());
         target.set_target_kbps(opening.target_kbps);
         counters.lowest_height.store(start.max_h, Ordering::Relaxed);
+        // The watch for a person at the PC, from before the viewer's first input can be sent on: begun
+        // after it, it would take that input, the PC's last, for a person's.
+        let person = self.person.share();
         // The background hold: while the viewer's page is hidden past its grace, no video. Fed by
         // the event task (the viewer's `vis`, its input, `kf`, `vv`), run out by the control task,
         // published into `target` for the supervisor, the encode loop and the heartbeat. See
         // `crate::bg_hold`.
-        let bg = Arc::new(crate::bg_hold::BgHold::new(
-            session_id.clone(),
-            target.clone(),
-        ));
+        let watch = self.display_power.as_ref().map(|p| p.session());
+        let bg = Arc::new(
+            crate::bg_hold::BgHold::new(session_id.clone(), target.clone())
+                .with_watch(watch.as_ref().map(|w| w.0.clone())),
+        );
 
         // The viewer's resolution pin, on its way from the task that receives it to the task that
         // owns the ladder.
@@ -9612,70 +10827,9 @@ impl Agent {
         );
 
         let (frame_tx, frame_rx) = std::sync::mpsc::channel::<Frame>();
-        // Made and started on a thread of its own: a WGC start waits for its capture thread to come
-        // up (`D3D11CreateDevice`, `CreateForMonitor`, `StartCapture`) with no bound of its own. A
-        // clone of the sender, not the sender itself: the supervisor keeps the original for every
-        // capturer it may have to start in this one's place (see `crate::pipeline`). The session's
-        // `SessionCapture` goes along and comes back, for the supervisor.
-        let (sink, start_target) = (frame_tx.clone(), target.clone());
-        let late_sid = session_id.clone();
-        let started = run_bounded(
-            "capture-start",
-            &session_id,
-            left(),
-            move || {
-                let made = session_capture
-                    .make()
-                    .map_err(|e| ("capturer init", e))
-                    .and_then(|mut c| match c.start(sink, start_target) {
-                        Ok(()) => Ok(c),
-                        Err(e) => Err(("capture start", e)),
-                    });
-                (session_capture, made)
-            },
-            // A capture that came up after the session was given up: stopped at once, here.
-            move |(_, made)| {
-                if let Ok(mut c) = made {
-                    c.stop();
-                    tracing::warn!(
-                        session = %late_sid,
-                        "capture came up after its session was given up; stopped"
-                    );
-                }
-            },
-        )
-        .await;
-        let (session_capture, capturer) = match started {
-            Bounded::Done((session_capture, Ok(c))) => (session_capture, c),
-            Bounded::Done((_, Err((stage, e)))) => {
-                tracing::error!(session = %session_id, "{stage} failed: {e:#}");
-                self.abort_setup(
-                    session_id,
-                    &peer.closer,
-                    &peer.path,
-                    end_reason::CAPTURE_ERROR,
-                    outgoing,
-                );
-                return;
-            }
-            failed @ (Bounded::TimedOut | Bounded::Failed(_)) => {
-                tracing::error!(
-                    session = %session_id,
-                    limit_ms = self.setup_limit.as_millis() as u64,
-                    why = %failed.why_not(),
-                    "capture start did not come back; the session is given up"
-                );
-                self.abort_setup(
-                    session_id,
-                    &peer.closer,
-                    &peer.path,
-                    end_reason::CAPTURE_ERROR,
-                    outgoing,
-                );
-                return;
-            }
-        };
-        let capturer = Arc::new(Mutex::new(capturer));
+        // The encode thread below starts the capture in it.
+        let capturer: Arc<Mutex<Box<dyn Capturer>>> =
+            Arc::new(Mutex::new(Box::new(crate::pipeline::NotStarted)));
 
         let stop = Arc::new(AtomicBool::new(false));
         // Where this session's input may go, event by event: the desktop, or while game-only applies
@@ -9753,7 +10907,6 @@ impl Agent {
                     "session input did not open (the input driver's lock is held); the session is \
                      given up"
                 );
-                self.teardown_capture(&session_id, capturer);
                 self.abort_setup(
                     session_id,
                     &peer.closer,
@@ -9806,8 +10959,9 @@ impl Agent {
 
         // Encode thread (CPU-bound; std thread, not the async runtime).
         //
-        // It also supervises the pipeline it runs: a capture that died or stalled and an encoder
-        // that keeps failing are restarted from here, without ending the session, and given up on —
+        // It starts the session's capture first, for as long as that takes, and supervises the
+        // pipeline it runs: a capture that died or stalled and an encoder that keeps failing are
+        // restarted from here, without ending the session, and given up on —
         // ending the session with a reason — only when they cannot be brought back. See
         // `crate::pipeline` for what is observed and what each observation leads to.
         {
@@ -9819,15 +10973,8 @@ impl Agent {
             let stop = stop.clone();
             let target = target.clone();
             let counters = counters.clone();
-            let supervisor = crate::pipeline::Supervisor::new(
-                health.clone(),
-                session_capture,
-                capturer.clone(),
-                frame_tx,
-                target.clone(),
-                pending_kf.clone(),
-                Instant::now(),
-            );
+            let (health, capturer) = (health.clone(), capturer.clone());
+            let pending_kf = pending_kf.clone();
             let sess_ev_tx = self.sess_ev_tx.clone();
             let sid = session_id.clone();
             let viewer_kf = viewer_kf.clone();
@@ -9840,6 +10987,34 @@ impl Agent {
                     // session with a reason instead of a frozen picture.
                     let loop_stop = stop.clone();
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        match crate::pipeline::start_first_capture(
+                            &health,
+                            &mut session_capture,
+                            &capturer,
+                            &frame_tx,
+                            &target,
+                            &stop,
+                            &sid,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => return None,
+                            Err(reason) => return Some(reason),
+                        }
+                        if sess_ev_tx
+                            .send(SessionSignal::CaptureUp(sid.clone()))
+                            .is_err()
+                        {
+                            tracing::debug!("capture up, but the orchestrator is gone");
+                        }
+                        let supervisor = crate::pipeline::Supervisor::new(
+                            health.clone(),
+                            session_capture,
+                            capturer,
+                            frame_tx,
+                            target.clone(),
+                            pending_kf,
+                            Instant::now(),
+                        );
                         encode_loop(
                             encoder,
                             frame_rx,
@@ -9858,9 +11033,7 @@ impl Agent {
                                 "encode thread panicked: {}; ending the session",
                                 panic_message(panic.as_ref())
                             );
-                            Some(crate::pipeline::end_reason(
-                                afklink_protocol::PipelineCause::EncoderError,
-                            ))
+                            Some(end_reason::ENCODER_ERROR)
                         }
                     };
                     match reason {
@@ -10572,6 +11745,7 @@ impl Agent {
                                     session_id: sid.clone(),
                                     sdp_type: SdpType::Answer,
                                     sdp,
+                                    on_pause: None,
                                 },
                             ) {
                                 tracing::info!(
@@ -10695,14 +11869,19 @@ impl Agent {
             telegram_user_id = uid,
             setup_ms = setup_started.elapsed().as_millis() as u64,
             live = self.sessions.len() + 1,
-            "session started: capture, encoder and peer running"
+            "session started: encoder and peer running, the capture starting"
         );
+        let owner_device = self.admission_pin(&session_id).is_some_and(|p| p.owner_key);
 
         {
             // The name the toasts, the window and the journal show. `session_request` has no first
             // name, so the binding this session was admitted on supplies it
             // (`person_name::session_names`) — but a session signed by a key is the key record's
             // person (spec §3.4 step 10): its names too, whatever a binding of that id says now.
+            let device = self
+                .key_record_of(&session_id)
+                .map(crate::journal::TrustedDevice::of);
+            let on_pause = self.keyed.get(&session_id).is_some_and(|k| k.on_pause);
             let mut s = lock(&self.state);
             let (first_name, username) =
                 self.session_names_of(&s.bindings, &session_id, uid, username.clone());
@@ -10713,6 +11892,9 @@ impl Agent {
                 first_name,
                 connected: false,
                 connected_at: None,
+                owner_device,
+                device,
+                on_pause,
             });
         }
         self.emit(AgentEvent::SessionStarted {
@@ -10726,7 +11908,16 @@ impl Agent {
             panic!("a session start panics before its registration (a test)");
         }
         unregistered.disarm();
-        self.trusted.session_began("session", &session_id);
+        // A session signed by a confirmed owner key does not count against the trusted devices'
+        // window and does not move its token (`Trusted::session_began`).
+        if owner_device {
+            tracing::debug!(
+                session = %session_id,
+                "device keys: signed by a confirmed owner key; the window token stays"
+            );
+        } else {
+            self.trusted.session_began("session", &session_id);
+        }
         self.sessions.insert(
             session_id,
             Session {
@@ -10735,12 +11926,15 @@ impl Agent {
                 signals: peer.signals,
                 closer: peer.closer,
                 capturer,
+                capture_up: false,
                 stop,
                 input,
                 stats,
                 reach_start,
                 capture_mode,
                 path: peer.path,
+                _person: person,
+                watch,
                 #[cfg(test)]
                 places,
             },
@@ -10812,7 +12006,9 @@ impl Agent {
                 "final session report"
             );
             // Not decided any more, nor counted for the game helper (`crate::game_access`).
-            self.game_access.close(session_id);
+            if let Some(end) = self.game_access.close(session_id) {
+                self.keep_game_end(session_id, end);
+            }
             // The input's end and the capture's stop can each wait without bound — the driver's
             // slot lock, the WGC or game capture thread's join — so each goes to a thread of its
             // own and the orchestrator does not wait for either (`crate::offload`). Two threads,
@@ -10865,6 +12061,24 @@ impl Agent {
             let mut s = lock(&self.state);
             s.sessions.retain(|x| x.session_id != session_id);
         }
+    }
+
+    /// What a session that ended says of its game, into config.json's mark (the main view's line).
+    /// The config's lock and the file's write are waited for on a thread of its own, which the
+    /// exit waits for like the session's other teardowns.
+    fn keep_game_end(&mut self, session_id: &str, end: crate::game_access::GameEnd) {
+        use crate::game_access::GameOutcome;
+        let config = self.config.clone();
+        let at = crate::agent_events::now_ms();
+        let job = crate::offload::detach("game-mark", session_id, move || {
+            crate::config::change_game_line(&config, "a session on the game ended", |c| match end
+                .outcome
+            {
+                GameOutcome::Good => c.clear_game_mark(&end.game),
+                GameOutcome::Marked(kind) => c.mark_game(&end.game, kind, at),
+            });
+        });
+        self.keep_teardown(job);
     }
 
     /// A session's input ends on a thread of its own (`crate::offload::detach`), the orchestrator
@@ -11091,14 +12305,22 @@ fn refusal_detail(
     (!detail.is_empty()).then_some(detail)
 }
 
+/// Take [`AgentState::way_hint`] back: people get through again, or may.
+fn forget_way_hint(s: &mut AgentState, why: &'static str) {
+    if let Some(hint) = s.way_hint.take() {
+        tracing::info!(hint = hint.as_str(), why, "way hint: taken back");
+    }
+}
+
 /// `ended_detail` for a peer's own end (`SESSION_END_DETAILS.peer_closed`): the viewer said
-/// goodbye, or str0m closed by itself. `None` for any other end — the orchestrator's close
-/// ([`transport::PeerEnd::Closed`]) and the ends with a reason of their own.
+/// goodbye, str0m closed by itself, or nobody can reach this PC. `None` for any other end — the
+/// orchestrator's close ([`transport::PeerEnd::Closed`]) and the ends with a reason of their own.
 fn peer_ended_detail(end: transport::PeerEnd) -> Option<&'static str> {
     use afklink_protocol::metrics::ended_detail;
     match end {
         transport::PeerEnd::ViewerClosed => Some(ended_detail::VIEWER),
         transport::PeerEnd::RtcClosed => Some(ended_detail::RTC),
+        transport::PeerEnd::NoWay(hint) => Some(hint.as_str()),
         transport::PeerEnd::Closed
         | transport::PeerEnd::IceTimeout
         | transport::PeerEnd::RestartFailed
@@ -11109,10 +12331,10 @@ fn peer_ended_detail(end: transport::PeerEnd) -> Option<&'static str> {
 /// Stop a session's capture: on the teardown's own thread ([`Agent::teardown_capture`]), never on
 /// the orchestrator — the stop itself joins the capture's thread without a bound.
 ///
-/// `try_lock`, because the encode thread holds this lock across a capture restart, and a restart
-/// can wait on the WGC thread. If the lock is busy, the stop flag the caller has already set is
-/// enough: the encode thread checks it after the restart and stops the capture on its way out
-/// (`pipeline::Supervisor`'s `Drop`).
+/// `try_lock`, because the encode thread holds this lock across the capture's start and each restart,
+/// which can wait on the WGC thread. If the lock is busy, the stop flag the caller has already set is
+/// enough: the encode thread checks it after the start or restart and stops the capture itself
+/// (`pipeline::start_first_capture`, `pipeline::Supervisor`'s `Drop`).
 fn stop_capture(capturer: &Mutex<Box<dyn Capturer>>, session_id: &str) {
     let t0 = Instant::now();
     let how = match capturer.try_lock() {
@@ -11130,7 +12352,7 @@ fn stop_capture(capturer: &Mutex<Box<dyn Capturer>>, session_id: &str) {
             "stopped (lock poisoned)"
         }
         Err(std::sync::TryLockError::WouldBlock) => {
-            "left to the encode thread: the capture is mid-restart; it stops it on exit"
+            "left to the encode thread: the capture is starting or mid-restart; it stops it itself"
         }
     };
     tracing::debug!(
@@ -11205,7 +12427,10 @@ async fn heartbeat_task(
         Option<u32>,
     );
     let mut last: Option<Summary> = None;
-    let mut last_ps: Option<afklink_protocol::PlaceStates> = None;
+    let mut last_ps: (
+        Option<afklink_protocol::PlaceStates>,
+        Option<afklink_protocol::PlaceGaveUp>,
+    ) = (None, None);
     let mut stuck = false;
     let mut fatal_sent = false;
     // A fatal verdict is acted on only once the same stuck call has been seen fatal for a whole
@@ -11250,13 +12475,15 @@ async fn heartbeat_task(
         let states = places.states(&launch.launches());
         let launching = states
             .as_ref()
-            .map_or_else(|| launch.is_launching(), |(_, on_slot)| *on_slot);
-        hb.game = game.heartbeat().map(|g| g.with_launching(launching));
+            .map_or_else(|| launch.is_launching(), |states| states.launching);
+        hb.game = game
+            .heartbeat()
+            .map(|g| g.with_launching(launching).with_no_game(places.no_game()));
         // «Нужен драйвер на ПК» on the phone: the driver missing where it could be installed, and
         // the viewer's presses dropped by an administrator's window for want of it.
-        // Off the worker (`block_in_place`): the read takes the input driver's slot lock, which the
-        // focus watch and every injection hold across Win32 calls, and a stuck holder must not
-        // stop this worker's timers and I/O with it. Once a second: the hand-off's cost is nothing.
+        // It must not wait: the stuck call's limit is looked at below. The driver's slot lock, which
+        // the focus watch and every injection hold across Win32 calls, is only tried. Off the worker
+        // (`block_in_place`) for the highlight's write to config.json.
         let input = crate::input_session::blocking(|| reach.poll(&sid));
         hb.no_driver = input.driver == crate::traits::DriverPresence::Missing;
         hb.input_blocked = input.blocked;
@@ -11267,16 +12494,24 @@ async fn heartbeat_task(
         // The session's places (`crate::places`): the revision while this viewer is served them —
         // decided afresh now, so a guest put in game-only mode loses them in this very heartbeat
         // (rules 1 and 2). Absent otherwise, as from an agent before places.
-        let placed = places.heartbeat();
+        let on = places.placed();
+        let placed = on.as_ref().map(|(rev, _)| *rev);
         hb.pl = placed;
-        hb.ps = placed
-            .and(states.map(|(ps, _)| ps))
-            .filter(|ps| !ps.is_empty());
+        let (ps, gave_up) = placed
+            .and(states)
+            .map_or((None, None), |states| (Some(states.ps), states.gave_up));
+        hb.ps = ps.filter(|ps| !ps.is_empty());
+        let active = on.and_then(|(_, slot)| slot);
+        hb.gave_up = crate::places::gave_up_of(gave_up, active.as_deref());
         // Why the active window place gets no input, from the same status as the legacy `game`.
         hb.input_held = placed.and_then(|_| places.input_held(hb.game.as_ref(), &game));
-        if hb.ps != last_ps {
-            tracing::debug!(ps = ?hb.ps, "heartbeat: the places' states changed");
-            last_ps.clone_from(&hb.ps);
+        if hb.ps != last_ps.0 || hb.gave_up != last_ps.1 {
+            tracing::debug!(
+                ps = ?hb.ps,
+                gave_up = ?hb.gave_up,
+                "heartbeat: the places' states changed"
+            );
+            last_ps = (hb.ps.clone(), hb.gave_up);
         }
         // The same reading for the session's summary: the driver it had, the presses blocked.
         summary.note_reach(&input);
@@ -11319,7 +12554,7 @@ async fn heartbeat_task(
                     }
                 };
                 if !fatal_sent && now.saturating_duration_since(first_seen) >= confirm_after {
-                    let reason = crate::pipeline::end_reason(what.cause());
+                    let reason = what.end_reason();
                     tracing::error!(
                         call = what.as_str(),
                         for_ms,
@@ -11773,6 +13008,10 @@ fn deliver_input(
     sid: &str,
 ) -> Delivered {
     if input.held_back(ie) {
+        // A numbered move is acknowledged as one dropped, so the viewer's marker lets go of it.
+        if let InputMessage::Rel { s: Some(s), .. } = ie {
+            rel_ack.note(*s);
+        }
         tally.held_back();
         return Delivered::HeldBack;
     }
@@ -13511,11 +14750,9 @@ impl EncodeControl {
         Self { stop, feed: None }
     }
 
+    /// Not once the session is over: a frame being encoded as it ends is not handed on.
     fn admits_media(&self) -> bool {
-        if let Some(feed) = &self.feed {
-            return feed.permits();
-        }
-        true
+        !self.stop.load(Ordering::SeqCst) && self.feed.as_ref().is_none_or(|f| f.permits())
     }
 
     fn receive_latest(
@@ -13621,7 +14858,7 @@ fn encode_loop(
     let mut repeats = 0u64;
 
     let fatal = loop {
-        if control.stop.load(Ordering::SeqCst) || !control.admits_media() {
+        if !control.admits_media() {
             break None;
         }
         // Supervise, every time round, frame or no frame: a dead capture sends nothing, so waiting
@@ -14271,6 +15508,17 @@ fn encode_loop(
                 }
                 if !control.admits_media() {
                     break None;
+                }
+                // What may be shown changed while it was encoded («только игра» turned on): the
+                // frame stays here, and the next one sent cannot build on it.
+                if !sup.admits_frame() {
+                    tracing::debug!(
+                        keyframe = ef.is_keyframe,
+                        "an encoded frame is dropped unsent: its capture is no longer the one in \
+                         force; a keyframe is asked for"
+                    );
+                    pending_kf.store(true, Ordering::SeqCst);
+                    continue;
                 }
                 let sample = afklink_transport::MediaSample {
                     data: ef.data,
@@ -15148,6 +16396,7 @@ mod tests {
             },
             quality_profile: None,
             nonce_pc: None,
+            pc_relay: None,
         }
     }
 
@@ -15444,7 +16693,7 @@ mod tests {
         agent.sess_ev_rx = Some(rx);
     }
 
-    /// «Отвязать» on a guest takes the guest's trusted keys too (origin `pc`); on the owner it
+    /// «Убрать доступ» on a guest takes the guest's trusted keys too (origin `server`); on the owner it
     /// does not (he confirms in Telegram, and his keys are never the server's to touch).
     #[tokio::test]
     async fn guest_unbind_removes_their_trusted_keys_owner_unbind_does_not() {
@@ -15461,7 +16710,7 @@ mod tests {
         let reopened = crate::viewer_keys::TrustStore::open_in(&dir);
         assert!(matches!(reopened.lookup(&owner), Lookup::Active(_)));
         match reopened.lookup(&guest) {
-            Lookup::Removed(t) => assert_eq!(t.origin.as_str(), "pc"),
+            Lookup::Removed(t) => assert_eq!(t.origin.as_str(), "server"),
             other => panic!("the guest's key is not removed: {other:?}"),
         }
         let view = control.trusted_view();
@@ -15719,11 +16968,17 @@ mod tests {
             "a later pairing changes nothing"
         );
 
-        agent.handle_command(AgentCommand::KillSwitch, &tx).await;
+        agent
+            .handle_command(AgentCommand::KillSwitch(PauseSource::Window), &tx)
+            .await;
         agent.handle_server_msg(session_request("a", 7), &tx).await;
         agent.handle_server_msg(session_request("b", 7), &tx).await;
-        agent.handle_command(AgentCommand::Resume, &tx).await;
-        agent.handle_command(AgentCommand::KillSwitch, &tx).await;
+        agent
+            .handle_command(AgentCommand::Resume(PauseSource::Window), &tx)
+            .await;
+        agent
+            .handle_command(AgentCommand::KillSwitch(PauseSource::Window), &tx)
+            .await;
         agent.handle_server_msg(session_request("c", 7), &tx).await;
         agent
             .handle_server_msg(
@@ -16021,6 +17276,31 @@ mod tests {
             unknown.admit(&key, &desk, now),
             Admit::HoldBack { release: true }
         );
+    }
+
+    /// A numbered move held back under the access reset's question is acknowledged, as one dropped:
+    /// the viewer's marker does not wait for it.
+    #[test]
+    fn a_move_held_back_under_the_resets_question_is_acknowledged() {
+        use crate::own_windows::{tests, TrustWindows};
+        let windows = Arc::new(TrustWindows::default());
+        let role = crate::game_access::RoleCell::not_owner();
+        let guard = tests::trust_guard(role, &windows);
+        let desk = Arc::new(tests::Desk::default());
+        let input = InputSession::new(desk.clone()).with_own_window_guard(Arc::new(guard));
+        let (mut tally, counters) = (InputTally::default(), SessionCounters::default());
+        let rel_ack = crate::cursor_report::RelAck::new();
+        let (dx, dy, s, x, y) = (1.0, 1.0, Some(7), None, None);
+        let step = InputMessage::Rel { dx, dy, s, x, y };
+        let desktop = crate::places::InputTarget::Desktop;
+        windows.open_question();
+        assert_eq!(
+            deliver_input(&input, &step, desktop, &mut tally, &counters, &rel_ack, "s"),
+            Delivered::HeldBack
+        );
+        assert_eq!((tally.injected, tally.held_back), (0, 1));
+        assert!(desk.injected.lock().expect("injected").is_empty());
+        assert_eq!(rel_ack.get(), Some(7));
     }
 
     /// The own-window guard through the event task's last step: a held-back event is counted and
@@ -16821,6 +18101,53 @@ mod tests {
         ) {
             self.health.state()
         }
+    }
+
+    /// The session ends while a frame is being encoded: that frame is not handed to the peer.
+    #[test]
+    fn a_frame_being_encoded_as_the_session_ends_is_not_sent() {
+        let mut r = loop_rig();
+        r.frames(1);
+        r.wait_samples(1);
+        let stop = r.stop.clone();
+        lock(&r.encode).on_encode = Some(Box::new(move || stop.store(true, Ordering::SeqCst)));
+        r.frames(1);
+        assert_eq!(r.thread.join().expect("no panic"), None);
+        assert_eq!(lock(&r.encode).encoded, 2, "it was encoded");
+        assert!(r.media.try_recv().is_err(), "and not sent");
+    }
+
+    /// «Только игра» turned on while a frame of the desktop is being encoded: that frame is not handed
+    /// to the peer, a keyframe is asked for, and the next one sent is the game's.
+    #[test]
+    fn a_desktop_frame_being_encoded_as_game_only_is_turned_on_is_not_sent() {
+        let (mut r, x) = still_rig(crate::game::CaptureMode::Monitor);
+        r.marked(1);
+        r.sends(&[(1, true)], "the opening keyframe");
+        let modes = x.modes.clone();
+        lock(&r.encode).on_encode = Some(Box::new(move || {
+            let binding = Some(crate::game::fakes::binding());
+            modes.set(crate::game::CaptureMode::GameWindow { binding }, "test: on");
+        }));
+        {
+            // While this is held the capture cannot be replaced, which asks for a keyframe itself.
+            let world = lock(&r.capture);
+            let mut frame = crate::pipeline::fakes::test_frame();
+            frame.data[0] = 2;
+            let sink = world.sink.clone().expect("running");
+            sink.send(frame).expect("channel open");
+            r.wait_until("a keyframe to be asked for", |_| {
+                x.pending_kf.load(Ordering::SeqCst)
+            });
+            assert_eq!(lock(&r.encode).encoded, 2, "it was encoded");
+            drop(world);
+        }
+        r.wait_until("the game's capture", |r| {
+            lock(&r.capture).started_kinds.last() == Some(&"game")
+        });
+        r.marked(3);
+        r.sends(&[(3, true)], "the game's frame, not the desktop's");
+        r.finish();
     }
 
     /// A `kf` while a switch of monitors is in progress makes no keyframe of the old monitor, through
@@ -17909,6 +19236,7 @@ mod tests {
             lost: 3,
             delivered: 0,
             episodes: 1,
+            layout: None,
         };
         let blocked = next_heartbeat(&mut control, Duration::from_millis(1_500)).await;
         assert!(blocked.no_driver && blocked.input_blocked);
@@ -18312,6 +19640,225 @@ mod tests {
         );
     }
 
+    /// An agent in game-only with owner 1 and guests 2 and 3 on the server's list, and a live
+    /// session of guest 2.
+    fn whole_screen_agent() -> (Agent, AgentControl, Arc<crate::game::CaptureModeCell>) {
+        let (agent, control) = test_agent(None);
+        control.set_game_only(true).expect("saved");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agent = agent;
+        let _ = agent.take_agent_ready(&whole_screen_people(), &tx);
+        let cell = agent.game_access.open("s2", 2, &whole_screen_people());
+        (agent, control, cell)
+    }
+
+    fn whole_screen_people() -> Vec<BindingInfo> {
+        use afklink_protocol::BindingRole::{Guest, Owner};
+        vec![
+            role_binding(1, Some(Owner)),
+            role_binding(2, Some(Guest)),
+            role_binding(3, Some(Guest)),
+        ]
+    }
+
+    /// The list in config.json, once the write off the worker is there; bounded.
+    async fn whole_screen_saved(control: &AgentControl, expected: &[i64]) {
+        let path = lock(&control.config).path().expect("a file").to_path_buf();
+        let expected: std::collections::BTreeSet<i64> = expected.iter().copied().collect();
+        for _ in 0..500 {
+            let saved = Config::load_or_create_at(path.clone()).expect("reloads");
+            if saved.whole_screen_guests == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("config.json never said {expected:?}");
+    }
+
+    /// «Кто видит весь экран»: a guest's switch edits the list, the owner's the boolean (and off
+    /// takes his own place on the list away); each in force at once and saved. An account not on the
+    /// server's list is refused, however it is asked; turned off, anyone is.
+    #[tokio::test]
+    async fn a_persons_switch_edits_the_list_and_the_owners_the_boolean() {
+        use crate::game::CaptureMode::Monitor;
+        let (agent, control, guest) = whole_screen_agent();
+        control.set_whole_screen(2, true).expect("bound");
+        assert_eq!(guest.current().0, Monitor);
+        whole_screen_saved(&control, &[2]).await;
+        control.set_whole_screen(2, false).expect("off");
+        assert!(guest.current().0.is_game());
+        whole_screen_saved(&control, &[]).await;
+
+        control.set_whole_screen(1, true).expect("the owner");
+        assert!(control.game_only_for_guests() && control.whole_screen_guests().is_empty());
+        // On the list from when he was a guest: off clears both.
+        lock(&control.config).whole_screen_guests.insert(1);
+        control.set_whole_screen(1, false).expect("the owner");
+        assert!(!control.game_only_for_guests() && control.whole_screen_guests().is_empty());
+
+        // A stranger, and everyone before the server's list is heard.
+        assert!(control.set_whole_screen(9, true).is_err());
+        assert!(control.whole_screen_guests().is_empty());
+        let (_quiet, unheard) = test_agent(None);
+        assert!(unheard.set_whole_screen(2, true).is_err());
+        drop(agent);
+    }
+
+    /// The permission lives while the person stays bound: gone with the binding — at
+    /// `binding_removed` and at an `agent_ready` that names them no more — and not back with it. A
+    /// window still open cannot switch it on for someone gone. A role change alone takes it from
+    /// nobody.
+    #[tokio::test]
+    async fn the_whole_screen_goes_with_the_binding_and_not_with_a_role() {
+        use crate::game::CaptureMode::Monitor;
+        use afklink_protocol::BindingRole;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (mut agent, control, _) = whole_screen_agent();
+        control.set_whole_screen(2, true).expect("bound");
+        control.set_whole_screen(3, true).expect("bound");
+        for owner in [Some(2), None, Some(1)] {
+            agent
+                .handle_server_msg(
+                    ServerToAgent::OwnerChanged {
+                        telegram_user_id: owner,
+                    },
+                    &tx,
+                )
+                .await;
+            assert_eq!(control.whole_screen_guests(), [2, 3].into(), "{owner:?}");
+        }
+
+        agent
+            .handle_server_msg(
+                ServerToAgent::BindingRemoved {
+                    telegram_user_id: 2,
+                },
+                &tx,
+            )
+            .await;
+        assert_eq!(control.whole_screen_guests(), [3].into());
+        assert!(control.set_whole_screen(2, true).is_err(), "a stale window");
+        whole_screen_saved(&control, &[3]).await;
+        agent
+            .handle_server_msg(
+                ServerToAgent::BindingAdded {
+                    telegram_user_id: 2,
+                    username: None,
+                    first_name: Some("n2".into()),
+                    role: Some(BindingRole::Guest),
+                    via: None,
+                    parties: Vec::new(),
+                },
+                &tx,
+            )
+            .await;
+        let bindings = lock(&agent.state).bindings.clone();
+        let back = agent.game_access.open("s-back", 2, &bindings);
+        assert!(back.current().0.is_game(), "back, and the games only");
+        let other = agent.game_access.open("s3", 3, &bindings);
+        assert_eq!(other.current().0, Monitor, "the other keeps theirs");
+
+        // Removed while this PC was away: the next list says so.
+        let _ = agent.take_agent_ready(&whole_screen_people()[..2], &tx);
+        assert!(control.whole_screen_guests().is_empty());
+        whole_screen_saved(&control, &[]).await;
+    }
+
+    /// «Убрать доступ» and «Удалить человека» at the PC take the whole screen at the press: the binding
+    /// may stay through a party, and the server may be away. The owner's request takes nothing.
+    #[tokio::test]
+    async fn unbinding_or_removing_a_person_takes_the_whole_screen_at_the_press() {
+        use crate::game::CaptureMode::Monitor;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (mut agent, control, guest) = whole_screen_agent();
+        for remove in [false, true] {
+            control.set_whole_screen(2, true).expect("bound");
+            control.set_whole_screen(3, true).expect("bound");
+            assert_eq!(guest.current().0, Monitor);
+            let command = if remove {
+                let (reply, _answer) = tokio::sync::oneshot::channel();
+                AgentCommand::Trusted(crate::trusted::TrustedRequest {
+                    ask: crate::trusted::TrustedAsk::RemovePerson {
+                        telegram_user_id: 2,
+                    },
+                    reply,
+                })
+            } else {
+                AgentCommand::Unbind(2)
+            };
+            agent.handle_command(command, &tx).await;
+            assert!(guest.current().0.is_game(), "remove {remove}");
+            assert_eq!(control.whole_screen_guests(), [3].into());
+            whole_screen_saved(&control, &[3]).await;
+            // Still bound (a party keeps them): the server's list says nothing new.
+            let _ = agent.take_agent_ready(&whole_screen_people(), &tx);
+            assert!(guest.current().0.is_game(), "remove {remove}");
+        }
+        while rx.try_recv().is_ok() {}
+        lock(&control.config).whole_screen_guests.insert(1);
+        agent.handle_command(AgentCommand::Unbind(1), &tx).await;
+        assert_eq!(control.whole_screen_guests(), [1, 3].into());
+    }
+
+    /// A pause and its end are nothing to the list: it stays as it was, a chosen guest who connects
+    /// after them sees the whole screen, and one not chosen the games only.
+    #[tokio::test]
+    async fn a_pause_and_its_end_leave_the_whole_screens_list() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (mut agent, control, _) = whole_screen_agent();
+        control.set_whole_screen(2, true).expect("bound");
+        for (command, paused) in [
+            (AgentCommand::KillSwitch(PauseSource::Window), true),
+            (AgentCommand::Resume(PauseSource::Window), false),
+        ] {
+            agent.handle_command(command, &tx).await;
+            agent.pause_saved().await;
+            assert_eq!(lock(&agent.state).paused, paused);
+            assert_eq!(control.whole_screen_guests(), [2].into());
+            whole_screen_saved(&control, &[2]).await;
+        }
+        let people = whole_screen_people();
+        let starts_in_game = |id: &str, uid| {
+            let cell = agent.game_access.open(id, uid, &people);
+            cell.current().0.is_game()
+        };
+        assert!(!starts_in_game("after-2", 2));
+        assert!(starts_in_game("after-3", 3));
+    }
+
+    /// The list's counter says when it gets its first person and when its last one goes, never who;
+    /// the owner's switch counts as «Только для гостей» always did.
+    #[test]
+    fn the_whole_screens_list_is_counted_when_someone_is_on_it() {
+        use afklink_protocol::metrics::{AgentEventKind, PcSettingKey, PcSettingValue};
+        let queue = Arc::new(crate::agent_events::EventQueue::in_memory());
+        crate::agent_events::record_on_this_thread(Some(queue.clone()));
+        let (agent, control, _) = whole_screen_agent();
+        for (id, on) in [(2, true), (2, true), (3, true), (2, false), (3, false)] {
+            control.set_whole_screen(id, on).expect("bound");
+        }
+        control.set_whole_screen(1, true).expect("the owner");
+        control.set_whole_screen(2, true).expect("bound");
+        agent.drop_whole_screen(|id| id == 2, "test");
+        agent.drop_whole_screen(|id| id == 2, "test: nobody now");
+        crate::agent_events::record_on_this_thread(None);
+        let list = PcSettingKey::WholeScreenGuests;
+        let expected = [
+            (PcSettingKey::GameOnly, true),
+            (list, true),
+            (list, false),
+            (PcSettingKey::GameOnlyForGuests, true),
+            (list, true),
+            (list, false),
+        ];
+        let seen: Vec<_> = queue.waiting().into_iter().map(|e| e.event).collect();
+        let expected = expected.map(|(key, on)| AgentEventKind::PcSettingChanged {
+            key,
+            value: PcSettingValue::Flag(on),
+        });
+        assert_eq!(seen, expected);
+    }
+
     /// The launch exe the owner chose belongs to its game: kept when the same game's window is
     /// chosen again, forgotten with another game or none.
     #[test]
@@ -18462,6 +20009,7 @@ mod tests {
                         turn,
                         quality_profile: profile,
                         nonce_pc: None,
+                        pc_relay: None,
                     },
                     &tx,
                 )
@@ -18480,6 +20028,57 @@ mod tests {
         assert_eq!(broken.source, QualityProfileSource::Fallback);
         assert_eq!(broken.reason, Some(FallbackReason::Invalid));
         assert_eq!(*broken.policy, QualityPolicy::fallback());
+    }
+
+    /// The PC's own relay goes from the request to the peer, which refuses one at an address of the
+    /// PC's own network; one that does not read costs the field and not the session. Its credential
+    /// is in no line.
+    #[tokio::test]
+    async fn the_pcs_own_relay_reaches_the_peer_and_a_bad_one_costs_only_itself() {
+        use afklink_transport::str0m::media::{Direction, MediaKind};
+        let (mut agent, tx, mut rx) = harness();
+        lock(&agent.state).bindings =
+            vec![role_binding(42, Some(afklink_protocol::BindingRole::Owner))];
+        let good = serde_json::json!({
+            "id": "eu1",
+            "urls": ["turn:relay.example:3478?transport=tcp"],
+            "username": "1900000000:s:pc",
+            "credential": "very-secret",
+            "relay_ip": "192.168.0.7",
+        });
+        let mut bad = good.clone();
+        bad["relay_ip"] = "very-secret".into();
+        let log = crate::quality_policy::log_capture::start();
+        for (id, wire) in [("good", good), ("bad", bad)] {
+            let mut request = session_request(id, 42);
+            let ServerToAgent::SessionRequest { pc_relay, .. } = &mut request else {
+                unreachable!("a session_request");
+            };
+            *pc_relay = Some(serde_json::from_value(wire).expect("whatever it is"));
+            tracing::debug!("{request:?}");
+            agent.handle_server_msg(request, &tx).await;
+        }
+        let relay = |id: &str| agent.pending.get(id).expect("accepted").pc_relay.clone();
+        assert_eq!(relay("good").expect("read").id, "eu1");
+        assert_eq!(relay("bad"), None);
+
+        let mut viewer = afklink_transport::str0m::Rtc::new(Instant::now());
+        let mut api = viewer.sdp_api();
+        api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (sdp, _pending) = api.apply().expect("an offer");
+        agent
+            .handle_server_msg(offer("good", &sdp.to_sdp_string()), &tx)
+            .await;
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|m| matches!(m, AgentToServer::Sdp { .. })),
+            "the session goes on"
+        );
+        let text = log.text();
+        assert!(text.contains("own relay: refused"), "{text}");
+        assert!(text.contains("pc_relay is not what the contract says"));
+        assert!(!text.contains("very-secret") && !text.contains("1900000000"));
+        agent.end_session("good", false, "test over", &tx);
     }
 
     /// The contract's reference profile, as the server would send it.
@@ -18513,6 +20112,7 @@ mod tests {
                 turn,
                 quality_profile: Some(reference_profile()),
                 nonce_pc: None,
+                pc_relay: None,
             }
         };
         let log = crate::quality_policy::log_capture::start();
@@ -18660,7 +20260,9 @@ mod tests {
             .await;
         assert!(agent.pending.contains_key("s2"));
 
-        agent.handle_command(AgentCommand::KillSwitch, &tx).await;
+        agent
+            .handle_command(AgentCommand::KillSwitch(PauseSource::Window), &tx)
+            .await;
         assert!(lock(&agent.state).paused);
         assert!(agent.sessions.is_empty());
         assert!(agent.pending.is_empty(), "an unanswered request ends too");
@@ -18721,7 +20323,9 @@ mod tests {
         );
 
         // Resumed: the next request waits for its offer as usual.
-        agent.handle_command(AgentCommand::Resume, &tx).await;
+        agent
+            .handle_command(AgentCommand::Resume(PauseSource::Window), &tx)
+            .await;
         assert!(!lock(&agent.state).paused);
         agent
             .handle_server_msg(session_request("s4", 42), &tx)
@@ -18813,7 +20417,9 @@ mod tests {
     #[tokio::test]
     async fn end_sessions_on_a_pause_keeps_the_pause() {
         let (mut agent, tx, _rx) = harness();
-        agent.handle_command(AgentCommand::KillSwitch, &tx).await;
+        agent
+            .handle_command(AgentCommand::KillSwitch(PauseSource::Window), &tx)
+            .await;
         agent.handle_command(AgentCommand::EndSessions, &tx).await;
         assert!(lock(&agent.state).paused, "only «Возобновить» resumes");
     }
@@ -18835,7 +20441,9 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let path = lock(&control.config).path().expect("a file").to_path_buf();
         assert!(!lock(&control.state).paused);
-        agent.handle_command(AgentCommand::KillSwitch, &tx).await;
+        agent
+            .handle_command(AgentCommand::KillSwitch(PauseSource::Window), &tx)
+            .await;
         assert!(lock(&control.state).paused, "in force at once");
         // Written on the blocking pool, after the teardown.
         assert!(agent.pause_save.is_some(), "handed to the blocking pool");
@@ -18844,13 +20452,19 @@ mod tests {
         let on_disk = Config::load_or_create_at(path.clone()).expect("reloads");
         assert!(on_disk.paused, "and on disk");
         // A second press changes nothing on disk (and writes nothing: logged as so).
-        agent.handle_command(AgentCommand::KillSwitch, &tx).await;
+        agent
+            .handle_command(AgentCommand::KillSwitch(PauseSource::Window), &tx)
+            .await;
         agent.pause_saved().await;
         // A pause and a resume in quick succession, the writes in whatever order the pool takes
         // them: the file ends as the state.
-        agent.handle_command(AgentCommand::Resume, &tx).await;
+        agent
+            .handle_command(AgentCommand::Resume(PauseSource::Window), &tx)
+            .await;
         let resumed = agent.pause_save.take();
-        agent.handle_command(AgentCommand::KillSwitch, &tx).await;
+        agent
+            .handle_command(AgentCommand::KillSwitch(PauseSource::Window), &tx)
+            .await;
         agent.pause_saved().await;
         if let Some(write) = resumed {
             write.await.expect("the resume's write");
@@ -18898,7 +20512,8 @@ mod tests {
         }
 
         // «Возобновить»: accepted again, and the file does not pause the next start.
-        next.handle_command(AgentCommand::Resume, &tx).await;
+        next.handle_command(AgentCommand::Resume(PauseSource::Window), &tx)
+            .await;
         next.pause_saved().await;
         assert!(!lock(&control.state).paused);
         assert!(!lock(&control.config).paused);
@@ -19028,6 +20643,7 @@ mod tests {
                 signals: signal_tx,
                 closer,
                 capturer: Arc::new(Mutex::new(Box::new(NoopCapturer) as Box<dyn Capturer>)),
+                capture_up: true,
                 stop: Arc::new(AtomicBool::new(false)),
                 input: Arc::new(InputSession::new(agent.backends.injector.clone())),
                 stats: StatsSource::new(
@@ -19038,6 +20654,8 @@ mod tests {
                 reach_start: crate::traits::InputReach::default(),
                 capture_mode,
                 path: Arc::new(transport::PeerPathCell::default()),
+                _person: agent.person.share(),
+                watch: None,
                 places: Arc::new(crate::places::PlacesCell::disabled(id)),
             },
         );
@@ -19048,8 +20666,126 @@ mod tests {
             first_name: None,
             connected: true,
             connected_at: Some(Instant::now()),
+            owner_device: false,
+            device: None,
+            on_pause: false,
         });
         FakePeer { signals, close }
+    }
+
+    /// Each way session `s1` ends, and the agent, unless it is gone with it. Its pause is waited for
+    /// before it is dropped: written later, it would leave the test's folder behind.
+    type End = fn(Agent, &mpsc::UnboundedSender<AgentToServer>) -> Option<Agent>;
+    const SESSION_ENDS: [(&str, End); 6] = [
+        ("the peer", |mut a, tx| {
+            let id = "s1".into();
+            let end = transport::PeerEnd::IceTimeout;
+            a.handle_session_signal(SessionSignal::Closed { id, end }, tx);
+            Some(a)
+        }),
+        ("the kill switch", |mut a, tx| {
+            a.kill_switch(PauseSource::Window, tx);
+            Some(a)
+        }),
+        ("ended on this PC", |mut a, tx| {
+            a.end_sessions(tx);
+            Some(a)
+        }),
+        ("the access reset", |mut a, tx| {
+            lock(&a.state).connected = true;
+            a.reset_access(tx);
+            Some(a)
+        }),
+        ("the backend", |mut a, tx| {
+            a.end_session("s1", false, end_reason::AGENT_ENDED, tx);
+            Some(a)
+        }),
+        ("the orchestrator dropped", |a, _tx| {
+            drop(a);
+            None
+        }),
+    ];
+
+    /// A session as the agent really starts it has the PC watched for a person from its start, before
+    /// its peer connects, until its end, whatever ends it and whether it ever connected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_started_session_has_the_pc_watched_from_its_start_until_any_end_of_it() {
+        for (what, end) in SESSION_ENDS {
+            for connects in [0, 1, 2] {
+                let mut r = places_rig(false, false);
+                let person = crate::person_at_pc::PersonWatch::unlooked();
+                r.agent.person = person.clone();
+                let (_ends, _wire) = r.start_as("s1", 42).await;
+                assert_eq!(person.shares(), 1, "{what}: before its connect");
+                for _ in 0..connects {
+                    r.agent
+                        .handle_session_signal(SessionSignal::Connected("s1".into()), &r.tx);
+                    assert_eq!(person.shares(), 1, "{what}");
+                }
+                let left = end(r.agent, &r.tx);
+                assert_eq!(person.shares(), 0, "{what}, {connects} connects");
+                if let Some(mut agent) = left {
+                    agent.pause_saved().await;
+                }
+            }
+        }
+    }
+
+    /// A session as the agent really starts it counts as watching the PC's display from its connect,
+    /// not while its page is held hidden, and until its end, whatever ends it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_started_session_watches_the_display_but_while_held_until_any_end_of_it() {
+        for (what, end) in SESSION_ENDS {
+            let mut r = places_rig(false, false);
+            let power = crate::display_power::DisplayPower::new(false, false);
+            r.agent = r.agent.with_display_power(power.clone());
+            let (_ends, _wire) = r.start_as("s1", 42).await;
+            assert_eq!(power.watching(), 0, "{what}: not before its connect");
+            r.agent
+                .handle_session_signal(SessionSignal::Connected("s1".into()), &r.tx);
+            assert_eq!(power.watching(), 1, "{what}");
+            let bg = r.agent.sessions["s1"].stats.bg.clone();
+            let now = Instant::now();
+            bg.on_vis(true, None, now);
+            bg.poll(now + crate::bg_hold::BG_HOLD_GRACE, None)
+                .expect("held");
+            assert_eq!(power.watching(), 0, "{what}: held");
+            bg.on_vis(false, None, now + crate::bg_hold::BG_HOLD_GRACE);
+            assert_eq!(power.watching(), 1, "{what}: back");
+            let left = end(r.agent, &r.tx);
+            assert_eq!(power.watching(), 0, "{what}");
+            if let Some(mut agent) = left {
+                agent.pause_saved().await;
+            }
+        }
+    }
+
+    /// The pause, «Прервать сеанс» and the access reset at the PC ask for the ordinary screen, a
+    /// session live or not.
+    #[tokio::test]
+    async fn the_pause_and_the_sessions_ended_here_ask_for_the_ordinary_screen() {
+        let ended = "sessions ended on this PC";
+        for (what, why) in [
+            ("the pause", "the pause"),
+            ("the end", ended),
+            ("the access reset", ended),
+        ] {
+            for live in [false, true] {
+                let (agent, tx, _rx) = harness();
+                let power = crate::display_power::DisplayPower::new(true, false);
+                let mut agent = agent.with_display_power(power.clone());
+                let _peer = live.then(|| live_session(&mut agent, "s1"));
+                assert_eq!(power.shown_for(), None);
+                lock(&agent.state).connected = true;
+                let command = match what {
+                    "the pause" => AgentCommand::KillSwitch(PauseSource::Window),
+                    "the end" => AgentCommand::EndSessions,
+                    _ => AgentCommand::ResetAccess,
+                };
+                agent.handle_command(command, &tx).await;
+                assert_eq!(power.shown_for(), Some(why), "{what}, live: {live}");
+            }
+        }
     }
 
     /// An injector that counts its full releases.
@@ -19241,8 +20977,10 @@ mod tests {
     /// The stall watch's view of the orchestrator (`crate::step_watch`): a command stuck in its
     /// handling — a synchronous wait on the config's lock, as a stuck save would leave it — is
     /// named, what and kind, for as long as it lasts, and gone once it ends. Through the real
-    /// signaling client and `serve`; the test waits with the thread's own sleeps, never the
-    /// runtime's timers (a worker blocked in a task stops them). Every wait bounded.
+    /// signaling client and `serve`; with the lock held, the test waits with the thread's own
+    /// sleeps, never the runtime's timers (a worker blocked in a task stops them). It takes the
+    /// lock only once the backend has the connection's `device_name`: the orchestrator reads the
+    /// config for that message before it serves, outside any step. Every wait bounded.
     #[test]
     fn a_command_stuck_in_its_handling_is_named_by_the_step_watch() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -19257,7 +20995,7 @@ mod tests {
         let (agent, control) = test_agent(Some(url));
         let steps = agent.step_watch();
         let running = rt.spawn(agent.run());
-        let ws = rt.block_on(accept_agent(&listener));
+        let mut ws = rt.block_on(accept_agent(&listener));
         let until = |what: &str, done: &dyn Fn() -> bool| {
             let deadline = Instant::now() + Duration::from_secs(10);
             while !done() {
@@ -19265,7 +21003,13 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        until("the link", &|| lock(&control.state).connected);
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while next_frame(&mut ws).await["type"] != "device_name" {}
+            })
+            .await
+            .expect("the PC's name reaches the backend in time");
+        });
 
         let held = lock(&control.config);
         control
@@ -19404,27 +21148,34 @@ mod tests {
         );
     }
 
-    /// The game helper may act for a session only from its connect — str0m's `Connected`, the
-    /// viewer receiving — not from its request (an attempt that never connected must not let it
-    /// launch the game).
+    /// The game helper may act for a session only once it is connected and its capture is up,
+    /// whichever comes last: an attempt that never got a picture must not let it launch the game.
     #[tokio::test]
-    async fn the_game_helper_counts_a_session_from_its_connect() {
-        let (mut agent, tx, _rx) = harness();
-        agent.game_access.set_policy(
-            crate::game_access::GamePolicy {
-                game_only: true,
-                for_guests: false,
-                games: Vec::new(),
-            },
-            "test: game-only on",
-        );
-        let bindings = lock(&agent.state).bindings.clone();
-        let _cell = agent.game_access.open("s1", 42, &bindings);
-        let seen = agent.game_access.helper_sessions();
-        assert!(seen.game_only.is_empty(), "{seen:?}");
-        assert_eq!(seen.game_only_connecting, ["s1"]);
-        agent.handle_session_signal(SessionSignal::Connected("s1".into()), &tx);
-        assert_eq!(agent.game_access.game_only_sessions(), ["s1"]);
+    async fn the_game_helper_counts_a_session_from_its_connect_and_its_capture() {
+        let connected: fn() -> SessionSignal = || SessionSignal::Connected("s1".into());
+        let capture_up: fn() -> SessionSignal = || SessionSignal::CaptureUp("s1".into());
+        for order in [[connected, capture_up], [capture_up, connected]] {
+            let (mut agent, tx, _rx) = harness();
+            agent.game_access.set_policy(
+                crate::game_access::GamePolicy {
+                    no_game: false,
+                    game_only: true,
+                    for_guests: false,
+                    whole_screen: Default::default(),
+                    games: Vec::new(),
+                },
+                "test: game-only on",
+            );
+            let _peer = live_session(&mut agent, "s1");
+            agent.sessions.get_mut("s1").expect("live").capture_up = false;
+            lock(&agent.state).sessions[0].connected = false;
+            agent.handle_session_signal(order[0](), &tx);
+            let seen = agent.game_access.helper_sessions();
+            assert!(seen.game_only.is_empty(), "{seen:?}");
+            assert_eq!(seen.game_only_connecting, ["s1"]);
+            agent.handle_session_signal(order[1](), &tx);
+            assert_eq!(agent.game_access.game_only_sessions(), ["s1"]);
+        }
     }
 
     /// A peer that ends reports why, and that is the session's end reason: a grace window that ran
@@ -19976,8 +21727,12 @@ mod tests {
         agent
             .handle_server_msg(session_request("p3", 42), &tx)
             .await;
-        agent.handle_command(AgentCommand::KillSwitch, &tx).await;
-        agent.handle_command(AgentCommand::Resume, &tx).await;
+        agent
+            .handle_command(AgentCommand::KillSwitch(PauseSource::Window), &tx)
+            .await;
+        agent
+            .handle_command(AgentCommand::Resume(PauseSource::Window), &tx)
+            .await;
         // A setup that fails: an offer str0m cannot parse.
         agent
             .handle_server_msg(session_request("s0", 42), &tx)
@@ -20017,6 +21772,7 @@ mod tests {
                 telegram_user_id: 42,
                 username: None,
                 stun_servers: vec![],
+                pc_relay: None,
                 policy: crate::quality_policy::SessionPolicy::fallback(
                     crate::quality_policy::FallbackReason::Absent,
                 ),
@@ -20159,6 +21915,27 @@ mod tests {
         tcp: tokio::net::TcpStream,
         bindings: &str,
     ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        handshake_saying(tcp, bindings, "").await
+    }
+
+    /// [`accept_agent`] by a server that sees the PC in Russia.
+    async fn accept_agent_in_russia(
+        listener: &tokio::net::TcpListener,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("the agent connects in time")
+            .expect("accept");
+        let bindings = r#"[{"telegram_user_id":42,"username":null,"first_name":null}]"#;
+        handshake_saying(tcp, bindings, r#","way":"ru""#).await
+    }
+
+    /// [`handshake_with`], `more` (JSON fields, a comma before each) in the `agent_ready` too.
+    async fn handshake_saying(
+        tcp: tokio::net::TcpStream,
+        bindings: &str,
+        more: &str,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message;
         let mut ws = tokio_tungstenite::accept_async(tcp)
@@ -20170,7 +21947,7 @@ mod tests {
             .expect("challenge");
         assert_eq!(next_frame(&mut ws).await["type"], "agent_auth");
         ws.send(Message::text(format!(
-            r#"{{"type":"agent_ready","protocol_version":{v},"min_supported_protocol":{v},"bindings":{bindings}}}"#,
+            r#"{{"type":"agent_ready","protocol_version":{v},"min_supported_protocol":{v},"bindings":{bindings}{more}}}"#,
             v = afklink_protocol::PROTOCOL_VERSION
         )))
         .await
@@ -20571,7 +22348,8 @@ mod tests {
     /// takes the upgrade and the hello and then delivers nothing (a provider freezing what
     /// Cloudflare sends) — the agent gives the handshake up at its silence limit and connects
     /// through the RU entry. There it authenticates and then hears not a single frame: back to the
-    /// configured address, which now answers. Each switch keeps the reconnect loop's backoff.
+    /// configured address, which now answers. The first switch waits the
+    /// backoff it finds (1 s) at most.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_path_that_opens_and_delivers_nothing_moves_the_agent_to_the_other_way() {
         use futures_util::StreamExt;
@@ -20584,7 +22362,11 @@ mod tests {
             .expect("bind");
         let primary_url = format!("ws://{}/ws/agent", primary.local_addr().expect("addr"));
         let ru_url = format!("ws://{}/ws/agent", ru.local_addr().expect("addr"));
-        let entry = Arc::new(crate::entry::Entry::with_alternative(&primary_url, &ru_url));
+        let entry = Arc::new(crate::entry::Entry::with_alternative(
+            &primary_url,
+            &ru_url,
+            crate::entry::Home::Other,
+        ));
         let (agent, control) = test_agent(Some(primary_url.clone()));
         let agent = agent.with_entry(Arc::clone(&entry)).with_signaling_limits(
             transport::signaling::Limits {
@@ -20651,6 +22433,300 @@ mod tests {
             .expect("clean");
     }
 
+    /// Both ways open and deliver nothing, each failure decisive: the first try on the other way comes
+    /// within 2 s of the switch however far the backoff has grown, and once it fails too the next
+    /// wait is the backoff's whole one, in every home: no fast loop. The waits are exact here (no
+    /// jitter): 1, then 2 (the backoff), then 2 of 4, then 8.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_try_after_a_switch_is_quick_and_a_failed_one_backs_off() {
+        use crate::entry::Home;
+        async fn both_ways_dead(home: Home) {
+            let (dialed, mut dials) = mpsc::unbounded_channel();
+            let mut urls = Vec::new();
+            for _ in 0..2 {
+                let way = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                urls.push(format!("ws://{}/ws/agent", way.local_addr().expect("addr")));
+                let (dialed, url) = (dialed.clone(), urls[urls.len() - 1].clone());
+                tokio::spawn(async move {
+                    let mut held = Vec::new();
+                    while let Ok((tcp, _)) = way.accept().await {
+                        if dialed.send((url.clone(), Instant::now())).is_err() {
+                            break;
+                        }
+                        held.push(tokio_tungstenite::accept_async(tcp).await);
+                    }
+                });
+            }
+            let entry = crate::entry::Entry::with_alternative(&urls[0], &urls[1], home);
+            let (agent, control) = test_agent(Some(urls[0].clone()));
+            let agent = agent.with_entry(Arc::new(entry)).with_signaling_limits(
+                transport::signaling::Limits {
+                    handshake_silence: Duration::from_millis(300),
+                    ..transport::signaling::LIMITS
+                },
+            );
+            let running = tokio::spawn(agent.run());
+            let mut seen = Vec::new();
+            for _ in 0..4 {
+                let next = tokio::time::timeout(Duration::from_secs(20), dials.recv());
+                seen.push(next.await.expect("a dial in time").expect("listening"));
+            }
+            assert!(
+                seen.windows(2).all(|w| w[0].0 != w[1].0),
+                "{home:?}: the ways alternate: {seen:?}"
+            );
+            // From the dial that failed (0.3 s of silence) to the next one.
+            let gaps: Vec<Duration> = seen.windows(2).map(|w| w[1].1 - w[0].1).collect();
+            let ms = Duration::from_millis;
+            assert!(gaps[0] >= ms(1_200), "{home:?}: {gaps:?}");
+            assert!(gaps[1] >= ms(2_200), "{home:?}, the backoff: {gaps:?}");
+            assert!(
+                (ms(2_200)..ms(3_800)).contains(&gaps[2]),
+                "{home:?}, 2 s of a backoff of 4: {gaps:?}"
+            );
+            let fifth = tokio::time::timeout(Duration::from_secs(5), dials.recv()).await;
+            assert!(fifth.is_err(), "{home:?}: 8 s after a failed first try");
+            drop(control);
+            tokio::time::timeout(Duration::from_secs(10), running)
+                .await
+                .expect("the agent stops")
+                .expect("no panic")
+                .expect("clean");
+        }
+        tokio::join!(both_ways_dead(Home::Unknown), both_ways_dead(Home::Other));
+    }
+
+    /// A PC in Russia, from its first start: its own entry first; one try through the configured
+    /// address when that delivers nothing; there it looks after its own entry without signing in,
+    /// leaves nobody's session for it, and goes back once nobody is on the PC.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pc_in_russia_goes_back_to_its_own_entry_when_nobody_is_on_it() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let ru = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let primary_url = format!("ws://{}/ws/agent", primary.local_addr().expect("addr"));
+        let ru_url = format!("ws://{}/ws/agent", ru.local_addr().expect("addr"));
+        let entry = Arc::new(crate::entry::Entry::with_alternative(
+            &primary_url,
+            &ru_url,
+            crate::entry::Home::Unknown,
+        ));
+        let (agent, control) = test_agent(Some(primary_url));
+        let agent = agent
+            .with_entry(Arc::clone(&entry))
+            .with_ru_check_every(Duration::from_millis(1_000))
+            .with_signaling_limits(transport::signaling::Limits {
+                handshake_silence: Duration::from_millis(300),
+                ..transport::signaling::LIMITS
+            });
+        let ru_failed = agent.last_failed[crate::entry::Endpoint::Ru as usize].clone();
+        let running = tokio::spawn(agent.run());
+
+        // The first start: the RU entry, and the server's word there.
+        let mut via_ru = accept_agent_in_russia(&ru).await;
+        assert_eq!(next_frame(&mut via_ru).await["type"], "device_name");
+        assert_eq!(entry.home(), crate::entry::Home::Ru);
+        via_ru.close(None).await.expect("close");
+        while let Some(Ok(_)) = via_ru.next().await {}
+
+        // It opens and delivers nothing: decisive, so one try through the configured address.
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(10), ru.accept())
+            .await
+            .expect("the RU entry again after a clean close")
+            .expect("accept");
+        let frozen = tokio_tungstenite::accept_async(tcp)
+            .await
+            .expect("ws accept");
+        let mut via_primary = accept_agent_in_russia(&primary).await;
+        drop(frozen);
+        assert_eq!(entry.preferred(), crate::entry::Endpoint::Primary);
+
+        // Somebody is on the way to this PC: no check, let alone a switch, however long it lasts.
+        let request = serde_json::to_string(&session_request("s1", 42)).expect("json");
+        via_primary
+            .send(Message::text(request))
+            .await
+            .expect("session_request");
+        let checked = tokio::time::timeout(Duration::from_millis(2_500), ru.accept()).await;
+        assert!(checked.is_err(), "the RU entry is left alone meanwhile");
+
+        // Nobody is: the check opens a connection and says nothing on it...
+        via_primary
+            .send(Message::text(
+                r#"{"type":"session_end","session_id":"s1","reason":"viewer_closed"}"#,
+            ))
+            .await
+            .expect("session_end");
+        let (mut check, _) = tokio::time::timeout(Duration::from_secs(5), ru.accept())
+            .await
+            .expect("a check once nobody is on the PC")
+            .expect("accept");
+        let answered = Instant::now();
+        let mut said = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), check.read_to_end(&mut said))
+            .await
+            .expect("it ends by itself")
+            .expect("read");
+        assert_eq!(said, Vec::<u8>::new(), "no upgrade, no sign-in");
+        // ... and the agent leaves the configured address and signs in through its own entry at once,
+        // though the backoff has grown: every connection so far was a short one.
+        let back = accept_agent_in_russia(&ru).await;
+        let offline = answered.elapsed();
+        assert!(offline < Duration::from_millis(700), "{offline:?}");
+        assert_eq!(entry.preferred(), crate::entry::Endpoint::Ru);
+        let gone = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(_)) = via_primary.next().await {}
+        });
+        assert!(gone.await.is_ok(), "the connection it left is over");
+
+        // That one is cut at once: the primary worked, so it is the next attempt, not another 30 s
+        // of the RU entry; and the address it broke on is remembered.
+        drop(back);
+        let _again = accept_agent_in_russia(&primary).await;
+        assert_eq!(entry.preferred(), crate::entry::Endpoint::Primary);
+        let addr = ru.local_addr().expect("addr").to_string();
+        assert!(format!("{ru_failed:?}").contains(&addr), "{ru_failed:?}");
+
+        drop(control);
+        tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("the agent stops")
+            .expect("no panic")
+            .expect("clean");
+    }
+
+    /// Each thing that holds the return to the RU entry, alone; with it the answer of a check that
+    /// was running when it came is not used, and without it the agent leaves.
+    #[tokio::test]
+    async fn the_return_to_the_ru_entry_waits_for_whoever_is_here() {
+        use crate::entry::{Endpoint, Home, Weight};
+        use crate::pairing::PairingPanel;
+        type Arrives = fn(&mut Agent);
+        let arrivals: [(&str, Arrives); 6] = [
+            ("a session", |a| {
+                let _peer = live_session(a, "s1");
+            }),
+            ("an admitted offer", |a| a.admitted_ready.push("s1".into())),
+            ("a pairing answer to send", |a| {
+                a.held_pairs.push(HeldPair {
+                    ticket: 1,
+                    request_id: "r1".into(),
+                    telegram_user_id: Some(42),
+                    key_id: crate::viewer_keys::KeyId::from_bytes([1; 32]),
+                    response: AgentToServer::RequestPairing,
+                    until: Instant::now(),
+                    press: None,
+                    generation: 1,
+                });
+            }),
+            ("pairing", |a| {
+                lock(&a.state).pairing_panel = PairingPanel::Open;
+            }),
+            ("pairing", |a| {
+                lock(&a.state).pending_pair = Some(PendingPair {
+                    request_id: "r1".into(),
+                    telegram_user_id: 42,
+                    username: None,
+                    first_name: None,
+                    expires_at: 0,
+                    has_owner: None,
+                    link: crate::pairing::PairLink::Live,
+                });
+            }),
+            ("a session request", |a| {
+                let policy = crate::quality_policy::SessionPolicy::for_session("s1", None);
+                a.pending.insert(
+                    "s1".into(),
+                    Pending {
+                        telegram_user_id: 42,
+                        username: None,
+                        stun_servers: Vec::new(),
+                        pc_relay: None,
+                        policy,
+                        since: Instant::now(),
+                    },
+                );
+            }),
+        ];
+        let peer = || Ok("127.0.0.1:443".parse().expect("addr"));
+        let on_primary = || {
+            let (mut agent, _control) = test_agent(None);
+            let entry = crate::entry::Entry::with_alternative("ws://a", "ws://b", Home::Ru);
+            let failed = crate::entry::Verdict {
+                weight: Weight::Decisive,
+                why: "test".into(),
+            };
+            entry.record(Endpoint::Ru, &failed);
+            entry.connected(Endpoint::Primary, true);
+            agent.entry = Arc::new(entry);
+            agent
+        };
+        for (what, arrives) in arrivals {
+            let mut agent = on_primary();
+            assert_eq!(agent.in_use(0), None);
+            arrives(&mut agent);
+            assert_eq!(agent.in_use(0), Some(what));
+            assert!(!agent.leaves_for_ru(peer(), 0), "{what}");
+            assert_eq!(agent.entry.preferred(), Endpoint::Primary, "{what}");
+        }
+        let agent = on_primary();
+        assert!(!agent.leaves_for_ru(peer(), 1), "a message not read yet");
+        // Pairing that is over does not hold it, though the panel still says how it ended.
+        for over in ["Redeemed", "Paired"] {
+            let agent = on_primary();
+            let display_name = "x".to_string();
+            lock(&agent.state).pairing_panel = match over {
+                "Redeemed" => PairingPanel::Redeemed { display_name },
+                _ => PairingPanel::Paired { display_name },
+            };
+            assert!(agent.leaves_for_ru(peer(), 0), "{over}");
+            assert_eq!(agent.entry.preferred(), Endpoint::Ru);
+        }
+    }
+
+    /// Abroad, or with a server older than the word: the first start signs in through the RU entry
+    /// once, stays there while that connection lives, and takes the configured address from then on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_first_start_without_the_word_goes_to_the_configured_address_next() {
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let ru = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let primary_url = format!("ws://{}/ws/agent", primary.local_addr().expect("addr"));
+        let ru_url = format!("ws://{}/ws/agent", ru.local_addr().expect("addr"));
+        let entry = Arc::new(crate::entry::Entry::with_alternative(
+            &primary_url,
+            &ru_url,
+            crate::entry::Home::Unknown,
+        ));
+        let (agent, control) = test_agent(Some(primary_url));
+        let running = tokio::spawn(agent.with_entry(Arc::clone(&entry)).run());
+        let mut via_ru = accept_agent(&ru).await;
+        assert_eq!(next_frame(&mut via_ru).await["type"], "device_name");
+        assert_eq!(entry.home(), crate::entry::Home::Other);
+        via_ru.close(None).await.expect("close");
+        while let Some(Ok(_)) = futures_util::StreamExt::next(&mut via_ru).await {}
+        let _on_primary = accept_agent(&primary).await;
+        assert_eq!(entry.preferred(), crate::entry::Endpoint::Primary);
+        drop(control);
+        tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("the agent stops")
+            .expect("no panic")
+            .expect("clean");
+    }
+
     /// A server that closes the connection cleanly (a deploy) is not a path failure: the agent comes
     /// back the same way.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -20663,7 +22739,11 @@ mod tests {
             .expect("bind");
         let primary_url = format!("ws://{}/ws/agent", primary.local_addr().expect("addr"));
         let ru_url = format!("ws://{}/ws/agent", ru.local_addr().expect("addr"));
-        let entry = Arc::new(crate::entry::Entry::with_alternative(&primary_url, &ru_url));
+        let entry = Arc::new(crate::entry::Entry::with_alternative(
+            &primary_url,
+            &ru_url,
+            crate::entry::Home::Other,
+        ));
         let (agent, control) = test_agent(Some(primary_url));
         let running = tokio::spawn(agent.with_entry(Arc::clone(&entry)).run());
         for round in 0..2 {
@@ -20754,6 +22834,7 @@ mod tests {
             hash: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),
             vm: true,
             parts: 2,
+            part_hashes: None,
         }
     }
 
@@ -21059,7 +23140,9 @@ mod tests {
             pair_remote_kind: Some("srflx"),
             relay_transport: None,
         });
-        agent.handle_command(AgentCommand::KillSwitch, &tx).await;
+        agent
+            .handle_command(AgentCommand::KillSwitch(PauseSource::Window), &tx)
+            .await;
         let end = after_final(&mut rx, "s2");
         let wire = serde_json::to_value(&end).expect("serialises");
         assert_eq!(wire["reason"], "kill_switch");
@@ -21170,6 +23253,7 @@ mod tests {
                 telegram_user_id: 42,
                 username: None,
                 stun_servers: vec![],
+                pc_relay: None,
                 policy: crate::quality_policy::SessionPolicy::fallback(
                     crate::quality_policy::FallbackReason::Absent,
                 ),
@@ -21626,7 +23710,7 @@ mod tests {
         // The orchestrator goes into the slow release; the pings come meanwhile.
         control
             .commands
-            .send(AgentCommand::KillSwitch)
+            .send(AgentCommand::KillSwitch(PauseSource::Window))
             .expect("the agent is running");
         tokio::time::sleep(Duration::from_millis(200)).await;
         let started = Instant::now();
@@ -21759,7 +23843,7 @@ mod tests {
 
         control
             .commands
-            .send(AgentCommand::KillSwitch)
+            .send(AgentCommand::KillSwitch(PauseSource::Window))
             .expect("the agent is running");
         wait_for(&mut events, &mut seen, ended("s1")).await;
         assert!(peer.close.is_asked(), "the kill switch closed the peer");
@@ -21852,6 +23936,89 @@ mod tests {
             .expect("the agent stops once nothing can command it")
             .expect("the agent task does not panic")
             .expect("and stops cleanly");
+    }
+
+    /// «Пауза» pressed while the agent is connecting to a server that takes the connection and says
+    /// nothing: the live session ends at once, the attempt goes on, the only one. A Retry pressed then
+    /// waits for its outcome, and what the pause tells the server goes on the next connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_pause_does_not_wait_for_a_connection_attempt() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (mut agent, control) = test_agent(Some(format!("ws://{addr}/ws/agent")));
+        let peer = live_session(&mut agent, "s1");
+        let mut events = control.subscribe();
+        let mut seen = Vec::new();
+        let running = tokio::spawn(agent.run());
+
+        let (tcp, _) = listener.accept().await.expect("the attempt");
+        for pressed in [
+            AgentCommand::Retry,
+            AgentCommand::KillSwitch(PauseSource::Window),
+        ] {
+            control.commands.send(pressed).expect("running");
+        }
+        wait_for(&mut events, &mut seen, ended("s1")).await;
+        assert!(peer.close.is_asked() && lock(&control.state).paused);
+        assert_no_fast_reconnect(&listener, "an attempt is under way").await;
+
+        // The same attempt, refused so that only the owner's Retry brings another.
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.expect("ws");
+        assert_eq!(next_frame(&mut ws).await["type"], "agent_hello");
+        replace(ws).await;
+        let mut ws = accept_agent(&listener).await;
+        assert_eq!(next_frame(&mut ws).await["type"], "session_stats");
+        let held = next_frame(&mut ws).await;
+        assert_eq!(held["type"], "session_end");
+        assert_eq!(held["reason"], "kill_switch");
+        wait_for(&mut events, &mut seen, connected).await;
+
+        drop(control);
+        close_and_drain(ws).await;
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the agent stops once nothing can command it")
+            .expect("the agent task does not panic")
+            .expect("and stops cleanly");
+    }
+
+    /// «Пауза» pressed while the system's TLS blocks its thread for two seconds: the live session ends
+    /// at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_pause_does_not_wait_for_a_tls_handshake_that_blocks() {
+        use transport::signaling::stall;
+        // On a thread of its own: a blocked runtime would see the attempt only afterwards.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (tell, attempt) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || tell.send((listener.accept(), Instant::now())));
+        let url = format!("wss://{}:{port}/ws/agent", stall::HOST);
+        let (mut agent, control) = test_agent(Some(url));
+        let peer = live_session(&mut agent, "s1");
+        let mut events = control.subscribe();
+        let mut seen = Vec::new();
+        let running = tokio::spawn(agent.run());
+
+        // From here, and not from the start: the name may lead to another address first, where Windows
+        // takes two seconds to be refused.
+        let (held, started) = attempt.await.expect("the attempt");
+        let _held = held.expect("a connection");
+        // The handshake has begun.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        control
+            .commands
+            .send(AgentCommand::KillSwitch(PauseSource::Window))
+            .expect("running");
+        wait_for(&mut events, &mut seen, ended("s1")).await;
+        assert!(peer.close.is_asked() && lock(&control.state).paused);
+        assert!(
+            started.elapsed() < stall::FOR * 3 / 4,
+            "{:?}",
+            started.elapsed()
+        );
+        running.abort();
     }
 
     /// Another fatal code on the handshake: no reconnecting at the usual pace, a retry after the
@@ -22726,9 +24893,9 @@ mod tests {
 
     use crate::offload::tests::Gate;
 
-    /// The input driver as the agent shares it: one slot lock behind `begin_session`, `end_session`,
-    /// `release_all` and `input_reach` (`hid` in `afklink_input`). While `stuck`, each waits at
-    /// `gate`, as behind a holder that does not let go.
+    /// The input driver as the agent shares it: one slot lock behind `begin_session`, `end_session`
+    /// and `release_all` (`hid` in `afklink_input`; `input_reach` only tries it). While `stuck`, each
+    /// waits at `gate`, as behind a holder that does not let go.
     #[derive(Default)]
     struct DriverSlot {
         stuck: AtomicBool,
@@ -22772,10 +24939,6 @@ mod tests {
             self.0.slot();
             self.0.ended.fetch_add(1, Ordering::SeqCst);
         }
-        fn input_reach(&self) -> crate::traits::InputReach {
-            self.0.slot();
-            crate::traits::InputReach::default()
-        }
     }
 
     /// The monitor capturers a test's agent makes: their starts wait at `start_gate` while one is
@@ -22783,9 +24946,10 @@ mod tests {
     #[derive(Default)]
     struct CaptureScript {
         start_gate: Mutex<Option<Arc<Gate>>>,
-        /// How long a capture's start, and the encoder's making, take (a budget used up).
-        start_takes: Mutex<Duration>,
+        /// How long the encoder's making takes (a budget used up).
         encoder_takes: Mutex<Duration>,
+        /// Each start delivers one frame at once, marked with its capturer's `mark`.
+        frames: AtomicBool,
         starts: AtomicU32,
         stops: AtomicU32,
     }
@@ -22796,21 +24960,27 @@ mod tests {
         script: Arc<CaptureScript>,
         stop_gate: Option<Arc<Gate>>,
         running: bool,
+        mark: u8,
     }
+
+    const MONITOR_MARK: u8 = 0x77;
+    const GAME_MARK: u8 = 0x22;
 
     impl Capturer for ScriptedCapturer {
         fn start(
             &mut self,
-            _sink: std::sync::mpsc::Sender<Frame>,
+            sink: std::sync::mpsc::Sender<Frame>,
             _target: Arc<crate::quality::QualityTarget>,
         ) -> anyhow::Result<()> {
             let gate = lock(&self.script.start_gate).clone();
             if let Some(gate) = gate {
                 gate.wait();
             }
-            let takes = *lock(&self.script.start_takes);
-            if !takes.is_zero() {
-                std::thread::sleep(takes);
+            if self.script.frames.load(Ordering::SeqCst) {
+                let mut frame = crate::pipeline::fakes::test_frame();
+                frame.data[0] = self.mark;
+                sink.send(frame)
+                    .expect("the encode thread holds the channel");
             }
             self.script.starts.fetch_add(1, Ordering::SeqCst);
             self.running = true;
@@ -22844,16 +25014,25 @@ mod tests {
         );
         let made_from = script.clone();
         let encoder_script = script.clone();
+        let game_script = script.clone();
         let backends = Backends {
             make_capturer: Box::new(move |_| {
                 Ok(Box::new(ScriptedCapturer {
                     script: made_from.clone(),
                     stop_gate: None,
                     running: false,
+                    mark: MONITOR_MARK,
                 }) as Box<dyn Capturer>)
             }),
             list_monitors: None,
-            make_game_capturer: Box::new(|_| Err(anyhow::anyhow!("no game capturer in test"))),
+            make_game_capturer: Box::new(move |_| {
+                Ok(Box::new(ScriptedCapturer {
+                    script: game_script.clone(),
+                    stop_gate: None,
+                    running: false,
+                    mark: GAME_MARK,
+                }) as Box<dyn Capturer>)
+            }),
             make_encoder: Box::new(move || {
                 let takes = *lock(&encoder_script.encoder_takes);
                 if !takes.is_zero() {
@@ -22888,7 +25067,7 @@ mod tests {
     /// The far ends of a [`fake_peer`]: kept, so the session's tasks see a peer that is up.
     struct PeerEnds {
         close: afklink_transport::CloseSignal,
-        _signals: transport::SignalReceiver,
+        signals: transport::SignalReceiver,
         events: mpsc::Sender<PeerEvent>,
     }
 
@@ -22926,7 +25105,7 @@ mod tests {
             peer,
             PeerEnds {
                 close,
-                _signals: signal_rx,
+                signals: signal_rx,
                 events: events_tx,
             },
         )
@@ -23022,16 +25201,19 @@ mod tests {
         None
     }
 
-    /// A capture start that never comes back: the session gives up at its limit with
-    /// `capture_error`, the runtime's timers and pings keep going all the while, the answer queued
-    /// just before reaches the relay at once, and the capture that comes up late is stopped.
+    /// A capture start that never comes back: the start does not wait for it, the session is
+    /// registered with its input open, the runtime's timers and pings keep going all the while, the
+    /// answer queued just before reaches the relay at once, and the capture that comes up after the
+    /// session was given up is stopped.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_capture_start_that_never_returns_ends_the_session_and_holds_nothing() {
+    async fn a_capture_start_that_never_returns_holds_nothing_and_its_session_can_end() {
         let slot = Arc::new(DriverSlot::default());
         let script = Arc::new(CaptureScript::default());
         let gate = Arc::new(Gate::default());
         *lock(&script.start_gate) = Some(gate.clone());
         let (mut agent, _control) = stuck_rig(&slot, &script);
+        let person = crate::person_at_pc::PersonWatch::unlooked();
+        agent.person = person.clone();
         let (tx, mut rx) = mpsc::unbounded_channel();
         bounded(
             "B's request",
@@ -23058,6 +25240,7 @@ mod tests {
         });
         let (peer, ends) = fake_peer();
         let t0 = Instant::now();
+        let end_tx = relay_tx.clone();
         let orchestrator = tokio::spawn(async move {
             send_to_backend(
                 &relay_tx,
@@ -23065,6 +25248,7 @@ mod tests {
                     session_id: "b".into(),
                     sdp_type: SdpType::Answer,
                     sdp: peer.answer_sdp.clone(),
+                    on_pause: None,
                 },
             );
             agent
@@ -23084,6 +25268,11 @@ mod tests {
             gate.waiting.load(Ordering::SeqCst) == 1
         });
         let stuck_at = Instant::now();
+        assert_eq!(
+            person.shares(),
+            1,
+            "taken before the peer's events are read"
+        );
         live.keeps_going_over(Duration::from_millis(150), "a capture start hung");
         let answered = lock(&answer_at).expect("the answer reached the relay");
         assert!(
@@ -23091,14 +25280,27 @@ mod tests {
             "the answer went out while the capture was coming up, not after"
         );
 
-        let agent = tokio::time::timeout(Duration::from_secs(3), orchestrator)
+        let mut agent = tokio::time::timeout(Duration::from_secs(3), orchestrator)
             .await
-            .expect("the start gives up at its limit")
+            .expect("the start does not wait for the capture")
             .expect("the orchestrator does not panic");
         assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
-        assert!(agent.sessions.is_empty(), "no session registered");
-        // The relay ends once the orchestrator's sender is gone, having passed on everything.
-        tokio::time::timeout(Duration::from_secs(3), relay)
+        assert!(agent.sessions.contains_key("b"), "registered");
+        assert_eq!(slot.begun.load(Ordering::SeqCst), 1, "its input is open");
+        // As the heartbeat says it past the start's limit.
+        agent.handle_session_signal(
+            SessionSignal::PipelineFailed {
+                id: "b".into(),
+                reason: crate::pipeline::Busy::CaptureStart.end_reason(),
+            },
+            &end_tx,
+        );
+        drop(end_tx);
+        assert!(agent.sessions.is_empty());
+        assert_eq!(person.shares(), 0, "given back with the session");
+        // The relay ends once the session's senders are gone, having passed on everything.
+        drop(ends.events);
+        tokio::time::timeout(Duration::from_secs(5), relay)
             .await
             .expect("the relay drains")
             .expect("the relay does not panic");
@@ -23107,7 +25309,6 @@ mod tests {
             Some(end_reason::CAPTURE_ERROR)
         );
         assert!(ends.close.is_asked(), "the peer is closed");
-        assert_eq!(slot.begun.load(Ordering::SeqCst), 0, "no input was opened");
         drop(rx.try_recv());
 
         // The capture comes up after all: stopped at once, nothing left running.
@@ -23137,6 +25338,7 @@ mod tests {
                 script: script.clone(),
                 stop_gate: Some(stop_gate.clone()),
                 running: true,
+                mark: MONITOR_MARK,
             }) as Box<dyn Capturer>));
         bounded(
             "B's request",
@@ -23196,23 +25398,20 @@ mod tests {
         );
         assert_eq!(
             script.starts.load(Ordering::SeqCst),
-            1,
-            "B's capture had started"
+            0,
+            "B's capture starts only once its input is open"
         );
 
-        // The driver lets go: A's input closes, B's late one is closed too, B's capture stopped.
+        // The driver lets go: A's input closes, B's late one is closed too.
         slot.stuck.store(false, Ordering::SeqCst);
         slot.gate.open();
         wait_on_thread("both inputs to close", || {
             slot.ended.load(Ordering::SeqCst) == 2
         });
         assert_eq!(slot.begun.load(Ordering::SeqCst), 2, "A's and B's");
-        wait_on_thread("B's capture to stop", || {
-            script.stops.load(Ordering::SeqCst) == 1
-        });
         stop_gate.open();
         wait_on_thread("A's capture to stop", || {
-            script.stops.load(Ordering::SeqCst) == 2
+            script.stops.load(Ordering::SeqCst) == 1
         });
         assert_eq!(
             agent.teardowns_done(Duration::from_secs(5)).await,
@@ -23236,6 +25435,7 @@ mod tests {
                 script: script.clone(),
                 stop_gate: Some(stop_gate.clone()),
                 running: true,
+                mark: MONITOR_MARK,
             }) as Box<dyn Capturer>));
         bounded(
             "B's request",
@@ -23361,7 +25561,7 @@ mod tests {
         let t0 = Instant::now();
         bounded(
             "the kill switch",
-            agent.handle_command(AgentCommand::KillSwitch, &tx),
+            agent.handle_command(AgentCommand::KillSwitch(PauseSource::Window), &tx),
         )
         .await;
         let took = t0.elapsed();
@@ -23650,7 +25850,7 @@ mod tests {
             Ending::KillSwitch => {
                 bounded(
                     "the kill switch",
-                    agent.handle_command(AgentCommand::KillSwitch, tx),
+                    agent.handle_command(AgentCommand::KillSwitch(PauseSource::Window), tx),
                 )
                 .await;
             }
@@ -23930,10 +26130,10 @@ mod tests {
         );
     }
 
-    /// The encoder takes nearly the whole budget: the capture's start is not begun (nothing to
-    /// stop), the session ends with `capture_error`.
+    /// The encoder takes nearly the whole budget: the input is not opened, no capture is begun, and
+    /// the session ends with `internal_error`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_capture_start_with_no_time_left_is_not_begun() {
+    async fn an_input_open_with_no_time_left_is_not_begun_nor_is_the_capture() {
         let slot = Arc::new(DriverSlot::default());
         let script = Arc::new(CaptureScript::default());
         *lock(&script.encoder_takes) = Duration::from_millis(260);
@@ -23943,37 +26143,346 @@ mod tests {
         assert!(agent.sessions.is_empty());
         assert_eq!(
             end_sent(&mut rx, "b").as_deref(),
-            Some(end_reason::CAPTURE_ERROR)
+            Some(end_reason::INTERNAL_ERROR)
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(script.starts.load(Ordering::SeqCst), 0, "no capture begun");
         assert_eq!(slot.begun.load(Ordering::SeqCst), 0, "no input opened");
     }
 
-    /// The capture's start takes nearly the whole budget: the input is not opened, the capture
-    /// that did start is stopped, and the session ends with `internal_error`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_input_open_with_no_time_left_is_not_begun_and_the_capture_is_stopped() {
-        let slot = Arc::new(DriverSlot::default());
+    // ---- The session is registered first, its capture starts on its encode thread ----
+
+    /// [`start_b`] for session `id` of viewer 42, with what its encode thread sends.
+    async fn start_filmed(
+        agent: &mut Agent,
+        id: &str,
+        tx: &mpsc::UnboundedSender<AgentToServer>,
+    ) -> (PeerEnds, mpsc::Receiver<transport::MediaSample>) {
+        bounded(
+            "the request",
+            agent.handle_server_msg(session_request(id, 42), tx),
+        )
+        .await;
+        let (mut peer, ends) = fake_peer();
+        let (media_tx, media) = mpsc::channel(64);
+        peer.media_tx = media_tx;
+        bounded(
+            "the start",
+            agent.start_pipeline(id.into(), peer, 42, no_profile(), Instant::now(), tx),
+        )
+        .await;
+        assert!(agent.sessions.contains_key(id), "registered");
+        (ends, media)
+    }
+
+    /// A rig whose captures wait at the returned gate as they start, and deliver a frame then.
+    fn gated_rig() -> (Agent, AgentControl, Arc<CaptureScript>, Arc<Gate>) {
         let script = Arc::new(CaptureScript::default());
-        *lock(&script.start_takes) = Duration::from_millis(260);
-        let (mut agent, _control) = stuck_rig(&slot, &script);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let _ends = start_b(&mut agent, &tx).await;
-        assert!(agent.sessions.is_empty());
-        assert_eq!(
-            end_sent(&mut rx, "b").as_deref(),
-            Some(end_reason::INTERNAL_ERROR)
-        );
-        assert_eq!(
-            script.starts.load(Ordering::SeqCst),
-            1,
-            "the capture had started"
-        );
-        wait_on_thread("the capture to be stopped", || {
-            script.stops.load(Ordering::SeqCst) == 1
+        script.frames.store(true, Ordering::SeqCst);
+        let gate = Arc::new(Gate::default());
+        *lock(&script.start_gate) = Some(gate.clone());
+        let (agent, control) = stuck_rig(&Arc::new(DriverSlot::default()), &script);
+        (agent, control, script, gate)
+    }
+
+    fn wait_starting(gate: &Gate, n: u32) {
+        wait_on_thread("the capture start to hang", || {
+            gate.waiting.load(Ordering::SeqCst) == n
         });
-        assert_eq!(slot.begun.load(Ordering::SeqCst), 0, "no input opened");
+    }
+
+    /// The mark of the next frame that reaches the peer (`FakeEncoder` carries it).
+    async fn next_mark(media: &mut mpsc::Receiver<transport::MediaSample>) -> Option<u8> {
+        let sample = tokio::time::timeout(Duration::from_secs(5), media.recv())
+            .await
+            .expect("a frame in time");
+        sample.expect("the encode thread runs").data.get(5).copied()
+    }
+
+    /// The next signal of the session's tasks.
+    async fn next_signal(agent: &mut Agent) -> SessionSignal {
+        let signals = agent.sess_ev_rx.as_mut().expect("the session signals");
+        tokio::time::timeout(Duration::from_secs(5), signals.recv())
+            .await
+            .expect("a signal in time")
+            .expect("the agent holds a sender")
+    }
+
+    /// While one session's capture starts, another viewer's session starts and the kill switch ends
+    /// both at once; their captures are stopped as they come up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_capture_start_does_not_hold_other_commands() {
+        let (mut agent, _control, script, gate) = gated_rig();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_b, mut media_b) = start_filmed(&mut agent, "b", &tx).await;
+        wait_starting(&gate, 1);
+        let t0 = Instant::now();
+        let (_c, mut media_c) = start_filmed(&mut agent, "c", &tx).await;
+        wait_starting(&gate, 2);
+        agent
+            .handle_command(AgentCommand::KillSwitch(PauseSource::Window), &tx)
+            .await;
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert!(agent.sessions.is_empty());
+        let mut ended = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let AgentToServer::SessionEnd {
+                session_id, reason, ..
+            } = msg
+            {
+                assert_eq!(reason.as_deref(), Some(end_reason::KILL_SWITCH));
+                ended.push(session_id);
+            }
+        }
+        ended.sort();
+        assert_eq!(ended, ["b", "c"]);
+        gate.open();
+        wait_on_thread("both captures to be stopped", || {
+            script.stops.load(Ordering::SeqCst) == 2
+        });
+        assert!(media_b.try_recv().is_err() && media_c.try_recv().is_err());
+        agent.pause_saved().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn candidates_and_a_reoffer_reach_the_peer_while_the_capture_starts() {
+        let (mut agent, _control, _script, gate) = gated_rig();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (mut ends, mut media) = start_filmed(&mut agent, "b", &tx).await;
+        wait_starting(&gate, 1);
+        for msg in [ice("b", 1), offer("b", "v=0 again"), ice("b", 2)] {
+            bounded("a signal", agent.handle_server_msg(msg, &tx)).await;
+        }
+        for expected in ["1", "v=0 again", "2"] {
+            assert_eq!(taken(ends.signals.try_recv().expect("there")), expected);
+        }
+        gate.open();
+        assert_eq!(next_mark(&mut media).await, Some(MONITOR_MARK));
+        agent.end_session("b", false, "test over", &tx);
+    }
+
+    /// Far past the limit of the orchestrator's own steps, and by the clock of the health at 26 s:
+    /// the capture that comes up is the session's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_capture_up_at_26_s_is_used() {
+        use crate::pipeline::{Busy, BusyVerdict, PipelineHealth};
+        let t0 = Instant::now();
+        let health = PipelineHealth::new(t0);
+        health.enter(Busy::CaptureStart, t0);
+        assert_eq!(
+            health.busy_verdict(t0 + Duration::from_secs(26)),
+            BusyVerdict::Clear
+        );
+
+        let (mut agent, _control, script, gate) = gated_rig();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_ends, mut media) = start_filmed(&mut agent, "b", &tx).await;
+        wait_starting(&gate, 1);
+        tokio::time::sleep(agent.setup_limit * 2).await;
+        assert!(media.try_recv().is_err(), "no frame before the capture");
+        gate.open();
+        assert_eq!(next_mark(&mut media).await, Some(MONITOR_MARK));
+        assert!(matches!(
+            next_signal(&mut agent).await,
+            SessionSignal::CaptureUp(id) if id == "b"
+        ));
+        assert_eq!(end_sent(&mut rx, "b"), None);
+        assert_eq!(script.starts.load(Ordering::SeqCst), 1);
+        agent.end_session("b", false, "test over", &tx);
+    }
+
+    /// The heartbeat ends a session whose first capture never came: `ok` to the viewer until then,
+    /// `capture_error` once.
+    #[tokio::test]
+    async fn a_capture_start_past_40_s_ends_with_capture_error_once() {
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(41))
+            .expect("the machine has been up for 41 s");
+        let health = Arc::new(crate::pipeline::PipelineHealth::new(long_ago));
+        health.enter(crate::pipeline::Busy::CaptureStart, long_ago);
+        let (control_tx, mut control) = mpsc::channel(16);
+        let (sess_tx, mut sess_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(heartbeat_task(
+            health,
+            Arc::new(crate::quality::QualityTarget::default()),
+            Arc::new(crate::game::GameStatus::new()),
+            Arc::new(crate::game::HelperLaunch::new()),
+            no_reach(),
+            no_hold(),
+            control_tx,
+            Arc::new(AtomicBool::new(false)),
+            sess_tx,
+            "s1".into(),
+            test_summary(),
+            crate::secure_desktop::View::detached(),
+            no_places(),
+        ));
+        for _ in 0..4 {
+            let hb = next_heartbeat(&mut control, Duration::from_millis(1_500)).await;
+            assert_eq!(hb.state, afklink_protocol::PipelineState::Ok);
+        }
+        task.abort();
+        assert!(matches!(
+            sess_rx.try_recv(),
+            Ok(SessionSignal::PipelineFailed { reason, .. }) if reason == end_reason::CAPTURE_ERROR
+        ));
+        assert!(sess_rx.try_recv().is_err(), "once");
+    }
+
+    /// A start that fails ends the session at once, with no second try.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_capture_start_ends_the_session_at_once() {
+        let mut r = places_rig(false, false);
+        lock(&r.world).fail_starts = 1;
+        let (ends, _wire) = r.start().await;
+        let signal = next_signal(&mut r.agent).await;
+        assert!(matches!(
+            signal,
+            SessionSignal::PipelineFailed { reason, .. } if reason == end_reason::CAPTURE_ERROR
+        ));
+        r.agent.handle_session_signal(signal, &r.tx);
+        assert!(r.agent.sessions.is_empty() && ends.close.is_asked());
+        assert_eq!(
+            end_sent(&mut r._rx, "b").as_deref(),
+            Some(end_reason::CAPTURE_ERROR)
+        );
+        let world = lock(&r.world);
+        assert_eq!((world.created, world.starts), (1, 0), "one attempt");
+    }
+
+    /// The session ends in every way it can while its capture starts: the capture that comes up is
+    /// stopped by its own thread, and no frame of it is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_capture_up_after_the_end_is_stopped_and_sends_no_frame() {
+        let block: (&str, End) = ("the device blocked", |mut a, tx| {
+            a.end_for_block(tx);
+            Some(a)
+        });
+        // `None`: the viewer unbound.
+        let ends = SESSION_ENDS.into_iter().chain([block]).map(Some);
+        for end in ends.chain([None]) {
+            let what = end.map_or("unbound", |(what, _)| what);
+            let (mut agent, _control, script, gate) = gated_rig();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (_ends, mut media) = start_filmed(&mut agent, "s1", &tx).await;
+            wait_starting(&gate, 1);
+            let left = if let Some((_, end)) = end {
+                end(agent, &tx)
+            } else {
+                let unbound = ServerToAgent::BindingRemoved {
+                    telegram_user_id: 42,
+                };
+                bounded("the unbind", agent.handle_server_msg(unbound, &tx)).await;
+                Some(agent)
+            };
+            if let Some(agent) = &left {
+                assert!(agent.sessions.is_empty(), "{what}");
+            }
+            // The end's own capture stop is over: the start holds the lock, so it left it alone.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(script.stops.load(Ordering::SeqCst), 0, "{what}");
+            gate.open();
+            wait_on_thread("the late capture to be stopped", || {
+                script.stops.load(Ordering::SeqCst) == 1
+            });
+            let sent = tokio::time::timeout(Duration::from_secs(5), media.recv()).await;
+            assert!(matches!(sent, Ok(None)), "{what}: the thread ended, unsent");
+            assert_eq!(script.starts.load(Ordering::SeqCst), 1, "{what}");
+            if let Some(mut agent) = left {
+                agent.pause_saved().await;
+            }
+        }
+    }
+
+    /// An end that comes before the encode thread took the cell: nothing is ever started.
+    #[test]
+    fn a_capture_is_not_begun_for_a_session_already_over() {
+        use crate::pipeline::fakes::{fake_backends, session_capture, CaptureWorld, EncoderWorld};
+        let world = Arc::new(Mutex::new(CaptureWorld::default()));
+        let backends = fake_backends(&world, &Arc::new(Mutex::new(EncoderWorld::default())));
+        let (mut source, _, _) = session_capture(backends, crate::game::CaptureMode::Monitor);
+        let cell: Mutex<Box<dyn Capturer>> = Mutex::new(Box::new(crate::pipeline::NotStarted));
+        let (frame_tx, _frames) = std::sync::mpsc::channel();
+        let outcome = crate::pipeline::start_first_capture(
+            &crate::pipeline::PipelineHealth::new(Instant::now()),
+            &mut source,
+            &cell,
+            &frame_tx,
+            &Arc::default(),
+            &AtomicBool::new(true),
+            "s1",
+        );
+        assert_eq!(outcome, Ok(false));
+        assert_eq!(lock(&world).created, 0);
+    }
+
+    /// «Только игра» turned on before the encode thread took the cell: the monitor is never captured.
+    #[test]
+    fn game_only_turned_on_before_the_start_makes_the_games_capture() {
+        use crate::pipeline::fakes::{fake_backends, session_capture, CaptureWorld, EncoderWorld};
+        let world = Arc::new(Mutex::new(CaptureWorld::default()));
+        let backends = fake_backends(&world, &Arc::new(Mutex::new(EncoderWorld::default())));
+        let (mut source, modes, _) = session_capture(backends, crate::game::CaptureMode::Monitor);
+        modes.set(
+            crate::game::CaptureMode::GameWindow { binding: None },
+            "test: game-only on",
+        );
+        let cell: Mutex<Box<dyn Capturer>> = Mutex::new(Box::new(crate::pipeline::NotStarted));
+        let (frame_tx, _frames) = std::sync::mpsc::channel();
+        let outcome = crate::pipeline::start_first_capture(
+            &crate::pipeline::PipelineHealth::new(Instant::now()),
+            &mut source,
+            &cell,
+            &frame_tx,
+            &Arc::default(),
+            &AtomicBool::new(false),
+            "s1",
+        );
+        assert_eq!(outcome, Ok(true));
+        assert_eq!(lock(&world).started_kinds, ["game"]);
+    }
+
+    /// «Только игра» turned on while the monitor's capture starts: its frames go nowhere, and the
+    /// game's capture replaces it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn game_only_turned_on_during_the_start_never_sends_the_monitor() {
+        let (mut agent, _control, script, gate) = gated_rig();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_ends, mut media) = start_filmed(&mut agent, "b", &tx).await;
+        wait_starting(&gate, 1);
+        agent.game_access.set_policy(
+            crate::game_access::GamePolicy {
+                game_only: true,
+                ..Default::default()
+            },
+            "test: game-only on",
+        );
+        gate.open();
+        assert_eq!(next_mark(&mut media).await, Some(GAME_MARK));
+        assert_eq!(script.starts.load(Ordering::SeqCst), 2, "the monitor's too");
+        agent.end_session("b", false, "test over", &tx);
+        while let Some(sample) = media.recv().await {
+            assert_ne!(sample.data.get(5), Some(&MONITOR_MARK));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_lost_during_the_start_keeps_the_session() {
+        let (mut agent, _control, _script, gate) = gated_rig();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (ends, mut media) = start_filmed(&mut agent, "b", &tx).await;
+        wait_starting(&gate, 1);
+        for event in [PeerEvent::Connected, PeerEvent::LinkLost] {
+            ends.events.send(event).await.expect("listened to");
+        }
+        let connected = next_signal(&mut agent).await;
+        assert!(matches!(connected, SessionSignal::Connected(_)));
+        agent.handle_session_signal(connected, &tx);
+        gate.open();
+        assert_eq!(next_mark(&mut media).await, Some(MONITOR_MARK));
+        assert!(agent.sessions.contains_key("b") && !ends.close.is_asked());
+        assert_eq!(end_sent(&mut rx, "b"), None);
+        agent.end_session("b", false, "test over", &tx);
     }
 
     /// An earlier start's input opening is still stuck on the driver: with the bound at one, the
@@ -24725,6 +27234,7 @@ mod tests {
             }));
             r.agent.game_access.set_policy(
                 GamePolicy {
+                    no_game: false,
                     games: vec![ListedGame {
                         id: String::new(),
                         binding: binding(),
@@ -24768,6 +27278,7 @@ mod tests {
         }));
         r.agent.game_access.set_policy(
             GamePolicy {
+                no_game: false,
                 games: vec![ListedGame {
                     id: String::new(),
                     binding: binding(),
@@ -24784,6 +27295,8 @@ mod tests {
         let (ends, wire) = r.start().await;
         r.agent
             .handle_session_signal(SessionSignal::Connected("b".into()), &r.tx);
+        r.agent
+            .handle_session_signal(SessionSignal::CaptureUp("b".into()), &r.tx);
         bounded("input open", ends.events.send(PeerEvent::InputChannelOpen))
             .await
             .expect("listens");
@@ -24801,7 +27314,7 @@ mod tests {
         assert_eq!(slot_1(&r), Some(SlotState::Launching));
 
         r.agent
-            .handle_command(AgentCommand::KillSwitch, &r.tx)
+            .handle_command(AgentCommand::KillSwitch(PauseSource::Window), &r.tx)
             .await;
         let seen = r.agent.game_access.helper_sessions();
         assert!(
@@ -24810,10 +27323,14 @@ mod tests {
         );
         assert_eq!(slot_1(&r), Some(SlotState::Closed), "the order went");
 
-        r.agent.handle_command(AgentCommand::Resume, &r.tx).await;
+        r.agent
+            .handle_command(AgentCommand::Resume(PauseSource::Window), &r.tx)
+            .await;
         let (ends, wire) = r.start_as("c", 42).await;
         r.agent
             .handle_session_signal(SessionSignal::Connected("c".into()), &r.tx);
+        r.agent
+            .handle_session_signal(SessionSignal::CaptureUp("c".into()), &r.tx);
         bounded("input open", ends.events.send(PeerEvent::InputChannelOpen))
             .await
             .expect("listens");
@@ -24845,6 +27362,7 @@ mod tests {
         }));
         r.agent.game_access.set_policy(
             GamePolicy {
+                no_game: false,
                 games: vec![ListedGame {
                     id: String::new(),
                     binding: binding(),
@@ -24989,6 +27507,12 @@ mod tests {
         };
         use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_FIXED_SIGNING};
         use base64::Engine as _;
+
+        mod access_reset;
+        mod busy_config;
+        mod old_windows;
+        mod remove_access;
+        mod session_failed;
 
         const FP: [u8; 32] = [0xAB; 32];
         const OTHER_FP: [u8; 32] = [0xCD; 32];
@@ -25141,6 +27665,12 @@ mod tests {
                 .new_nonce_batch(c.agent.mono_ms())
                 .expect("a batch");
             let nonce = batch.nonces[0].clone();
+            request_with(c, sid, uid, with_nonce.then(|| nonce.clone())).await;
+            nonce
+        }
+
+        /// A `session_request` with the number `nonce_pc`, as the server gave it.
+        async fn request_with(c: &mut Ctx, sid: &str, uid: i64, nonce_pc: Option<String>) {
             let ServerToAgent::SessionRequest {
                 session_id,
                 telegram_user_id,
@@ -25160,12 +27690,12 @@ mod tests {
                         username,
                         turn,
                         quality_profile,
-                        nonce_pc: with_nonce.then(|| nonce.clone()),
+                        nonce_pc,
+                        pc_relay: None,
                     },
                     &c.tx,
                 )
                 .await;
-            nonce
         }
 
         async fn offer_with(
@@ -25258,6 +27788,111 @@ mod tests {
             );
             c.agent.reconcile_admission();
             assert_eq!(c.agent.trust_window_live(), 0, "nothing holds the windows");
+        }
+
+        /// What each loop does before it waits.
+        fn loop_turn(c: &mut Ctx) {
+            c.agent.reconcile_admission();
+            c.agent.trusted.sync_live(c.agent.trust_window_live());
+        }
+
+        /// The rest of the admitted `sid`'s setup (its peer is held by the test): the encoder does
+        /// not come up, and the viewer is told.
+        async fn fail_setup(c: &mut Ctx, sid: &str, viewer: i64) {
+            let (peer, _ends) = fake_peer();
+            c.agent
+                .start_pipeline(
+                    sid.into(),
+                    peer,
+                    viewer,
+                    no_profile(),
+                    Instant::now(),
+                    &c.tx,
+                )
+                .await;
+            let ended = ends(c);
+            assert_eq!(ended.len(), 1, "the setup failed: {ended:?}");
+            assert_eq!(
+                (ended[0].0.as_str(), ended[0].1.as_str()),
+                (sid, end_reason::ENCODER_ERROR)
+            );
+        }
+
+        /// A session whose setup failed counts against the trust windows no more, on the same
+        /// connection: at the loop's next turn the published view is clean — unless another
+        /// session that counts is live, which holds it as before.
+        #[tokio::test]
+        async fn a_failed_setup_does_not_hold_the_trust_windows() {
+            for other_live in [false, true] {
+                let mut c = ctx(false);
+                let _other = if other_live {
+                    request(&mut c, "s-other", 2, true).await;
+                    offer_with(&mut c, "s-other", &FP, None).await;
+                    Some(make_live(&mut c, "s-other"))
+                } else {
+                    None
+                };
+                request(&mut c, "s-setup", 2, true).await;
+                // Admitted; its peer is held by the test, and the setup below is its rest.
+                offer_with(&mut c, "s-setup", &FP, None).await;
+                ends(&mut c);
+                assert!(c.agent.pending.contains_key("s-setup"));
+                loop_turn(&mut c);
+                assert_eq!(c.agent.trust_window_live(), 1 + usize::from(other_live));
+                assert!(!c.control.trusted_view().clean, "a pending session counts");
+                // A pairing panel opened now.
+                let token = c.agent.trusted.window_token();
+                fail_setup(&mut c, "s-setup", 2).await;
+                loop_turn(&mut c);
+                assert!(
+                    !c.agent.trusted.window_clean(token),
+                    "a window opened before the failure stays tainted"
+                );
+                assert_eq!(
+                    c.agent.trust_window_live(),
+                    usize::from(other_live),
+                    "another live: {other_live}"
+                );
+                assert_eq!(c.control.trusted_view().clean, !other_live);
+                assert!(!c.agent.admission_ids.contains("s-setup"));
+                assert!(!c.agent.keyed.contains_key("s-setup"));
+            }
+        }
+
+        /// A signed session whose setup failed leaves nothing to come back with: the same id, nonce
+        /// and proof again count while they wait and are refused at the offer.
+        #[tokio::test]
+        async fn a_failed_setups_proof_is_not_taken_twice() {
+            let mut c = ctx(true);
+            let nonce = request(&mut c, "s-owner", 1, true).await;
+            let p = proof(&c, &c.owner, "s-owner", &nonce);
+            offer_with(&mut c, "s-owner", &FP, Some(p.clone())).await;
+            assert!(ends(&mut c).is_empty(), "admitted");
+            assert_eq!(c.agent.keyed["s-owner"].summary.verdict, "signed");
+            fail_setup(&mut c, "s-owner", 1).await;
+            loop_turn(&mut c);
+            assert_eq!(c.agent.trust_window_live(), 0);
+
+            let mut again = session_request("s-owner", 1);
+            if let ServerToAgent::SessionRequest { nonce_pc, .. } = &mut again {
+                *nonce_pc = Some(nonce);
+            }
+            c.agent.handle_server_msg(again, &c.tx).await;
+            loop_turn(&mut c);
+            assert!(c.agent.pending.contains_key("s-owner"));
+            assert_eq!(c.agent.trust_window_live(), 1, "it counts while it waits");
+            assert!(!c.control.trusted_view().clean);
+            offer_with(&mut c, "s-owner", &FP, Some(p)).await;
+            let ended = ends(&mut c);
+            assert_eq!(ended.len(), 1, "{ended:?}");
+            assert_eq!(
+                (ended[0].0.as_str(), ended[0].1.as_str()),
+                ("s-owner", "nonce_stale")
+            );
+            loop_turn(&mut c);
+            assert!(c.agent.sessions.is_empty() && !c.agent.pending.contains_key("s-owner"));
+            assert!(!c.agent.keyed.contains_key("s-owner"));
+            assert_eq!(c.agent.trust_window_live(), 0);
         }
 
         const KEY_REASONS: [&str; 9] = [
@@ -26010,7 +28645,8 @@ mod tests {
             c.agent.pending.get_mut("p1").expect("pending").since = Instant::now()
                 .checked_sub(PENDING_OFFER_LIMIT + Duration::from_secs(1))
                 .expect("a clock this old");
-            let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let mut cmd_rx = Commands::new(cmd_rx);
             let (_sig_tx, mut sig_rx) = mpsc::unbounded_channel();
             let outbox = c.tx.clone();
             let end = tokio::time::timeout(
@@ -27269,6 +29905,139 @@ mod tests {
             }
         }
 
+        /// A `pair_request` from `uid` with a valid key of a device not seen before.
+        fn request_with_key(id: &str, uid: i64) -> ServerToAgent {
+            let (pair, kid, spki) = new_key();
+            ServerToAgent::PairRequest {
+                request_id: id.into(),
+                telegram_user_id: uid,
+                username: None,
+                first_name: Some("Vera".into()),
+                expires_at: crate::journal::now_ms() + 60_000,
+                has_owner: Some(true),
+                viewer_key: Some(key_card(&pair, &kid, &spki)),
+            }
+        }
+
+        /// The request window's key line for `id`: whether the (valid) key lands unconfirmed.
+        fn lands_unconfirmed(state: &Mutex<AgentState>, id: &str) -> bool {
+            let key = lock(state).pair_key.clone().expect("the key line");
+            assert_eq!((key.request_id.as_str(), key.key_state), (id, "valid"));
+            key.will_be_unconfirmed
+        }
+
+        /// A panel opened on a clean PC, then a guest's session that came and went: the PC is clean
+        /// again and the panel still open.
+        async fn touched_panel() -> Ctx {
+            let mut c = ctx(false);
+            loop_turn(&mut c);
+            assert!(c.control.trusted_view().clean);
+            c.agent
+                .handle_command(AgentCommand::RequestPairing, &c.tx)
+                .await;
+            request(&mut c, "s-guest", 2, true).await;
+            offer_with(&mut c, "s-guest", &FP, None).await;
+            let _g = make_live(&mut c, "s-guest");
+            loop_turn(&mut c);
+            assert!(!c.control.trusted_view().clean);
+            c.agent.end_session("s-guest", true, "viewer_ended", &c.tx);
+            loop_turn(&mut c);
+            assert!(c.control.trusted_view().clean);
+            assert_eq!(lock(&c.agent.state).pairing_panel.kind(), "open");
+            c
+        }
+
+        /// A session taints the opening it touched for good: a code asked for again in the open
+        /// panel does not make it a new one, and a key brought to it lands unconfirmed. Closed and
+        /// opened again, it is new.
+        #[tokio::test]
+        async fn a_retry_does_not_clean_a_touched_panel() {
+            let mut c = touched_panel().await;
+            c.agent
+                .handle_command(AgentCommand::RequestPairing, &c.tx)
+                .await;
+            loop_turn(&mut c);
+            c.agent
+                .handle_server_msg(request_with_key("r1", 5), &c.tx)
+                .await;
+            assert!(lands_unconfirmed(&c.agent.state, "r1"));
+
+            for command in [AgentCommand::CancelPairing, AgentCommand::RequestPairing] {
+                c.agent.handle_command(command, &c.tx).await;
+            }
+            c.agent
+                .handle_server_msg(request_with_key("r2", 6), &c.tx)
+                .await;
+            assert!(!lands_unconfirmed(&c.agent.state, "r2"));
+        }
+
+        /// The same through the real signaling client: neither does a reconnect, though the open
+        /// panel gets a new code on it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reconnect_does_not_clean_a_touched_panel() {
+            use futures_util::SinkExt;
+            use tokio_tungstenite::tungstenite::Message;
+            type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+            async fn accept(listener: &tokio::net::TcpListener) -> Ws {
+                let (tcp, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                    .await
+                    .expect("the agent connects in time")
+                    .expect("accept");
+                let mut ws = handshake_with(
+                    tcp,
+                    r#"[{"telegram_user_id":1,"username":null,"first_name":null,"role":"owner"},
+                        {"telegram_user_id":2,"username":null,"first_name":null,"role":"guest"}]"#,
+                )
+                .await;
+                frame(&mut ws, "request_pairing").await;
+                ws
+            }
+            /// Frames up to the next `kind`.
+            async fn frame(ws: &mut Ws, kind: &str) {
+                while next_frame(ws).await["type"] != kind {}
+            }
+            async fn pair(ws: &mut Ws, state: &Mutex<AgentState>, id: &str, uid: i64) -> bool {
+                let msg = serde_json::to_string(&request_with_key(id, uid)).expect("json");
+                ws.send(Message::text(msg)).await.expect("pair_request");
+                wait_for_state(state, id, |s| {
+                    s.pair_key.as_ref().is_some_and(|k| k.request_id == id)
+                })
+                .await;
+                lands_unconfirmed(state, id)
+            }
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let mut c = touched_panel().await;
+            // Before it runs: the only server it ever dials is the test's.
+            c.agent.entry = Arc::new(crate::entry::Entry::in_memory(&format!(
+                "ws://{addr}/ws/agent"
+            )));
+            let control = c.control.clone();
+            let agent = std::mem::replace(&mut c.agent, test_agent(None).0);
+            let running = tokio::spawn(agent.run());
+
+            let mut ws = accept(&listener).await;
+            ws.close(None).await.expect("close");
+            drop(ws);
+            let mut ws = accept(&listener).await;
+            assert!(control.trusted_view().clean);
+            assert!(pair(&mut ws, &control.state, "r1", 5).await);
+
+            for command in [AgentCommand::CancelPairing, AgentCommand::RequestPairing] {
+                control
+                    .commands
+                    .send(command)
+                    .expect("the agent is running");
+            }
+            frame(&mut ws, "request_pairing").await;
+            assert!(!pair(&mut ws, &control.state, "r2", 6).await);
+            running.abort();
+        }
+
         /// A pairing request's key that was removed from the list earlier comes back
         /// (`was_removed`); one with a card that does not check is `invalid`; none, `absent`.
         #[tokio::test]
@@ -27330,16 +30099,61 @@ mod tests {
             assert_eq!(v.removed_here_at, None, "no key, no date");
         }
 
+        /// Guest 2's key `spki` let in by `ground`, then replaced by a recovery on the same device:
+        /// the new key.
+        fn recovered(
+            store: &mut TrustStore,
+            spki: &[u8],
+            ground: Ground,
+        ) -> (EcdsaKeyPair, KeyId, Vec<u8>) {
+            use crate::viewer_keys::{wire::recover_message, Recovery, TelegramIdentity};
+            let kind = ClientKind::parse("telegram").expect("kind");
+            let platform = Platform::parse("iphone").expect("platform");
+            let (recovery, _, rpk) = new_key();
+            let rpk = ViewerKey::from_spki(&rpk).expect("spki");
+            let old = NewKey {
+                key: ViewerKey::from_spki(spki).expect("spki"),
+                rpk: Some(rpk.clone()),
+                kind: kind.clone(),
+                platform: platform.clone(),
+            };
+            store.add(old, ground, 1_731_400_000_000).expect("added");
+            let device = new_key();
+            let new_key = ViewerKey::from_spki(&device.2).expect("spki");
+            let nonce_pc = [7; 16];
+            let r = recover_message("pc", "s", new_key.key_id(), &nonce_pc);
+            let rng = aws_lc_rs::rand::SystemRandom::new();
+            let rsig = recovery.sign(&rng, &r).expect("signed");
+            let attested =
+                TelegramIdentity::for_tests(2, Some("Guest"), None, new_key.key_id().clone());
+            let recovery = Recovery {
+                rpk: &rpk,
+                attested: &attested,
+                device_id: "pc",
+                session_id: "s",
+                nonce_pc,
+                rsig: rsig.as_ref(),
+                new_key,
+                kind,
+                platform,
+            };
+            store
+                .recover(recovery, 1_731_400_700_000)
+                .expect("replaced");
+            device
+        }
+
         /// Spec §5, §10 «Одно правило возврата»: «Удалено из доверенных: {when}» is the time of
-        /// the removed record of THE REQUEST'S OWN KEY when it was removed at this PC (`pc`) —
-        /// also while the person has another working device; a `server` removal gives no date,
-        /// and neither does a new device of a person whose other device was removed at the PC.
+        /// the removed record of THE REQUEST'S OWN KEY, removed at this PC (`pc`) or by the server
+        /// — also while the person has another working device; a new device of a person whose other
+        /// device was removed has no date.
         #[tokio::test]
-        async fn the_removal_line_is_the_time_of_the_requests_own_key_removed_at_the_pc() {
+        async fn the_removal_line_is_the_time_of_the_requests_own_key() {
             const AT_PC: i64 = 1_731_400_500_000;
             const AT_SERVER: i64 = 1_731_400_600_000;
             let at_pc = new_key();
             let at_server = new_key();
+            let replaced = new_key();
             let guest_key = |spki: &[u8]| NewKey {
                 key: ViewerKey::from_spki(spki).expect("spki"),
                 rpk: None,
@@ -27367,6 +30181,7 @@ mod tests {
                 store
                     .remove(&at_server.1, crate::viewer_keys::Removal::Server, AT_SERVER)
                     .expect("removed by the server");
+                recovered(store, &replaced.2, guest());
             });
             // The guest still has a working device (the ctx's key).
             assert!(matches!(
@@ -27398,14 +30213,19 @@ mod tests {
             );
             assert_eq!(
                 line("r2", key_card(&at_server.0, &at_server.1, &at_server.2)),
+                ("was_removed", Some(AT_SERVER)),
+                "a server removal: its time"
+            );
+            assert_eq!(
+                line("r4", key_card(&replaced.0, &replaced.1, &replaced.2)),
                 ("was_removed", None),
-                "a server removal: no date"
+                "a key a recovery replaced: no date"
             );
             let fresh = new_key();
             assert_eq!(
                 line("r3", key_card(&fresh.0, &fresh.1, &fresh.2)),
                 ("valid", None),
-                "a new device of a person whose other device was removed at the PC: no date"
+                "a new device of a person whose other device was removed: no date"
             );
         }
 
@@ -29848,6 +32668,219 @@ mod tests {
                 serde_json::json!({"kind": "party", "grant": g})
             }
 
+            const LEADER: i64 = 456;
+
+            /// [`party_ctx`] in game-only: [`MEMBER`] and guest 2 chosen to see the whole screen,
+            /// [`LEADER`] a guest who is not; the party joined.
+            async fn whole_screen_ctx(strict: bool, leader: &Dev) -> Ctx {
+                use afklink_protocol::BindingRole::{Guest, Owner};
+                let mut c = party_ctx(strict);
+                lock(&c.agent.state).bindings = vec![
+                    role_binding(1, Some(Owner)),
+                    role_binding(2, Some(Guest)),
+                    role_binding(MEMBER, Some(Guest)),
+                    role_binding(LEADER, Some(Guest)),
+                ];
+                c.agent.sync_game_roles("test: bound");
+                c.control.set_game_only(true).expect("saved");
+                for id in [2, MEMBER] {
+                    c.control.set_whole_screen(id, true).expect("bound");
+                }
+                connected(&mut c);
+                let join = join(&c, PARTY, leader, &c.owner);
+                server(&mut c, ServerToAgent::PartyJoin { join }).await;
+                c
+            }
+
+            /// The admitted `sid`'s capture as `start_pipeline` decides it (the peer is held by the
+            /// test), once its key's write landed.
+            async fn capture_of(c: &mut Ctx, sid: &str) -> Arc<crate::game::CaptureModeCell> {
+                let (pin, capture) = started(c, sid).await;
+                assert!(pin.is_some(), "{sid}: signed");
+                capture
+            }
+
+            /// [`capture_of`] for a session signed or not, with the role its key's record gives.
+            async fn started(
+                c: &mut Ctx,
+                sid: &str,
+            ) -> (
+                Option<crate::game_access::Pin>,
+                Arc<crate::game::CaptureModeCell>,
+            ) {
+                settle_trusted(&mut c.agent, &c.tx).await;
+                c.agent.start_admitted(&c.tx).await;
+                let viewer = c.agent.pending[sid].telegram_user_id;
+                let bindings = lock(&c.agent.state).bindings.clone();
+                let pin = c.agent.admission_pin(sid);
+                let capture = c.agent.game_access.open_pinned(sid, viewer, &bindings, pin);
+                (pin, capture)
+            }
+
+            /// A leader signs a grant that names a chosen guest over a key of his own: the session is
+            /// the guest's by the record, but the server says who asked, so it shows the games only
+            /// — at once, after any change of the settings or the roles, and on the next connection
+            /// with the key already listed. The chosen guest himself sees the whole screen, and
+            /// loses it alone.
+            #[tokio::test]
+            async fn a_grant_in_a_chosen_guests_name_does_not_open_the_whole_screen() {
+                for strict in [false, true] {
+                    let leader = dev();
+                    let mut c = whole_screen_ctx(strict, &leader).await;
+                    let forged = dev();
+                    let g = grant(&c, PARTY, &leader, &forged.key.1, 1, &token(&c));
+                    offer_as(&mut c, "s-l", LEADER, &forged, serde_json::json!([g])).await;
+                    let taken = capture_of(&mut c, "s-l").await;
+                    assert_eq!(c.agent.pending["s-l"].telegram_user_id, MEMBER);
+                    assert!(taken.current().0.is_game(), "strict {strict}");
+
+                    c.control.set_game_only_for_guests(true).expect("saved");
+                    assert!(taken.current().0.is_game(), "the settings changed");
+                    for owner in [2, 1] {
+                        c.agent.owner_changed(Some(owner));
+                        assert!(taken.current().0.is_game(), "the roles changed");
+                    }
+
+                    let nonce = request(&mut c, "s-l2", LEADER, true).await;
+                    let p = proof(&c, &forged.key, "s-l2", &nonce);
+                    offer_with(&mut c, "s-l2", &FP, Some(p)).await;
+                    let again = capture_of(&mut c, "s-l2").await;
+                    assert!(again.current().0.is_game(), "the key listed already");
+
+                    let own = dev();
+                    let g = grant(&c, PARTY, &leader, &own.key.1, 2, &token(&c));
+                    member_offer(&mut c, "s-m", &own, g).await;
+                    let member = capture_of(&mut c, "s-m").await;
+                    let nonce = request(&mut c, "s-2", 2, true).await;
+                    let p = proof(&c, &c.guest, "s-2", &nonce);
+                    offer_with(&mut c, "s-2", &FP, Some(p)).await;
+                    let other = capture_of(&mut c, "s-2").await;
+                    assert!(!member.current().0.is_game() && !other.current().0.is_game());
+                    c.control.set_whole_screen(MEMBER, false).expect("off");
+                    assert!(member.current().0.is_game() && !other.current().0.is_game());
+                }
+            }
+
+            /// The bound owner of [`keyless_owner_ctx`].
+            const KEYLESS_OWNER: i64 = 5;
+
+            /// Observe mode, game-only with the owner's own switch on (he sees the whole screen).
+            /// [`KEYLESS_OWNER`], guest [`LEADER`] and [`MEMBER`], a guest chosen to see the whole
+            /// screen, are bound and in the `first_use` snapshot; none has a key here, active or
+            /// removed.
+            async fn keyless_owner_ctx() -> Ctx {
+                use afklink_protocol::BindingRole::{Guest, Owner};
+                let mut c = ctx(false);
+                let bindings = vec![
+                    role_binding(KEYLESS_OWNER, Some(Owner)),
+                    role_binding(LEADER, Some(Guest)),
+                    role_binding(MEMBER, Some(Guest)),
+                ];
+                lock(&c.agent.state).bindings.clone_from(&bindings);
+                c.agent.sync_game_roles("test: bound");
+                c.control.set_game_only(true).expect("saved");
+                c.control.set_game_only_for_guests(true).expect("saved");
+                c.control.set_whole_screen(MEMBER, true).expect("bound");
+                c.agent.first_use_snapshot(&bindings);
+                settle_trusted(&mut c.agent, &c.tx).await;
+                c
+            }
+
+            /// `device`'s `first_use` naming `uid`, signed by the device's own key.
+            fn first_use(c: &Ctx, device: &Dev, uid: i64) -> serde_json::Value {
+                let device_id = lock(&c.agent.config).device_id.clone();
+                let m = crate::viewer_keys::wire::first_use_message(&device_id, &device.key.1, uid);
+                serde_json::json!([{
+                    "kind": "first_use", "uid": uid, "sig": sign(&device.key, &m),
+                }])
+            }
+
+            /// The active record of `device`'s key: its account, role and whether it is unconfirmed.
+            fn listed(c: &Ctx, device: &Dev) -> Option<(i64, afklink_protocol::BindingRole, bool)> {
+                match c.agent.trusted.store()?.lookup(&device.key.1) {
+                    Lookup::Active(r) => Some((r.person.telegram_user_id, r.role, r.unconfirmed)),
+                    _ => None,
+                }
+            }
+
+            /// A guest's new key signs a `first_use` that names the owner or a guest chosen to see the
+            /// whole screen, neither with a key here: the key is not listed, and the session goes on
+            /// as the guest the server named, who sees the games only. The attempt is his too, and the
+            /// named person's own `first_use` is still recorded after it.
+            #[tokio::test]
+            async fn a_first_use_in_another_accounts_name_gives_a_guest_nothing() {
+                use afklink_protocol::BindingRole::{Guest, Owner};
+                for (named, role) in [(KEYLESS_OWNER, Owner), (MEMBER, Guest)] {
+                    let mut c = keyless_owner_ctx().await;
+                    let forged = dev();
+                    let admit = first_use(&c, &forged, named);
+                    offer_as(&mut c, "s-f", LEADER, &forged, admit).await;
+                    let (pin, capture) = started(&mut c, "s-f").await;
+                    let summary = &c.agent.keyed["s-f"].summary;
+                    assert_eq!(
+                        (summary.verdict, summary.detail),
+                        ("admit_refused", Some("first_use_closed")),
+                        "named {named}"
+                    );
+                    assert_eq!(c.agent.pending["s-f"].telegram_user_id, LEADER);
+                    assert_eq!(pin, None);
+                    assert_eq!(lookup_origin(&c, &forged.key.1), None);
+                    assert!(capture.current().0.is_game());
+                    assert!(c.agent.trusted.attempts_of(named).is_empty());
+                    assert_eq!(c.agent.trusted.attempts_of(LEADER).len(), 1);
+                    assert!(ends(&mut c).is_empty(), "the session goes on");
+
+                    let own = dev();
+                    let admit = first_use(&c, &own, named);
+                    offer_as(&mut c, "s-n", named, &own, admit).await;
+                    started(&mut c, "s-n").await;
+                    assert_eq!(listed(&c, &own), Some((named, role, true)));
+                }
+            }
+
+            /// One key's `first_use` in the owner's name, then in the guest's own: the first is
+            /// refused, the second lists the key as the guest.
+            #[tokio::test]
+            async fn a_first_use_in_ones_own_name_counts_after_a_refused_one() {
+                let mut c = keyless_owner_ctx().await;
+                let device = dev();
+                let mut admit = first_use(&c, &device, KEYLESS_OWNER);
+                let own = first_use(&c, &device, LEADER)[0].clone();
+                admit.as_array_mut().expect("a list").push(own);
+                offer_as(&mut c, "s-g", LEADER, &device, admit).await;
+                started(&mut c, "s-g").await;
+                let guest = afklink_protocol::BindingRole::Guest;
+                assert_eq!(listed(&c, &device), Some((LEADER, guest, true)));
+            }
+
+            /// The owner's and a guest's own `first_use`, as from two accounts on one phone (a key
+            /// each): both listed unconfirmed, each as the account the server named, with its role.
+            #[tokio::test]
+            async fn a_first_use_in_ones_own_name_is_recorded() {
+                use crate::game_access::{Pin, ViewerRole};
+                use afklink_protocol::BindingRole::{Guest, Owner};
+                let mut c = keyless_owner_ctx().await;
+                for (sid, uid, role, seen) in [
+                    ("s-o", KEYLESS_OWNER, Owner, ViewerRole::Owner),
+                    ("s-g", LEADER, Guest, ViewerRole::Guest),
+                ] {
+                    let device = dev();
+                    let admit = first_use(&c, &device, uid);
+                    offer_as(&mut c, sid, uid, &device, admit).await;
+                    let (pin, capture) = started(&mut c, sid).await;
+                    assert_eq!(c.agent.keyed[sid].summary.admit, Some("first_use"));
+                    assert_eq!(c.agent.pending[sid].telegram_user_id, uid);
+                    let by_key = Pin {
+                        role: seen,
+                        owner_key: false,
+                        same_account: true,
+                    };
+                    assert_eq!(pin, Some(by_key));
+                    assert_eq!(capture.current().0.is_game(), role == Guest);
+                    assert_eq!(listed(&c, &device), Some((uid, role, true)));
+                }
+            }
+
             /// A member's first offer of `sid` with `admit`.
             async fn member_offer(c: &mut Ctx, sid: &str, member: &Dev, admit: serde_json::Value) {
                 member_offer_all(c, sid, member, serde_json::json!([admit])).await;
@@ -29876,6 +32909,72 @@ mod tests {
                 p["key_reg"] = key_card(&member.key.0, &member.key.1, &member.spki);
                 p["admit"] = admit;
                 offer_with(c, sid, &FP, Some(p)).await;
+            }
+
+            /// The leader's grant brings nobody in on pause, even past the request, with the key named
+            /// by the pause's own list; the same grant admits after the resume: nothing of it was
+            /// spent.
+            #[tokio::test]
+            async fn a_partys_grant_opens_nothing_on_pause() {
+                let mut c = party_ctx(true);
+                let leader = dev();
+                let j = join(&c, PARTY, &leader, &c.owner);
+                server(&mut c, ServerToAgent::PartyJoin { join: j }).await;
+                settle_trusted(&mut c.agent, &c.tx).await;
+                let member = dev();
+                let g = grant(&c, PARTY, &leader, &member.key.1, 1, &token(&c));
+                c.agent.kill_switch(PauseSource::Window, &c.tx);
+                ends(&mut c);
+                member_offer(&mut c, "s0", &member, g.clone()).await;
+                assert_eq!(ends(&mut c)[0].1, "paused_on_pc", "at the request");
+
+                let n = c
+                    .agent
+                    .admission
+                    .new_nonce_batch(c.agent.mono_ms())
+                    .expect("a batch")
+                    .nonces[0]
+                    .clone();
+                let mut p = proof(&c, &member.key, "s1", &n);
+                p["key_reg"] = key_card(&member.key.0, &member.key.1, &member.spki);
+                p["admit"] = serde_json::json!([g.clone()]);
+                let mut pass = lock(&c.agent.state).pause_pass.clone();
+                pass.insert(member.key.1.clone());
+                let now = c.agent.mono_ms();
+                let Agent {
+                    admission, trusted, ..
+                } = &mut c.agent;
+                admission.session_requested(
+                    trusted,
+                    &crate::admission::SessionRequest {
+                        session_id: "s1",
+                        telegram_user_id: MEMBER,
+                        role: afklink_protocol::BindingRole::Owner,
+                        first_name: None,
+                        username: None,
+                        nonce_pc: Some(&n),
+                        on_pause: true,
+                    },
+                );
+                let d = admission.first_offer(
+                    trusted,
+                    &crate::admission::FirstOffer {
+                        session_id: "s1",
+                        sdp: &sdp(&FP),
+                        proof: Some(&p),
+                        is_bound: true,
+                        pause: Some(&pass),
+                    },
+                    now,
+                );
+                assert!(!d.admitted());
+                assert_eq!(d.verdict, Verdict::PAUSED);
+
+                c.agent.resume(PauseSource::Window);
+                member_offer(&mut c, "s2", &member, g).await;
+                settle_trusted(&mut c.agent, &c.tx).await;
+                assert_eq!(c.agent.keyed["s2"].summary.admit, Some("party"));
+                assert!(c.agent.admitted_ready.contains(&"s2".to_string()));
             }
 
             /// What the agent sent the server about parties and the token, in order (names).
@@ -30922,6 +34021,1186 @@ mod tests {
                 )
                 .await;
                 assert_eq!(heard(&mut c), ["ack:join:damaged"]);
+            }
+        }
+
+        /// The PC on pause: whom it lets in, and what a refusal leaves behind.
+        mod pause {
+            use super::*;
+            use crate::journal::Kind;
+            use afklink_protocol::BindingRole::Owner;
+
+            const PAUSED: &str = "paused_on_pc";
+
+            async fn stop(c: &mut Ctx) {
+                c.agent
+                    .handle_command(AgentCommand::KillSwitch(PauseSource::Window), &c.tx)
+                    .await;
+                c.agent.pause_saved().await;
+                c.agent.reconcile_admission();
+            }
+
+            async fn resume(c: &mut Ctx) {
+                c.agent
+                    .handle_command(AgentCommand::Resume(PauseSource::Window), &c.tx)
+                    .await;
+                c.agent.pause_saved().await;
+            }
+
+            fn pass(c: &Ctx) -> Vec<KeyId> {
+                lock(&c.agent.state).pause_pass.iter().cloned().collect()
+            }
+
+            /// A whole try: the request of `uid`, its offer signed by the owner's key or the
+            /// guest's; the reason it ended with, `None` when it was admitted.
+            async fn try_in(c: &mut Ctx, sid: &str, uid: i64, owner_key: bool) -> Option<String> {
+                let nonce = request(c, sid, uid, true).await;
+                if !c.agent.pending.contains_key(sid) {
+                    return outcome(c, sid);
+                }
+                let p = proof(c, if owner_key { &c.owner } else { &c.guest }, sid, &nonce);
+                offer_with(c, sid, &FP, Some(p)).await;
+                outcome(c, sid)
+            }
+
+            /// The end of `sid`: its reason, or `None` — admitted, and then really so.
+            fn outcome(c: &mut Ctx, sid: &str) -> Option<String> {
+                let ended = ends(c).into_iter().rfind(|(s, _, _)| s == sid);
+                if ended.is_none() {
+                    assert!(c.agent.keyed[sid].on_pause, "{sid}: admitted on pause");
+                    assert_eq!(c.agent.keyed[sid].summary.verdict, "signed");
+                }
+                ended.map(|(_, reason, _)| reason)
+            }
+
+            /// What a refusal must leave as it was: the window's token and count, the list's file,
+            /// its notes.
+            fn traces(c: &Ctx) -> (u64, usize, usize, Vec<u8>, bool) {
+                (
+                    c.agent.trusted.window_token(),
+                    c.agent.trusted.counting(),
+                    c.agent.trust_window_live(),
+                    std::fs::read(c.dir.join(crate::viewer_keys::FILE_NAME)).expect("the list"),
+                    c.agent.trusted.store().expect("a list").notes_unsaved(),
+                )
+            }
+
+            /// More keys for the list: `(key, person, role, unconfirmed)`.
+            fn add_key(
+                store: &mut TrustStore,
+                spki: &[u8],
+                uid: i64,
+                role: afklink_protocol::BindingRole,
+                unconfirmed: bool,
+            ) {
+                store
+                    .add(
+                        NewKey {
+                            key: ViewerKey::from_spki(spki).expect("spki"),
+                            rpk: None,
+                            kind: ClientKind::parse("telegram").expect("kind"),
+                            platform: Platform::parse("iphone").expect("platform"),
+                        },
+                        Ground::Pair {
+                            person: Person {
+                                telegram_user_id: uid,
+                                first_name: Some("Owner".into()),
+                                username: None,
+                            },
+                            role,
+                            unconfirmed,
+                        },
+                        1_731_400_000_000,
+                    )
+                    .expect("added");
+            }
+
+            /// The owner's confirmed device comes in, in either mode; neither the waiting request
+            /// nor the session moves the trust windows' token or count.
+            #[tokio::test]
+            async fn the_owners_confirmed_device_comes_in_and_leaves_the_windows_free() {
+                for strict in [false, true] {
+                    let mut c = ctx(strict);
+                    stop(&mut c).await;
+                    assert_eq!(
+                        pass(&c).iter().collect::<Vec<_>>(),
+                        [&c.owner.1],
+                        "only the owner's key"
+                    );
+                    assert!(lock(&c.agent.state).pause_open_to_owner());
+                    let before = traces(&c);
+                    let nonce = request(&mut c, "s1", 1, true).await;
+                    c.agent.reconcile_admission();
+                    c.agent.trusted.sync_live(c.agent.trust_window_live());
+                    assert_eq!(traces(&c), before, "the request waits, uncounted");
+                    let p = proof(&c, &c.owner, "s1", &nonce);
+                    offer_with(&mut c, "s1", &FP, Some(p)).await;
+                    assert_eq!(outcome(&mut c, "s1"), None, "strict={strict}");
+                    c.agent.trusted.sync_live(c.agent.trust_window_live());
+                    let after = traces(&c);
+                    assert_eq!((after.0, after.1, after.2), (before.0, before.1, before.2));
+                    assert!(c.agent.trusted.window_clean(before.0));
+                    // The number it was signed with is spent: the same proof opens nothing more.
+                    let nonce2 = request(&mut c, "s2", 1, true).await;
+                    assert_ne!(nonce, nonce2);
+                    let p = proof(&c, &c.owner, "s2", &nonce);
+                    offer_with(&mut c, "s2", &FP, Some(p)).await;
+                    let e = ends(&mut c);
+                    assert!(
+                        e.contains(&("s2".into(), "nonce_stale".into(), Some("nonce_used".into()))),
+                        "strict={strict}: {e:?}"
+                    );
+                }
+            }
+
+            /// Everything else is `paused_on_pc` in both modes, and leaves nothing: no count, no
+            /// spent number, no note of an attempt, no write.
+            #[tokio::test]
+            async fn every_other_offer_is_refused_the_same_in_both_modes() {
+                #[derive(Debug, Clone, Copy)]
+                enum Case {
+                    GuestKeyForTheOwner,
+                    GuestsOwnRequest,
+                    Unconfirmed,
+                    NoProof,
+                    ForeignPc,
+                    ReplayedForAnotherSession,
+                    OtherFingerprint,
+                    Unknown,
+                    Endorsed,
+                    Removed,
+                    Garbage,
+                }
+                for strict in [false, true] {
+                    for case in [
+                        Case::GuestKeyForTheOwner,
+                        Case::GuestsOwnRequest,
+                        Case::Unconfirmed,
+                        Case::NoProof,
+                        Case::ForeignPc,
+                        Case::ReplayedForAnotherSession,
+                        Case::OtherFingerprint,
+                        Case::Unknown,
+                        Case::Endorsed,
+                        Case::Removed,
+                        Case::Garbage,
+                    ] {
+                        let what = format!("{case:?} strict={strict}");
+                        let (pair, kid, spki) = new_key();
+                        let extra = (pair, kid);
+                        let mut c = ctx_with(strict, |store| {
+                            if matches!(case, Case::Unconfirmed) {
+                                add_key(store, &spki, 1, Owner, true);
+                            }
+                        });
+                        stop(&mut c).await;
+                        if matches!(case, Case::Removed) {
+                            let kid = c.owner.1.clone();
+                            c.agent
+                                .trusted
+                                .store_mut()
+                                .expect("store")
+                                .remove(&kid, crate::viewer_keys::Removal::Pc, 1)
+                                .expect("removed");
+                        }
+                        let before = traces(&c);
+                        let uid = if matches!(case, Case::GuestsOwnRequest) {
+                            2
+                        } else {
+                            1
+                        };
+                        let nonce = request(&mut c, "s1", uid, true).await;
+                        let waits = c.agent.pending.contains_key("s1");
+                        assert_eq!(waits, uid == 1, "{what}: only the owner's request waits");
+                        let mut fp = FP;
+                        let p = match case {
+                            Case::GuestKeyForTheOwner | Case::GuestsOwnRequest => {
+                                Some(proof(&c, &c.guest, "s1", &nonce))
+                            }
+                            Case::Unconfirmed => Some(proof(&c, &extra, "s1", &nonce)),
+                            Case::NoProof => None,
+                            Case::ForeignPc => {
+                                let own = std::mem::replace(
+                                    &mut lock(&c.agent.config).device_id,
+                                    "11111111-2222-4333-8444-555555555555".into(),
+                                );
+                                let p = proof(&c, &c.owner, "s1", &nonce);
+                                lock(&c.agent.config).device_id = own;
+                                Some(p)
+                            }
+                            Case::ReplayedForAnotherSession => {
+                                Some(proof(&c, &c.owner, "s0", &nonce))
+                            }
+                            Case::OtherFingerprint => {
+                                fp = OTHER_FP;
+                                Some(proof(&c, &c.owner, "s1", &nonce))
+                            }
+                            Case::Unknown => {
+                                let mut p = proof(&c, &extra, "s1", &nonce);
+                                p["key_reg"] = key_card(&extra.0, &extra.1, &spki);
+                                Some(p)
+                            }
+                            Case::Endorsed => {
+                                endorsed_offer(&mut c, "s1", &nonce).await;
+                                None
+                            }
+                            Case::Removed => Some(proof(&c, &c.owner, "s1", &nonce)),
+                            Case::Garbage => Some(serde_json::json!({"v": 7})),
+                        };
+                        if waits && !matches!(case, Case::Endorsed) {
+                            offer_with(&mut c, "s1", &fp, p).await;
+                        }
+                        assert_eq!(
+                            ends(&mut c),
+                            vec![("s1".to_string(), PAUSED.to_string(), None)],
+                            "{what}"
+                        );
+                        c.agent.reconcile_admission();
+                        settle_trusted(&mut c.agent, &c.tx).await;
+                        assert!(!c.agent.pending.contains_key("s1"), "{what}");
+                        assert!(c.agent.keyed.is_empty(), "{what}");
+                        assert_eq!(traces(&c), before, "{what}: nothing left behind");
+                        // The number is not spent: the owner's own proof with it still works.
+                        if !matches!(case, Case::Removed) {
+                            request(&mut c, "s9", 1, true).await;
+                            let p = proof(&c, &c.owner, "s9", &nonce);
+                            offer_with(&mut c, "s9", &FP, Some(p)).await;
+                            assert_eq!(outcome(&mut c, "s9"), None, "{what}");
+                        }
+                    }
+                }
+            }
+
+            /// `nonce_stale` stays itself, in both modes: the viewer tries again with a new number.
+            #[tokio::test]
+            async fn a_stale_number_is_said_as_such() {
+                for strict in [false, true] {
+                    let mut c = ctx(strict);
+                    let journal = journal_of(&mut c);
+                    stop(&mut c).await;
+                    let nonce = request(&mut c, "s1", 1, true).await;
+                    c.agent.started = c
+                        .agent
+                        .started
+                        .checked_sub(Duration::from_secs(181))
+                        .expect("the machine is up longer");
+                    let p = proof(&c, &c.owner, "s1", &nonce);
+                    offer_with(&mut c, "s1", &FP, Some(p)).await;
+                    request(&mut c, "s2", 1, false).await;
+                    offer_with(&mut c, "s2", &FP, None).await;
+                    assert_eq!(
+                        ends(&mut c),
+                        vec![
+                            (
+                                "s1".into(),
+                                "nonce_stale".into(),
+                                Some("nonce_expired".into())
+                            ),
+                            ("s2".into(), "nonce_stale".into(), Some("no_nonce".into())),
+                        ],
+                        "strict={strict}"
+                    );
+                    assert!(journal.entries().is_empty(), "a retry follows: no line");
+                }
+            }
+
+            /// The PC changed hands: the former owner's key opens nothing — for either person — and
+            /// the new owner's key, confirmed before the pause as a guest's, neither.
+            #[tokio::test]
+            async fn a_former_owners_key_opens_nothing() {
+                for strict in [false, true] {
+                    let mut c = ctx(strict);
+                    stop(&mut c).await;
+                    // Its request waits already as the owner changes.
+                    let nonce = request(&mut c, "s0", 1, true).await;
+                    c.agent
+                        .handle_server_msg(
+                            ServerToAgent::OwnerChanged {
+                                telegram_user_id: Some(2),
+                            },
+                            &c.tx,
+                        )
+                        .await;
+                    let p = proof(&c, &c.owner, "s0", &nonce);
+                    offer_with(&mut c, "s0", &FP, Some(p)).await;
+                    assert_eq!(outcome(&mut c, "s0").as_deref(), Some(PAUSED));
+                    assert_eq!(try_in(&mut c, "s1", 1, true).await.as_deref(), Some(PAUSED));
+                    assert_eq!(try_in(&mut c, "s2", 2, true).await.as_deref(), Some(PAUSED));
+                    // Both the owner by a server that says so: still the key's own person only.
+                    for b in &mut lock(&c.agent.state).bindings {
+                        b.role = Some(Owner);
+                    }
+                    c.agent.sync_game_roles("a test");
+                    assert_eq!(try_in(&mut c, "s4", 2, true).await.as_deref(), Some(PAUSED));
+                    assert_eq!(
+                        try_in(&mut c, "s3", 2, false).await.as_deref(),
+                        Some(PAUSED)
+                    );
+                }
+            }
+
+            /// A key added or confirmed during the pause is not in its list; it works after the
+            /// resume. Nor does a key whose write was in flight as the pause was set open anything.
+            #[tokio::test]
+            async fn a_key_from_during_the_pause_waits_for_the_resume() {
+                let (pair, kid, spki) = new_key();
+                let added = (pair, kid);
+                let (pair, kid, spki2) = new_key();
+                let confirmed = (pair, kid);
+                let mut c = ctx_with(true, |store| add_key(store, &spki2, 1, Owner, true));
+                // In flight at the pause.
+                let nonce = request(&mut c, "s-flight", 1, true).await;
+                let (_, flight) = endorsed_offer(&mut c, "s-flight", &nonce).await;
+                assert!(c.agent.offers_waiting.contains_key("s-flight"));
+                stop(&mut c).await;
+                settle_trusted(&mut c.agent, &c.tx).await;
+                c.agent.start_admitted(&c.tx.clone()).await;
+                assert_eq!(
+                    ends(&mut c),
+                    vec![("s-flight".into(), "kill_switch".into(), None)]
+                );
+                assert!(c.agent.pending.is_empty() && c.agent.sessions.is_empty());
+                assert!(!pass(&c).contains(&flight));
+
+                let store = c.agent.trusted.store_mut().expect("store");
+                add_key(store, &spki, 1, Owner, false);
+                store.confirm(&confirmed.1).expect("confirmed");
+                stop(&mut c).await;
+                assert_eq!(
+                    pass(&c),
+                    [c.owner.1.clone()],
+                    "a repeated press adds nobody"
+                );
+                for (sid, key) in [("s-added", &added), ("s-confirmed", &confirmed)] {
+                    let nonce = request(&mut c, sid, 1, true).await;
+                    let p = proof(&c, key, sid, &nonce);
+                    offer_with(&mut c, sid, &FP, Some(p)).await;
+                    assert_eq!(outcome(&mut c, sid).as_deref(), Some(PAUSED), "{sid}");
+                }
+                resume(&mut c).await;
+                for (sid, key) in [("r-added", &added), ("r-confirmed", &confirmed)] {
+                    let nonce = request(&mut c, sid, 1, true).await;
+                    let p = proof(&c, key, sid, &nonce);
+                    offer_with(&mut c, sid, &FP, Some(p)).await;
+                    assert!(ends(&mut c).is_empty(), "{sid}");
+                    assert!(!c.agent.keyed[sid].on_pause);
+                }
+            }
+
+            /// The key of a session the pause cuts is out: at once, and in the config a restart
+            /// starts from. The owner's other device is not.
+            #[tokio::test]
+            async fn the_cut_device_stays_out_across_a_restart() {
+                let (pair, kid, spki) = new_key();
+                let other = (pair, kid);
+                let mut c = ctx_with(false, |store| add_key(store, &spki, 1, Owner, false));
+                let nonce = request(&mut c, "s1", 1, true).await;
+                let p = proof(&c, &c.owner, "s1", &nonce);
+                offer_with(&mut c, "s1", &FP, Some(p)).await;
+                let _live = make_live(&mut c, "s1");
+                stop(&mut c).await;
+                assert!(c.agent.sessions.is_empty());
+                assert_eq!(pass(&c).iter().collect::<Vec<_>>(), [&other.1]);
+                assert_eq!(try_in(&mut c, "s2", 1, true).await.as_deref(), Some(PAUSED));
+
+                let path = lock(&c.agent.config).path().expect("a file").to_path_buf();
+                let mut on_disk = Config::load_or_create_at(path).expect("reloads");
+                assert!(on_disk.paused);
+                assert_eq!(on_disk.pause_pass.iter().collect::<Vec<_>>(), [&other.1]);
+                // What the next process starts from; then one told only to be paused.
+                let restarted = |config: Config| {
+                    let identity = Arc::new(
+                        Identity::load_or_create_at(c.dir.join("identity.json")).expect("identity"),
+                    );
+                    let backends = Backends {
+                        make_capturer: Box::new(|_| Err(anyhow::anyhow!("none"))),
+                        list_monitors: None,
+                        make_game_capturer: Box::new(|_| Err(anyhow::anyhow!("none"))),
+                        make_encoder: Box::new(|| Err(anyhow::anyhow!("none"))),
+                        injector: Arc::new(NoopInjector),
+                        still_source: None,
+                    };
+                    let (_, control) = Agent::new(config, identity, backends);
+                    let pause = lock(&control.state).pause();
+                    pause
+                };
+                assert_eq!(
+                    restarted(on_disk.clone()),
+                    (true, [other.1.clone()].into_iter().collect())
+                );
+                on_disk.set_pause(true, crate::config::PausePass::new());
+                assert_eq!(restarted(on_disk.clone()), (true, Default::default()));
+                // A list beside no pause means nothing.
+                on_disk.paused = false;
+                on_disk.pause_pass = [other.1.clone()].into_iter().collect();
+                assert_eq!(restarted(on_disk), (false, Default::default()));
+
+                // The other device comes in; cut by a second press, it is out too.
+                let nonce = request(&mut c, "s3", 1, true).await;
+                let p = proof(&c, &other, "s3", &nonce);
+                offer_with(&mut c, "s3", &FP, Some(p)).await;
+                assert_eq!(outcome(&mut c, "s3"), None);
+                let _live = make_live(&mut c, "s3");
+                stop(&mut c).await;
+                assert!(pass(&c).is_empty());
+                request(&mut c, "s4", 1, true).await;
+                assert!(
+                    !c.agent.pending.contains_key("s4"),
+                    "nobody can pass: at once"
+                );
+                assert_eq!(outcome(&mut c, "s4").as_deref(), Some(PAUSED));
+            }
+
+            /// «Прервать сеанс» on pause takes the device it cut off the list, and saves it; the
+            /// pause stays.
+            #[tokio::test]
+            async fn ending_sessions_on_pause_takes_their_devices_off_the_list() {
+                let mut c = ctx(true);
+                stop(&mut c).await;
+                assert_eq!(try_in(&mut c, "s1", 1, true).await, None);
+                let _live = make_live(&mut c, "s1");
+                c.agent
+                    .handle_command(AgentCommand::EndSessions, &c.tx)
+                    .await;
+                c.agent.pause_saved().await;
+                c.agent.reconcile_admission();
+                ends(&mut c);
+                assert_eq!(lock(&c.agent.state).pause(), (true, Default::default()));
+                let path = lock(&c.agent.config).path().expect("a file").to_path_buf();
+                let on_disk = Config::load_or_create_at(path).expect("reloads");
+                assert!(on_disk.paused && on_disk.pause_pass.is_empty());
+                assert_eq!(try_in(&mut c, "s2", 1, true).await.as_deref(), Some(PAUSED));
+            }
+
+            /// An unsigned session of the owner is cut: which device it was cannot be told, so
+            /// nobody comes in. A guest's unsigned session closes nothing to the owner.
+            #[tokio::test]
+            async fn an_unsigned_owners_cut_closes_the_pause_to_all() {
+                for (uid, left) in [(1, 0), (2, 1)] {
+                    let mut c = ctx(false);
+                    request(&mut c, "s1", uid, true).await;
+                    offer_with(&mut c, "s1", &FP, None).await;
+                    assert!(ends(&mut c).is_empty(), "observe lets it in");
+                    let _live = make_live(&mut c, "s1");
+                    c.agent
+                        .sessions
+                        .map
+                        .get_mut("s1")
+                        .expect("live")
+                        .telegram_user_id = uid;
+                    stop(&mut c).await;
+                    assert_eq!(pass(&c).len(), left, "user {uid}");
+                }
+            }
+
+            /// Resume while a request waits: it is an ordinary one from then on, and counts. A
+            /// pause pressed while it waits ends it.
+            #[tokio::test]
+            async fn a_waiting_request_follows_the_pause() {
+                let mut c = ctx(true);
+                stop(&mut c).await;
+                let token = c.agent.trusted.window_token();
+                let nonce = request(&mut c, "s1", 1, true).await;
+                assert_eq!(c.agent.trust_window_live(), 0);
+                resume(&mut c).await;
+                assert_eq!(c.agent.trust_window_live(), 1, "it counts now");
+                assert!(!c.agent.trusted.window_clean(token));
+                let p = proof(&c, &c.owner, "s1", &nonce);
+                offer_with(&mut c, "s1", &FP, Some(p)).await;
+                assert!(ends(&mut c).is_empty());
+                assert!(!c.agent.keyed["s1"].on_pause, "an ordinary session");
+
+                let mut c = ctx(true);
+                stop(&mut c).await;
+                let nonce = request(&mut c, "s1", 1, true).await;
+                stop(&mut c).await;
+                assert_eq!(outcome(&mut c, "s1").as_deref(), Some("kill_switch"));
+                let p = proof(&c, &c.owner, "s1", &nonce);
+                offer_with(&mut c, "s1", &FP, Some(p)).await;
+                assert_eq!(outcome(&mut c, "s1").as_deref(), Some("no_session_request"));
+            }
+
+            /// A pairing panel open on pause keeps its code while the owner's confirmed device waits
+            /// and is connected: neither counts. Resumed with another request still waiting, that one
+            /// counts, and the window gets nothing of the code.
+            #[tokio::test]
+            async fn an_entry_on_pause_does_not_withhold_the_pairing_code() {
+                fn shown(c: &Ctx) -> (bool, crate::pairing_view::Shown) {
+                    let clean = c.control.trusted_view().clean;
+                    let state = lock(&c.agent.state);
+                    (clean, crate::pairing_view::Shown::of(&state, clean))
+                }
+                let mut c = ctx(true);
+                stop(&mut c).await;
+                c.agent
+                    .handle_command(AgentCommand::RequestPairing, &c.tx)
+                    .await;
+                let expires_at = crate::journal::now_ms() + 60_000;
+                let code = ServerToAgent::PairingCode {
+                    code: "482913".into(),
+                    expires_at,
+                    bot_username: Some("afklink_bot".into()),
+                    miniapp_short_name: Some("app".into()),
+                };
+                c.agent.handle_server_msg(code, &c.tx).await;
+
+                let nonce = request(&mut c, "s1", 1, true).await;
+                loop_turn(&mut c);
+                assert!(c.agent.pending.contains_key("s1"), "it waits");
+                let (clean, waiting) = shown(&c);
+                assert!(clean, "a waiting request on pause");
+                assert_eq!(waiting.code.as_deref(), Some("482913"));
+
+                let p = proof(&c, &c.owner, "s1", &nonce);
+                offer_with(&mut c, "s1", &FP, Some(p)).await;
+                assert_eq!(outcome(&mut c, "s1"), None, "let in");
+                let _live = make_live(&mut c, "s1");
+                loop_turn(&mut c);
+                let (clean, live) = shown(&c);
+                assert!(clean, "the owner's live session");
+                assert_eq!(live.code.as_deref(), Some("482913"));
+                assert_eq!(live.expires_at, Some(expires_at));
+                assert!(live.link.is_some());
+
+                request(&mut c, "s2", 1, true).await;
+                assert!(c.agent.pending.contains_key("s2"), "it waits");
+                resume(&mut c).await;
+                loop_turn(&mut c);
+                let (clean, resumed) = shown(&c);
+                assert!(!clean, "the waiting request counts now");
+                assert_eq!(resumed.panel, "open");
+                assert_eq!(
+                    (resumed.code, resumed.link, resumed.expires_at),
+                    (None, None, None)
+                );
+            }
+
+            /// A request that waits on pause ends as any other: with a new connection, or at 30 s
+            /// without an offer; all the while it does not count.
+            #[tokio::test]
+            async fn a_waiting_request_does_not_outstay_an_ordinary_one() {
+                let mut c = ctx(true);
+                stop(&mut c).await;
+                request(&mut c, "s1", 1, true).await;
+                c.agent.announce_after_connect(2, &c.tx.clone());
+                assert_eq!(outcome(&mut c, "s1").as_deref(), Some("agent_disconnected"));
+                c.agent.reconcile_admission();
+                request(&mut c, "s2", 1, true).await;
+                assert_eq!(c.agent.trust_window_live(), 0);
+                c.agent
+                    .expire_pending_requests(Instant::now() + PENDING_OFFER_LIMIT, &c.tx);
+                assert_eq!(outcome(&mut c, "s2").as_deref(), Some("no_session_request"));
+            }
+
+            /// A session whose setup failed was never connected: its device is not cut by a pause
+            /// that follows, nor does an unsigned one close the pause to the owner.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn a_failed_setup_is_not_a_cut_device() {
+                for signed in [true, false] {
+                    let mut c = ctx(false);
+                    let nonce = request(&mut c, "s1", 1, true).await;
+                    let p = signed.then(|| proof(&c, &c.owner, "s1", &nonce));
+                    offer_with(&mut c, "s1", &FP, p).await;
+                    assert!(c.agent.keyed.contains_key("s1"), "admitted");
+                    // The test agent has nothing to capture or encode with.
+                    let (peer, _ends) = fake_peer();
+                    c.agent
+                        .start_pipeline("s1".into(), peer, 1, no_profile(), Instant::now(), &c.tx)
+                        .await;
+                    assert!(c.agent.sessions.is_empty());
+                    assert_eq!(ends(&mut c).len(), 1, "the setup failed");
+                    stop(&mut c).await;
+                    assert_eq!(
+                        pass(&c).iter().collect::<Vec<_>>(),
+                        [&c.owner.1],
+                        "signed={signed}"
+                    );
+                }
+            }
+
+            /// The cut lasts as long as its pause: resumed and paused again while the device is not
+            /// connected, the pause lets it in.
+            #[tokio::test]
+            async fn a_new_pause_lets_the_once_cut_device_in() {
+                let mut c = ctx(true);
+                let nonce = request(&mut c, "s1", 1, true).await;
+                let p = proof(&c, &c.owner, "s1", &nonce);
+                offer_with(&mut c, "s1", &FP, Some(p)).await;
+                let _live = make_live(&mut c, "s1");
+                stop(&mut c).await;
+                ends(&mut c);
+                assert!(pass(&c).is_empty());
+                resume(&mut c).await;
+                stop(&mut c).await;
+                assert_eq!(try_in(&mut c, "s2", 1, true).await, None);
+            }
+
+            /// An ICE restart of a session let in on pause reaches its peer; the pause ends nothing
+            /// and decides nothing again.
+            #[tokio::test]
+            async fn a_re_offer_of_a_session_let_in_reaches_its_peer() {
+                let mut c = ctx(true);
+                stop(&mut c).await;
+                let nonce = request(&mut c, "s1", 1, true).await;
+                let p = proof(&c, &c.owner, "s1", &nonce);
+                offer_with(&mut c, "s1", &FP, Some(p.clone())).await;
+                assert_eq!(outcome(&mut c, "s1"), None);
+                let mut live = make_live(&mut c, "s1");
+                offer_with(&mut c, "s1", &FP, Some(p)).await;
+                assert!(ends(&mut c).is_empty());
+                assert!(matches!(
+                    live.signals.try_recv(),
+                    Ok(PeerSignal::Renegotiate(_))
+                ));
+                assert!(c.agent.sessions.contains_key("s1"));
+            }
+
+            /// A person with no binding is refused at the request, with each mode's own reason.
+            #[tokio::test]
+            async fn a_stranger_is_refused_at_once() {
+                for (strict, reason) in [(false, "unbound"), (true, PAUSED)] {
+                    let mut c = ctx(strict);
+                    stop(&mut c).await;
+                    request(&mut c, "s1", 777, true).await;
+                    assert!(c.agent.pending.is_empty());
+                    assert_eq!(outcome(&mut c, "s1").as_deref(), Some(reason));
+                }
+            }
+
+            /// `pause_state` through the real signaling client: on a connection whose `agent_ready`
+            /// takes it, at once and at the kill switch, and again on the next connection; on one
+            /// that does not, never — nor `pause_changed`.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn the_pause_on_the_wire_follows_agent_ready() {
+                use futures_util::SinkExt;
+                use tokio_tungstenite::tungstenite::Message;
+                type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+                async fn connect(listener: &tokio::net::TcpListener, takes: bool) -> Ws {
+                    let (tcp, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                        .await
+                        .expect("the agent connects in time")
+                        .expect("accept");
+                    let mut ws = tokio_tungstenite::accept_async(tcp)
+                        .await
+                        .expect("ws accept");
+                    assert_eq!(next_frame(&mut ws).await["type"], "agent_hello");
+                    ws.send(Message::text(CHALLENGE_FRAME))
+                        .await
+                        .expect("challenge");
+                    assert_eq!(next_frame(&mut ws).await["type"], "agent_auth");
+                    let mut ready = serde_json::json!({
+                        "type": "agent_ready",
+                        "protocol_version": afklink_protocol::PROTOCOL_VERSION,
+                        "min_supported_protocol": afklink_protocol::PROTOCOL_VERSION,
+                        "bindings": [{
+                            "telegram_user_id": 1,
+                            "username": null,
+                            "first_name": null,
+                            "role": "owner",
+                        }],
+                    });
+                    if takes {
+                        ready["pause_state"] = true.into();
+                    }
+                    ws.send(Message::text(ready.to_string()))
+                        .await
+                        .expect("agent_ready");
+                    ws
+                }
+                async fn told(ws: &mut Ws) -> serde_json::Value {
+                    loop {
+                        let f = next_frame(ws).await;
+                        if f["type"] == "pause_state" {
+                            return f;
+                        }
+                    }
+                }
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let url = format!("ws://{}/ws/agent", listener.local_addr().expect("addr"));
+                let c = ctx(true);
+                let (agent, control) = test_agent(Some(url));
+                let queue = Arc::new(crate::agent_events::EventQueue::in_memory());
+                let agent = agent
+                    .with_trust_store(TrustStore::open_in(&c.dir))
+                    .with_event_queue(queue.clone());
+                let running = tokio::spawn(agent.run());
+                let press = |command| control.commands.send(command).expect("it runs");
+
+                let mut ws = connect(&listener, true).await;
+                let off = serde_json::json!({"type": "pause_state", "paused": false});
+                assert_eq!(told(&mut ws).await, off);
+                press(AgentCommand::KillSwitch(PauseSource::Window));
+                let on = serde_json::json!({
+                    "type": "pause_state", "paused": true, "pass": [c.owner.1.as_str()],
+                });
+                assert_eq!(told(&mut ws).await, on);
+                ws.close(None).await.expect("close");
+                drop(ws);
+
+                let mut ws = connect(&listener, true).await;
+                assert_eq!(told(&mut ws).await, on, "a new connection starts unknown");
+                ws.close(None).await.expect("close");
+                drop(ws);
+
+                // A server that does not take it: everything up to the rename's own frame.
+                let mut ws = connect(&listener, false).await;
+                assert_eq!(next_frame(&mut ws).await["type"], "device_name");
+                press(AgentCommand::Resume(PauseSource::Window));
+                press(AgentCommand::KillSwitch(PauseSource::Window));
+                press(AgentCommand::SetName("Renamed".into()));
+                loop {
+                    let f = next_frame(&mut ws).await;
+                    assert_ne!(f["type"], "pause_state", "{f}");
+                    assert_ne!(f["kind"], "pause_changed", "{f}");
+                    if f["type"] == "device_name" {
+                        break;
+                    }
+                }
+
+                drop(control);
+                close_and_drain(ws).await;
+                tokio::time::timeout(Duration::from_secs(10), running)
+                    .await
+                    .expect("the agent stops")
+                    .expect("no panic")
+                    .expect("clean");
+            }
+
+            /// Refused requests ask for new numbers like any other. The server gives out the numbers
+            /// the PC published, and only those: four guests refused on pause use a batch up, and the
+            /// owner comes in on the one their requests asked for.
+            #[tokio::test]
+            async fn refused_guests_do_not_use_up_the_owners_numbers() {
+                /// The server's pool: the last batch published.
+                fn hear(c: &mut Ctx, pool: &mut Vec<String>) {
+                    while let Ok(m) = c.rx.try_recv() {
+                        if let AgentToServer::SessionNonces { nonces, .. } = m {
+                            *pool = nonces;
+                        }
+                    }
+                }
+                let mut c = ctx(true);
+                c.agent.nonce_pool = true;
+                stop(&mut c).await;
+                let mut pool = Vec::new();
+                c.agent.send_nonce_batch(&c.tx.clone(), "connected");
+                hear(&mut c, &mut pool);
+                assert_eq!(pool.len(), 4);
+                for i in 0..4 {
+                    let nonce = pool.pop();
+                    assert!(nonce.is_some());
+                    request_with(&mut c, &format!("g{i}"), 2, nonce).await;
+                    hear(&mut c, &mut pool);
+                }
+                assert!(pool.is_empty(), "within 2 s of the last batch: put off");
+                // The serving loop's step at the end of that window.
+                if c.agent.nonce_deferred.is_some() {
+                    c.agent.send_nonce_batch(&c.tx.clone(), "deferred refill");
+                }
+                hear(&mut c, &mut pool);
+                let nonce = pool.pop().expect("a number for the owner");
+                request_with(&mut c, "s1", 1, Some(nonce.clone())).await;
+                let p = proof(&c, &c.owner, "s1", &nonce);
+                offer_with(&mut c, "s1", &FP, Some(p)).await;
+                assert_eq!(outcome(&mut c, "s1"), None);
+            }
+
+            /// The file could not take the pause: it holds in memory all the same, the list
+            /// shrunk, and the next press writes the pair, though the config in memory has it already.
+            #[tokio::test]
+            async fn a_failed_write_leaves_the_pause_in_force() {
+                let mut c = ctx(true);
+                let path = lock(&c.agent.config).path().expect("a file").to_path_buf();
+                let dir = path.parent().expect("a folder").to_path_buf();
+                let away = dir.with_extension("away");
+                stop(&mut c).await;
+                assert_eq!(try_in(&mut c, "s1", 1, true).await, None);
+                let _live = make_live(&mut c, "s1");
+                std::fs::rename(&dir, &away).expect("away");
+                std::fs::write(&dir, b"in the way").expect("a file in its place");
+                stop(&mut c).await;
+                assert!(matches!(
+                    c.control.keep_pause_blocking("a test"),
+                    PauseKept::NotSaved(_)
+                ));
+                assert_eq!(lock(&c.agent.state).pause(), (true, Default::default()));
+                assert_eq!(try_in(&mut c, "s2", 1, true).await.as_deref(), Some(PAUSED));
+                std::fs::remove_file(&dir).expect("out of the way");
+                std::fs::rename(&away, &dir).expect("back");
+                let old = Config::load_or_create_at(path.clone()).expect("reloads");
+                assert_eq!(old.pause_pass.len(), 1, "the file has the longer list");
+                stop(&mut c).await;
+                let now = Config::load_or_create_at(path).expect("reloads");
+                assert!(now.paused && now.pause_pass.is_empty(), "both");
+            }
+
+            /// A list damaged during the pause lets nobody in, whatever its mode file says; one
+            /// damaged as the pause is set leaves the pause closed after the repair too.
+            #[tokio::test]
+            async fn a_damaged_list_lets_nobody_in() {
+                for strict in [false, true] {
+                    let mut c = ctx(strict);
+                    stop(&mut c).await;
+                    let file = c.dir.join(crate::viewer_keys::FILE_NAME);
+                    let good = std::fs::read(&file).expect("the list");
+                    std::fs::write(&file, b"garbage").expect("damaged");
+                    let _ = c.agent.trusted.store_mut().expect("store").reopen();
+                    assert_eq!(try_in(&mut c, "s1", 1, true).await.as_deref(), Some(PAUSED));
+                    resume(&mut c).await;
+                    stop(&mut c).await;
+                    assert!(pass(&c).is_empty());
+                    std::fs::write(&file, good).expect("repaired");
+                    let _ = c.agent.trusted.store_mut().expect("store").reopen();
+                    assert!(!c.agent.trusted.store().expect("store").is_damaged());
+                    assert_eq!(try_in(&mut c, "s2", 1, true).await.as_deref(), Some(PAUSED));
+                }
+            }
+
+            /// A pause from a build without the list, or one whose list does not read: closed to
+            /// all, and a second press does not open it.
+            #[tokio::test]
+            async fn an_older_builds_pause_is_closed_to_all() {
+                let mut c = ctx(true);
+                c.agent.set_pause(true, Default::default());
+                assert_eq!(try_in(&mut c, "s1", 1, true).await.as_deref(), Some(PAUSED));
+                stop(&mut c).await;
+                assert_eq!(try_in(&mut c, "s2", 1, true).await.as_deref(), Some(PAUSED));
+            }
+
+            /// The journal: one line of a refusal for each person and pause, a late refusal at the
+            /// offer included.
+            #[tokio::test]
+            async fn a_late_refusal_is_journaled_once_a_pause() {
+                let mut c = ctx(false);
+                let journal = journal_of(&mut c);
+                stop(&mut c).await;
+                for sid in ["s1", "s2"] {
+                    assert_eq!(try_in(&mut c, sid, 1, false).await.as_deref(), Some(PAUSED));
+                }
+                assert_eq!(
+                    try_in(&mut c, "s3", 2, false).await.as_deref(),
+                    Some(PAUSED)
+                );
+                let lines = entries_of(&journal, Kind::Paused);
+                let mut who: Vec<i64> = lines.iter().map(|e| e.user).collect();
+                who.sort_unstable();
+                assert_eq!(who, [1, 2]);
+                assert_eq!(journal.entries().len(), 2, "no other line");
+            }
+
+            /// `pause_state`: only on a connection that takes it, first at once and then when
+            /// something of it changed — the pause, a cut or removed key, the person's binding. The
+            /// state says the same to the window at each of them, with or without such a server.
+            #[tokio::test]
+            async fn the_server_hears_the_pause_and_whom_it_lets_in() {
+                fn told(c: &mut Ctx) -> Vec<(bool, Option<Vec<String>>)> {
+                    c.agent.send_pause_state(&c.tx.clone());
+                    c.agent.send_pause_state(&c.tx.clone());
+                    let mut out: Vec<(bool, Option<Vec<String>>)> = Vec::new();
+                    while let Ok(m) = c.rx.try_recv() {
+                        if let AgentToServer::PauseState { paused, pass } = m {
+                            out.push((paused, pass));
+                        }
+                    }
+                    if let Some((paused, pass)) = out.last() {
+                        let s = lock(&c.agent.state);
+                        assert_eq!(s.paused, *paused);
+                        assert_eq!(s.pause_open_to_owner(), pass.is_some());
+                    }
+                    out
+                }
+                let mut c = ctx(true);
+                assert!(told(&mut c).is_empty(), "an older server hears nothing");
+                c.agent.pause_state_on = true;
+                assert_eq!(told(&mut c), [(false, None)]);
+                stop(&mut c).await;
+                let owner = vec![c.owner.1.as_str().to_string()];
+                assert_eq!(told(&mut c), [(true, Some(owner.clone()))]);
+                let owner_is = |uid| ServerToAgent::OwnerChanged {
+                    telegram_user_id: Some(uid),
+                };
+                c.agent.handle_server_msg(owner_is(2), &c.tx).await;
+                assert_eq!(told(&mut c), [(true, None)], "not the owner now");
+                c.agent.handle_server_msg(owner_is(1), &c.tx).await;
+                assert_eq!(told(&mut c), [(true, Some(owner))]);
+                let kid = c.owner.1.clone();
+                let store = c.agent.trusted.store_mut().expect("store");
+                store
+                    .remove(&kid, crate::viewer_keys::Removal::Pc, 1)
+                    .expect("removed");
+                assert_eq!(told(&mut c), [(true, None)]);
+                resume(&mut c).await;
+                assert_eq!(told(&mut c), [(false, None)]);
+            }
+
+            /// With no server at all, through the agent's own run: the state opens with the press,
+            /// in one with the pause, and closes once the only device is removed at the PC.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn the_state_says_whom_the_pause_lets_in_without_a_server() {
+                /// Watched from a thread of its own, as the window's poll does: a runtime's timer
+                /// may stand still with the worker that is changing the state.
+                async fn until(control: &AgentControl, open: bool) {
+                    let state = control.state.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let end = Instant::now() + Duration::from_secs(10);
+                        loop {
+                            {
+                                let s = lock(&state);
+                                if s.paused && s.pause_open_to_owner() == open {
+                                    return;
+                                }
+                                assert!(!(open && s.paused), "paused before its answer");
+                            }
+                            assert!(Instant::now() < end, "the state follows in time");
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    })
+                    .await
+                    .expect("seen");
+                }
+                // A port nobody listens on.
+                let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind")
+                    .local_addr()
+                    .expect("addr");
+                let c = ctx(false);
+                let (agent, control) = test_agent(Some(format!("ws://{closed}/ws/agent")));
+                let mut agent = agent.with_trust_store(TrustStore::open_in(&c.dir));
+                agent.trusted.set_write_limit(TEST_WRITE_LIMIT);
+                lock(&agent.state).bindings = vec![role_binding(1, Some(Owner))];
+                agent.sync_game_roles("a test");
+                let running = tokio::spawn(agent.run());
+                control
+                    .commands
+                    .send(AgentCommand::KillSwitch(PauseSource::Window))
+                    .expect("it runs");
+                until(&control, true).await;
+                control
+                    .ask_trusted(crate::trusted::TrustedAsk::Remove {
+                        key_id: c.owner.1.clone(),
+                    })
+                    .await
+                    .expect("removed");
+                until(&control, false).await;
+                assert!(
+                    !lock(&control.state).pause_pass.is_empty(),
+                    "still listed: the rule says no, not the list"
+                );
+                drop(control);
+                tokio::time::timeout(Duration::from_secs(10), running)
+                    .await
+                    .expect("the agent stops")
+                    .expect("no panic")
+                    .expect("clean");
+            }
+
+            /// The recorded offer of the cut session, sent again under its own id: refused after the
+            /// cut, with another device of the owner's allowed (so that the request waits), and by
+            /// the next process, which has none of the old numbers.
+            #[tokio::test]
+            async fn a_recorded_offer_opens_nothing_after_the_cut_or_a_restart() {
+                let (pair, kid, spki) = new_key();
+                let _other = (pair, kid);
+                for strict in [false, true] {
+                    let mut c = ctx_with(strict, |store| add_key(store, &spki, 1, Owner, false));
+                    let nonce = request(&mut c, "s1", 1, true).await;
+                    let recorded = proof(&c, &c.owner, "s1", &nonce);
+                    offer_with(&mut c, "s1", &FP, Some(recorded.clone())).await;
+                    let _live = make_live(&mut c, "s1");
+                    stop(&mut c).await;
+                    ends(&mut c);
+                    for used in ["nonce_used", "nonce_unknown"] {
+                        request_with(&mut c, "s1", 1, Some(nonce.clone())).await;
+                        assert!(c.agent.pending.contains_key("s1"), "it waits");
+                        offer_with(&mut c, "s1", &FP, Some(recorded.clone())).await;
+                        assert_eq!(
+                            ends(&mut c),
+                            vec![("s1".into(), "nonce_stale".into(), Some(used.into()))],
+                            "strict={strict}"
+                        );
+                        c.agent.reconcile_admission();
+                        assert!(c.agent.keyed.is_empty() && c.agent.sessions.is_empty());
+                        if used == "nonce_unknown" {
+                            break;
+                        }
+                        // The next process, from the same files.
+                        settle_trusted(&mut c.agent, &c.tx).await;
+                        let path = lock(&c.agent.config).path().expect("a file").to_path_buf();
+                        let config = Config::load_or_create_at(path).expect("reloads");
+                        let (mut next, control) = Agent::new(
+                            config,
+                            c.agent.identity.clone(),
+                            Backends {
+                                make_capturer: Box::new(|_| Err(anyhow::anyhow!("none"))),
+                                list_monitors: None,
+                                make_game_capturer: Box::new(|_| Err(anyhow::anyhow!("none"))),
+                                make_encoder: Box::new(|| Err(anyhow::anyhow!("none"))),
+                                injector: Arc::new(NoopInjector),
+                                still_source: None,
+                            },
+                        );
+                        next.test_scratch = c.agent.test_scratch.take();
+                        next.hold_peers = true;
+                        let mut next = next.with_trust_store(TrustStore::open_in(&c.dir));
+                        lock(&next.state).bindings = vec![role_binding(1, Some(Owner))];
+                        next.sync_game_roles("a restart");
+                        next.refresh_pause();
+                        c.agent = next;
+                        c.control = control;
+                    }
+                }
+            }
+
+            /// A listed key whose removal is decided but not written yet opens nothing, and the
+            /// state says so at once.
+            #[tokio::test]
+            async fn a_key_whose_removal_is_pending_opens_nothing() {
+                for strict in [false, true] {
+                    let mut c = ctx(strict);
+                    stop(&mut c).await;
+                    let nonce = request(&mut c, "s1", 1, true).await;
+                    let kid = c.owner.1.clone();
+                    c.agent
+                        .trusted
+                        .store_mut()
+                        .expect("store")
+                        .deny_now(std::slice::from_ref(&kid));
+                    assert!(matches!(
+                        c.agent.trusted.store().expect("store").lookup(&kid),
+                        crate::viewer_keys::Lookup::PendingRemoval(_)
+                    ));
+                    let p = proof(&c, &c.owner, "s1", &nonce);
+                    offer_with(&mut c, "s1", &FP, Some(p)).await;
+                    assert_eq!(outcome(&mut c, "s1").as_deref(), Some(PAUSED));
+                    c.agent.refresh_pause();
+                    assert!(!lock(&c.agent.state).pause_open_to_owner());
+                    assert_eq!(pass(&c), std::slice::from_ref(&kid), "listed all the same");
+                }
+            }
+
+            /// A list in the config and no trusted devices to hold it against: closed.
+            #[tokio::test]
+            async fn a_list_without_trusted_devices_opens_nothing() {
+                let mut c = ctx(true);
+                stop(&mut c).await;
+                let nonce = request(&mut c, "s1", 1, true).await;
+                let p = proof(&c, &c.owner, "s1", &nonce);
+                let listed = lock(&c.agent.state).pause_pass.clone();
+                assert!(!listed.is_empty());
+                let (mut bare, _control) = test_agent(None);
+                lock(&bare.state).bindings = vec![role_binding(1, Some(Owner))];
+                bare.set_pause(true, listed.clone());
+                assert!(!lock(&bare.state).pause_open_to_owner());
+                bare.handle_server_msg(session_request("s1", 1), &c.tx)
+                    .await;
+                assert!(bare.pending.is_empty());
+                assert_eq!(outcome(&mut c, "s1").as_deref(), Some(PAUSED));
+                // Even a request that got as far as its offer.
+                let d = c.agent.admission.first_offer(
+                    &mut bare.trusted,
+                    &crate::admission::FirstOffer {
+                        session_id: "s1",
+                        sdp: &sdp(&FP),
+                        proof: Some(&p),
+                        is_bound: true,
+                        pause: Some(&listed),
+                    },
+                    c.agent.mono_ms(),
+                );
+                assert!(!d.admitted());
+                assert_eq!(d.verdict, Verdict::PAUSED);
+            }
+
+            /// `pause_changed` counts real changes only, with where they were made.
+            #[test]
+            fn only_a_real_change_is_counted() {
+                use afklink_protocol::metrics::AgentEventKind::PauseChanged;
+                let mut c = ctx(true);
+                let queue = Arc::new(crate::agent_events::EventQueue::in_memory());
+                c.agent.event_queue = Some(queue.clone());
+                c.agent.kill_switch(PauseSource::Hotkey, &c.tx);
+                c.agent.kill_switch(PauseSource::Window, &c.tx);
+                c.agent.resume(PauseSource::Tray);
+                c.agent.resume(PauseSource::Window);
+                let events: Vec<_> = queue.waiting().into_iter().map(|e| e.event).collect();
+                assert_eq!(
+                    events,
+                    [
+                        PauseChanged {
+                            paused: true,
+                            source: PauseSource::Hotkey
+                        },
+                        PauseChanged {
+                            paused: false,
+                            source: PauseSource::Tray
+                        },
+                    ]
+                );
+            }
+
+            /// An entry on pause through the session's start: the answer says so, the journal and
+            /// the desktop app hear of it once with the device, the window's session carries it,
+            /// and the registration leaves the trust windows' token alone. An ordinary owner's
+            /// session says none of it.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_entry_is_told_and_leaves_the_token() {
+                for on_pause in [true, false] {
+                    let slot = Arc::new(DriverSlot::default());
+                    let script = Arc::new(CaptureScript::default());
+                    let mut c = ctx(true);
+                    c.agent.backends = stuck_rig(&slot, &script).0.backends.clone();
+                    let journal = journal_of(&mut c);
+                    let mut events = c.control.subscribe();
+                    if on_pause {
+                        stop(&mut c).await;
+                    }
+                    let nonce = request(&mut c, "s1", 1, true).await;
+                    let p = proof(&c, &c.owner, "s1", &nonce);
+                    offer_with(&mut c, "s1", &FP, Some(p)).await;
+                    c.agent.trusted.sync_live(c.agent.trust_window_live());
+                    ends(&mut c);
+                    let token = c.agent.trusted.window_token();
+                    let (peer, _ends) = fake_peer();
+                    assert!(c.agent.send_first_answer("s1", &peer.answer_sdp, &c.tx));
+                    let AgentToServer::Sdp { on_pause: said, .. } =
+                        c.rx.try_recv().expect("the answer")
+                    else {
+                        panic!("not the answer");
+                    };
+                    assert_eq!(said, on_pause.then_some(true));
+                    c.agent
+                        .start_pipeline("s1".into(), peer, 1, no_profile(), Instant::now(), &c.tx)
+                        .await;
+                    let live = lock(&c.agent.state).sessions.clone();
+                    assert_eq!(live.len(), 1, "started: {:?}", ends(&mut c));
+                    assert!(live[0].owner_device);
+                    assert_eq!(live[0].on_pause, on_pause);
+                    let device = live[0].device.clone().expect("its device");
+                    assert_eq!(
+                        (device.kind.as_str(), device.platform.as_str()),
+                        ("telegram", "android")
+                    );
+                    assert_eq!(c.agent.trusted.window_token(), token);
+                    assert!(c.agent.trusted.window_clean(token));
+                    let lines = entries_of(&journal, Kind::PausedEntry);
+                    assert_eq!(lines.len(), usize::from(on_pause));
+                    if on_pause {
+                        assert_eq!((lines[0].user, lines[0].name.as_str()), (1, "Owner"));
+                        assert_eq!(lines[0].trusted_device.as_ref(), Some(&device));
+                    }
+                    let mut entries = 0;
+                    while let Ok(e) = events.try_recv() {
+                        if let AgentEvent::EnteredOnPause { device: d, .. } = e {
+                            assert_eq!(d, device);
+                            entries += 1;
+                        }
+                    }
+                    assert_eq!(entries, usize::from(on_pause));
+                    c.agent.kill_switch(PauseSource::Window, &c.tx);
+                }
             }
         }
     }

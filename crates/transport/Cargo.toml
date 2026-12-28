@@ -9,18 +9,28 @@ authors.workspace = true
 name = "afklink_transport"
 path = "src/lib.rs"
 
+[features]
+# Tests only (`signaling::stall`): the core's turn it on as a dev-dependency.
+test-stall = []
+
 [dependencies]
 afklink-protocol = { path = "../protocol" }
 # The link model behind the bench link shaper (`shaper.rs`), shared with the simulator.
 afklink-netem = { path = "../netem" }
 
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] }
 futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }
+# TLS of the signaling connection, apart from the upgrade: tokio-tungstenite's own `native-tls`
+# connector (the same crates and versions it builds on).
+native-tls = "0.2"
+tokio-native-tls = "0.3"
 str0m = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
+# TURN's long-term key is MD5 by RFC 8489 §9.2.2 (`relay.rs`); of the same family as sha1 and sha2 here.
+md-5 = "0.10"
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -30,15 +40,23 @@ tracing = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Media",
+    # `webrtc/way_hint.rs`: the adapter a route leaves by.
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_System_Threading",
     "Wdk_System_SystemInformation",
 ] }
 
 [dev-dependencies]
+# A clock the tests move (`relay.rs`).
+tokio = { workspace = true, features = ["test-util"] }
 # The loopback tests read what the run loop logs, formatted as the app's file formats it.
 tracing-subscriber = { workspace = true }
 # `tests/vendored_str0m.rs`: the vendored str0m against its pinned SHA-256 manifest.
 sha2 = { workspace = true }
+# A certificate nobody vouches for, for the check of the RU entry (`signaling::reachable`): the crate
+# str0m's DTLS already builds with, and the same crypto.
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 
 [lints]
 workspace = true

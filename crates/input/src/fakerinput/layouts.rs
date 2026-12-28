@@ -11,14 +11,16 @@ use windows::Win32::Globalization::{
     GetACP, GetLocaleInfoW, LOCALE_IDEFAULTANSICODEPAGE, LOCALE_RETURN_NUMBER,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, MapVirtualKeyExW, ToUnicodeEx,
-    VkKeyScanExW, HKL, MAPVK_VK_TO_VSC_EX,
+    VkKeyScanExW, HKL, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW, GUITHREADINFO,
-    INPUTLANGCHANGE_SYSCHARSET, WM_INPUTLANGCHANGEREQUEST,
+    GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW,
+    GA_ROOT, GUITHREADINFO, INPUTLANGCHANGE_SYSCHARSET, WM_INPUTLANGCHANGEREQUEST,
 };
 
 use super::typing::{parse_hotkey, Hkl, KeyState, Keyboard, LanguageHotkey, Produced};
@@ -82,6 +84,13 @@ fn focus_window() -> Option<HWND> {
     (!foreground.is_invalid()).then_some(foreground)
 }
 
+/// The top-level window [`focus_window`] is in.
+fn focused_top_level() -> Option<HWND> {
+    // SAFETY: a window handle, possibly stale (the call then returns null).
+    let root = unsafe { GetAncestor(focus_window()?, GA_ROOT) };
+    (!root.is_invalid()).then_some(root)
+}
+
 /// `INPUTLANGCHANGE_SYSCHARSET` when the layout's language uses the system's ANSI code page (a
 /// window may refuse a layout its character set cannot show), else 0.
 pub(super) fn charset_flag(hkl: Hkl) -> usize {
@@ -136,21 +145,7 @@ impl Drop for Detach {
 }
 
 /// One value under `HKCU\Keyboard Layout\Toggle`, or `None` when it is not there.
-fn toggle_value(name: PCWSTR) -> Option<String> {
-    match checked_toggle_value(name) {
-        Ok(value) => value,
-        Err(status) => {
-            // not-a-key-name: Win32 registry status code.
-            tracing::debug!(
-                code = status.0,
-                "reading the language hotkey setting failed; treated as absent"
-            );
-            None
-        }
-    }
-}
-
-fn checked_toggle_value(name: PCWSTR) -> Result<Option<String>, WIN32_ERROR> {
+fn toggle_value(name: PCWSTR) -> Result<Option<String>, WIN32_ERROR> {
     let mut buffer = [0u16; 16];
     let mut bytes = std::mem::size_of_val(&buffer) as u32;
     // SAFETY: `buffer` and `bytes` describe a live buffer; the key and value names are static,
@@ -178,9 +173,9 @@ fn checked_toggle_value(name: PCWSTR) -> Result<Option<String>, WIN32_ERROR> {
 }
 
 pub(super) fn language_hotkey_setting() -> Result<LanguageHotkey, WIN32_ERROR> {
-    let value = checked_toggle_value(w!("Language Hotkey"))?;
+    let value = toggle_value(w!("Language Hotkey"))?;
     let legacy = if value.is_none() {
-        checked_toggle_value(w!("Hotkey"))?
+        toggle_value(w!("Hotkey"))?
     } else {
         None
     };
@@ -233,6 +228,21 @@ impl Keyboard for WinKeyboard {
         focus_window().map(|window| window.0 as usize)
     }
 
+    fn top_level(&mut self) -> Option<usize> {
+        focused_top_level().map(|root| root.0 as usize)
+    }
+
+    /// By the top-level window: WebView2 draws ours in a child window of its own process.
+    fn own_window(&mut self) -> bool {
+        focused_top_level().is_some_and(|root| {
+            let mut pid = 0;
+            // SAFETY: a window handle, possibly stale (the call then leaves 0), and a live out value.
+            unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
+            // SAFETY: no arguments.
+            pid == unsafe { GetCurrentProcessId() }
+        })
+    }
+
     fn installed_layouts(&mut self) -> Vec<Hkl> {
         // SAFETY: the size query: no buffer.
         let count = unsafe { GetKeyboardLayoutList(None) };
@@ -274,6 +284,13 @@ impl Keyboard for WinKeyboard {
         let scan =
             unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, Some(handle(hkl))) };
         u16::try_from(scan).unwrap_or(0)
+    }
+
+    fn vk_for_scan(&mut self, scan: u16, hkl: Hkl) -> u8 {
+        // SAFETY: plain values; the layout handle is only read.
+        let vk =
+            unsafe { MapVirtualKeyExW(u32::from(scan), MAPVK_VSC_TO_VK_EX, Some(handle(hkl))) };
+        u8::try_from(vk).unwrap_or(0)
     }
 
     fn produces(&mut self, vk: u8, scan: u16, state: KeyState, hkl: Hkl) -> Produced {
@@ -320,7 +337,7 @@ impl Keyboard for WinKeyboard {
         caps_for_window(focus_window())
     }
 
-    fn request_layout(&mut self, hkl: Hkl) -> Result<(), &'static str> {
+    fn request_layout(&mut self, hkl: Hkl) -> Result<(), String> {
         let wparam = WPARAM(charset_flag(hkl));
         let lparam = LPARAM(hkl.0 as isize);
         let focus = focus_window();
@@ -328,37 +345,25 @@ impl Keyboard for WinKeyboard {
         let foreground = unsafe { GetForegroundWindow() };
         let foreground =
             (!foreground.is_invalid() && Some(foreground) != focus).then_some(foreground);
-        let mut outcome = Err("no window has the focus");
+        let mut outcome = Err("no window has the focus".to_owned());
         for window in [focus, foreground].into_iter().flatten() {
             // SAFETY: a message with plain values; a stale or foreign window only fails the call.
             match unsafe { PostMessageW(Some(window), WM_INPUTLANGCHANGEREQUEST, wparam, lparam) } {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     // Access denied is UIPI: an administrator window does not take messages from us.
-                    tracing::debug!(%error, "posting the keyboard layout request failed");
-                    outcome = Err("the window refused the request (an administrator window?)");
+                    // Not said here: the caller may not mark the moment.
+                    outcome = Err(format!(
+                        "the window refused the request (an administrator window?): {error}"
+                    ));
                 }
             }
         }
         outcome
     }
 
-    fn language_hotkey(&mut self) -> LanguageHotkey {
-        let language = toggle_value(w!("Language Hotkey"));
-        let legacy = if language.is_none() {
-            toggle_value(w!("Hotkey"))
-        } else {
-            None
-        };
-        let hotkey = parse_hotkey(language.as_deref(), legacy.as_deref());
-        tracing::trace!(
-            target: crate::KEY_NAMES_TARGET,
-            language_hotkey = ?language,
-            hotkey = ?legacy,
-            parsed = ?hotkey,
-            "language hotkey setting (HKCU\\Keyboard Layout\\Toggle)"
-        );
-        hotkey
+    fn language_hotkey(&mut self) -> Result<LanguageHotkey, u32> {
+        language_hotkey_setting().map_err(|status| status.0)
     }
 }
 

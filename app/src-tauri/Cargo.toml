@@ -102,9 +102,11 @@ getrandom = { workspace = true }
 # plus removing the «Remoter» entry a build from before the rename wrote.
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
-# The toasts (`toast`): the notifier `tauri-plugin-notification` uses, at the plugin's version, called
-# on a thread of the app's own — the plugin calls Windows' blocking toast API on Tauri's async runtime.
-notify-rust = "4.18"
+# The toasts (`toast`): the crate under `tauri-plugin-notification`'s notifier (notify-rust), at the
+# version that one locks, called on a thread of the app's own — the plugin calls Windows' blocking toast
+# API on Tauri's async runtime — and with a handler for a press, which notify-rust gives only to a
+# blocked thread.
+tauri-winrt-notification = "0.7.3"
 # SystemInformation: msiexec's path (GetSystemDirectoryW). ApplicationInstallationAndServicing:
 # the MSI API (is FakerInput registered with Windows Installer, which version). FileSystem: the
 # FILE_SHARE_READ share mode the unpacked installer and a staged update are held with.
@@ -124,7 +126,10 @@ notify-rust = "4.18"
 # `QueryUnbiasedInterruptTime`, which with `GetTickCount64` tells an outage slept through from one
 # the PC was awake for (`diagnostics::auto`). Diagnostics_Debug, Kernel, Memory and ProcessStatus:
 # the main thread's stack when it hangs — suspend, registers, stack copy, module names
-# (`stall_stack`). Input_KeyboardAndMouse: `RegisterHotKey` for the owner's hotkeys (`hotkeys`).
+# (`stall_stack`). Input_KeyboardAndMouse: `RegisterHotKey` for the owner's hotkeys (`hotkeys`), and with
+# Magnification and Power, the monitor blacked out and the PC kept awake (`display_power`).
+# UI_Notifications, with Com: the class Windows 10 tells of a press in Action Center
+# (`toast_activator`).
 windows = { workspace = true, features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",
@@ -151,10 +156,15 @@ windows = { workspace = true, features = [
     "Win32_System_WindowsProgramming",
     "Win32_Storage_FileSystem",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Magnification",
+    "Win32_UI_Notifications",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
 ] }
+# `#[implement]` (`toast_activator`) writes `::windows_core` paths, so the crate has to be named here:
+# the one `windows` itself is built on, at its version.
+windows-core = "0.62"
 
 [dev-dependencies]
 # Throwaway signing keys and signatures made the way `cargo tauri signer` makes them: for the

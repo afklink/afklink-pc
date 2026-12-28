@@ -37,9 +37,11 @@ done in good faith and within this policy. That means you:
 
 ## Trust model
 
-- The PC app accepts a viewer only when the AFKLink server says that viewer is bound to this
-  PC. The PC has no independent proof of the viewer's identity, so the AFKLink server is part
-  of the trust boundary: whoever controls the server can open sessions on bound PCs.
+- With “Trusted devices” on, the PC lets in only confirmed devices. It checks each one itself, by
+  the device's own key, and keeps the list on the PC. A device gets on the list only when a person
+  confirms it, so the AFKLink server cannot connect to the PC on its own.
+- With “Trusted devices” off, the PC lets in the people who have access to it. You can turn the
+  mode on in the app under “Access”.
 - Each PC authenticates to the server by signing a server challenge with its own device key.
 - An update is installed only if the downloaded exe carries a valid minisign signature made
   with the key pinned in the app. The signature covers the file, and its trusted comment names

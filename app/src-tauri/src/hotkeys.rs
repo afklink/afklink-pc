@@ -464,7 +464,12 @@ enum Fired {
     /// Nobody is connected (at most someone still connecting, whose end shows no toast): ended all
     /// the same, answered by «Нет активных сеансов».
     NothingToEnd,
+    /// Pause: answered by the pause's own toast, once it is in force (`PauseToast` in lib.rs). On a
+    /// paused PC with someone connected — the pause again: it ends every session and takes the
+    /// devices cut off the ones it lets in; each session's «{user} отключается» answers.
     Pause,
+    /// Paused already and nobody connected. Sent all the same: someone still connecting, or a
+    /// request waiting for its offer, ends at no cost; answered by «Доступ уже приостановлен».
     AlreadyPaused,
 }
 
@@ -474,7 +479,7 @@ fn decide(action: HotkeyAction, connected: usize, paused: bool) -> Fired {
     match action {
         HotkeyAction::EndSession if connected > 0 => Fired::EndSessions,
         HotkeyAction::EndSession => Fired::NothingToEnd,
-        HotkeyAction::Pause if paused => Fired::AlreadyPaused,
+        HotkeyAction::Pause if paused && connected == 0 => Fired::AlreadyPaused,
         HotkeyAction::Pause => Fired::Pause,
     }
 }
@@ -515,11 +520,18 @@ fn fired(app: &AppHandle, locale: Locale, action: HotkeyAction) {
             crate::send_command(&control, AgentCommand::EndSessions, "hotkey");
             NativeText::NotifyNoSessions
         }
-        Fired::Pause => {
-            crate::send_command(&control, AgentCommand::KillSwitch, "hotkey");
-            NativeText::NotifyPaused
+        Fired::Pause | Fired::AlreadyPaused => {
+            crate::send_command(
+                &control,
+                AgentCommand::KillSwitch(afklink_core::PauseSource::Hotkey),
+                "hotkey",
+            );
+            if fired == Fired::Pause {
+                // No toast from here: whom the pause lets in is known only once it is in force.
+                return;
+            }
+            NativeText::NotifyAlreadyPaused
         }
-        Fired::AlreadyPaused => NativeText::NotifyAlreadyPaused,
     };
     let lines = text.toast(locale, &[]);
     match crate::toast::show(app, &lines) {
@@ -847,6 +859,15 @@ mod tests {
             decide(HotkeyAction::Pause, 0, true),
             Fired::AlreadyPaused,
             "a second press does not resume"
+        );
+        assert_eq!(
+            decide(HotkeyAction::Pause, 1, true),
+            Fired::Pause,
+            "the owner's device let in on pause: the press cuts it, never «already paused»"
+        );
+        assert_eq!(
+            decide(HotkeyAction::EndSession, 1, true),
+            Fired::EndSessions
         );
     }
 

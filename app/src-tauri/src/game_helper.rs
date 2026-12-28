@@ -37,7 +37,7 @@
 //!   alone asks owners without one for nothing), or newer than the one it carries (bumped only when
 //!   the helper's behaviour changes — not by every release, whose exe and SHA-256 differ anyway) —
 //!   or a task priority other than this build's. Then Settings, and a line on the main view
-//!   (`HomeDto::game_helper_update`, [`GameHelper::update_due`]), ask for this build's helper
+//!   (`home::GameNote::Update`, [`GameHelper::update_due`]), ask for this build's helper
 //!   («Обновить», one Windows prompt: [`Ask::Update`]).
 //! - **What the window shows** ([`HelperDto`]): the installation as read from disk and Task
 //!   Scheduler (at start and whenever Settings opens, not while a change runs) and the helper's
@@ -62,7 +62,8 @@ use serde::Serialize;
 use tauri::{Manager, State};
 
 use afklink_core::config::{
-    GameEdit, GameEntry as ListedGame, GameRule, GamesRead, LauncherBinding, Refused, GAMES_MAX,
+    change_game_line, GameEdit, GameEntry as ListedGame, GameMark, GameRule, GamesRead,
+    LauncherBinding, Refused, GAMES_MAX,
 };
 use afklink_core::game::{GameBinding, GameLaunch};
 use afklink_core::game_access::{HelperFront, HelperSessions};
@@ -70,11 +71,12 @@ use afklink_core::{lock, AgentControl, Config};
 use afklink_game_helper::{
     check_launch_exe, default_launch_exe, file_name, front_name, launch_name, parse_line,
     same_path, share_program, state_file, utc_stamp, GameEntry, GamesRecord, HelperState,
-    LauncherEntry, Level, Record, StateFile, HELPER_REVISION, LOG_FILE, LOG_OLD_FILE,
+    LauncherEntry, Level, Record, RunLevel, StateFile, HELPER_REVISION, LOG_FILE, LOG_OLD_FILE,
     MAX_FAILED_STARTS, RECORD_FILE, RECORD_FORMAT_GAMES, SETUP_LOG_FILE, SETUP_LOG_OLD_FILE,
     STATE_REFRESH, TASK_PRIORITY, USER_DIR,
 };
 use afklink_i18n::{Locale, NativeText};
+use afklink_protocol::PlaceGaveUp;
 
 use crate::game_only::{self, GameOnlyDto, PickedWindow};
 
@@ -101,7 +103,8 @@ const WATCH_EVERY: Duration = afklink_game_helper::POLL;
 /// Once off, the signal stays off at least this long — three of the helper's polls — so the helper
 /// sees every session change, and a new session starts it afresh (its give-up and pauses forgotten).
 const SIGNAL_OFF_MIN: Duration = Duration::from_millis(1500);
-/// How often the record is read again from disk (removed by hand, replaced by a setup).
+/// How often the record is read again from disk (removed by hand, replaced by a setup), and the
+/// games' files are looked at again ([`GameHelper::look_again`]).
 const RECORD_EVERY: Duration = Duration::from_secs(5);
 /// How often `state.json` is read again.
 const STATE_EVERY: Duration = Duration::from_secs(2);
@@ -433,9 +436,19 @@ struct Wanted {
 impl Wanted {
     /// The list as read under the config's lock: no file-system call ([`Self::guessed`] after).
     fn listed(config: &Config) -> Self {
+        Self::listed_without(config, None)
+    }
+
+    /// [`Self::listed`] with the game with id `without` left out.
+    fn listed_without(config: &Config, without: Option<&str>) -> Self {
         Self {
             games: match config.games() {
-                GamesRead::List(list) => Some(list.iter().map(WantedGame::of).collect()),
+                GamesRead::List(list) => Some(
+                    list.iter()
+                        .filter(|g| Some(g.id()) != without)
+                        .map(WantedGame::of)
+                        .collect(),
+                ),
                 GamesRead::Unreadable => None,
             },
         }
@@ -448,6 +461,22 @@ impl Wanted {
                 .games
                 .map(|games| games.into_iter().map(WantedGame::guessed).collect()),
         }
+    }
+
+    /// With the installed launch exe where the one wanted was only learned: applying that takes the
+    /// owner's «Заменить» ([`Ask::ApplyFound`]).
+    fn keeping(mut self, installed: &Installed) -> Self {
+        let Some(record) = &installed.record else {
+            return self;
+        };
+        for game in self.games.iter_mut().flatten() {
+            let kept = record_index(record, &game.window_exe, &game.window_class)
+                .and_then(|i| record.games[i].launch.clone());
+            if game.from == Some(LaunchFrom::Learned) && kept.is_some() {
+                game.exe = kept;
+            }
+        }
+        self
     }
 
     #[cfg(test)]
@@ -552,6 +581,18 @@ fn projection(wanted: &Wanted) -> Result<Vec<setup::Game>, (Failure, String)> {
             None => Ok(games.iter().map(WantedGame::projected).collect()),
         },
     }
+}
+
+/// Whether the record `install` makes has the same games at the same indices as `record`.
+fn same_indices(record: &GamesRecord, install: &setup::Install) -> bool {
+    let levels = install.uniform(RunLevel::Lua, "");
+    install.entries(levels).is_ok_and(|new| {
+        new.len() == record.games.len()
+            && new
+                .iter()
+                .enumerate()
+                .all(|(i, g)| record_index(record, &g.window_exe, &g.window_class) == Some(i))
+    })
 }
 
 /// The record's index of the game whose window is `window_exe`'s with `window_class`: the one map
@@ -1120,10 +1161,10 @@ fn game_launch(on: bool, state: Option<&StateFile>, can_launch: bool, asked: boo
             && state.is_some_and(|s| s.failed_starts == 0 && s.state != HelperState::GaveUp))
     {
         GameLaunch::Pending
-    } else if can_launch && on && gave_up_now(state) {
-        GameLaunch::Failed
     } else {
-        GameLaunch::None
+        gave_up_now(state)
+            .filter(|_| can_launch && on)
+            .map_or(GameLaunch::None, GameLaunch::Failed)
     }
 }
 
@@ -1144,11 +1185,17 @@ fn launch_at<'a>(
 }
 
 /// The helper gave up launching the game in its current period — the session that let it act —
-/// as its state says: `gave_up` with no window of the game up, or the period's failed starts in a
-/// row at the limit (a second client given up beside a running one). Not the failed-launch mark,
-/// which outlives the session ([`failed_launch`]: the next session launches again).
-fn gave_up_now(state: Option<&StateFile>) -> bool {
-    state.is_some_and(|s| s.state == HelperState::GaveUp || s.failed_starts >= MAX_FAILED_STARTS)
+/// and why, as its state says: the period's failed starts in a row at the limit (a second client
+/// given up beside a running one too), or `gave_up` with fewer: the loader it started runs on with
+/// no window. Not the failed-launch mark, which outlives the session ([`failed_launch`]: the next
+/// session launches again).
+fn gave_up_now(state: Option<&StateFile>) -> Option<PlaceGaveUp> {
+    let state = state?;
+    if state.failed_starts >= MAX_FAILED_STARTS {
+        Some(PlaceGaveUp::Starts)
+    } else {
+        (state.state == HelperState::GaveUp).then_some(PlaceGaveUp::Stuck)
+    }
 }
 
 /// The PC can launch the game at `position` of the settings' list now, or open its launcher —
@@ -1164,6 +1211,28 @@ fn launchable(fit: &Fit, position: usize) -> bool {
             .as_ref()
             .and_then(|games| games.get(position))
             .is_some_and(|game| game.launches || game.launcher.is_some())
+}
+
+/// Why the setup would refuse `games` ([`projection`]) before installing anything: the record's
+/// own rules, or a file that is not there ([`Failure::NotFound`]). Reads the disk.
+fn refused(games: &[setup::Game], is_file: impl Fn(&Path) -> bool) -> Option<(Failure, String)> {
+    if let Err(why) = setup::check(games) {
+        let why = format!("the record would be refused: {why}");
+        return Some((Failure::Failed, why));
+    }
+    games
+        .iter()
+        .flat_map(setup::Game::files)
+        .find(|path| !is_file(Path::new(path)))
+        .map(|path| (Failure::NotFound, format!("{path} does not exist")))
+}
+
+/// What the main view may ask the setup for: `games` as the settings want them, and whether they
+/// can be set up ([`refused`]); `None` until the disk is looked at ([`GameHelper::check_pending`]).
+#[derive(Default)]
+struct Settable {
+    games: Vec<setup::Game>,
+    ok: Option<bool>,
 }
 
 /// Why [`launching`] says what it says: for the line that logs a change.
@@ -1418,6 +1487,18 @@ trait Platform: Send + Sync {
         owner: Option<usize>,
         wait: Duration,
     ) -> Result<Option<Option<u32>>, String>;
+    /// Whether `path` is a file.
+    fn is_file(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+    /// The live sessions, as the core has them.
+    fn sessions(&self, control: &AgentControl) -> HelperSessions {
+        control.helper_sessions()
+    }
+    /// An event that asks the helper by existing: a launch, a named window (`Signal::hold`).
+    fn ask(&self, name: &str) -> Result<(platform::Signal, bool), String> {
+        platform::Signal::hold(name)
+    }
 }
 
 /// Windows' own calls (`platform`).
@@ -1465,6 +1546,30 @@ struct Watch {
     /// The record's games whose launch is asked for ([`Watch::launch`]), in order, each with the
     /// event held for it — `None`: not made, said once.
     launch: Vec<(usize, Option<platform::Signal>)>,
+    /// Everything is off, whatever the sessions want, and why ([`GameHelper::hold`]).
+    held: Option<&'static str>,
+    /// Moves with each hold's start and end: a decision made from what was read before either is
+    /// not carried out.
+    turn: u64,
+}
+
+/// A hold of the signals ([`GameHelper::hold`]), let go — and everything decided again — when
+/// dropped, however the change ended, a panic included.
+struct Held(GameHelper);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let was = {
+            let mut watch = lock(&self.0 .0.watch);
+            watch.turn += 1;
+            watch.held.take()
+        };
+        tracing::info!(was, "game helper: the signals are no longer held off");
+        // Unwinding, a second panic would end the app: the watch thread decides within half a second.
+        if !std::thread::panicking() {
+            self.0.evaluate("the hold ended");
+        }
+    }
 }
 
 /// A window named to the helper, and the event that names it: closing it takes the name away.
@@ -1480,7 +1585,7 @@ impl Watch {
     /// the old name closed before the new one is made. The helper follows a name only for a window
     /// it matched to its record itself (the helper crate's «A named window»). A name not made is
     /// said once and tried again only for another window. Kernel calls that wait on nothing.
-    fn name(&mut self, front: Option<HelperFront>) {
+    fn name(&mut self, front: Option<HelperFront>, platform: &dyn Platform) {
         let old = self.front.as_ref().map(|n| n.front);
         if front == old {
             return;
@@ -1490,7 +1595,7 @@ impl Watch {
             tracing::info!("game helper: named {old:?} → None");
             return;
         };
-        let event = match platform::Signal::hold(&front_name(new.pid, new.hwnd as usize)) {
+        let event = match platform.ask(&front_name(new.pid, new.hwnd as usize)) {
             Ok((event, existed)) => {
                 if existed {
                     tracing::warn!(
@@ -1517,7 +1622,7 @@ impl Watch {
     /// the record's games in `wanted` ([`launch_wanted`], sorted) — its existence is the ask — and
     /// closed once not. An event not made is said once and made again only after a look that did
     /// not want it. Kernel calls that wait on nothing.
-    fn launch(&mut self, wanted: Vec<usize>) {
+    fn launch(&mut self, wanted: Vec<usize>, platform: &dyn Platform) {
         let old: Vec<usize> = self.launch.iter().map(|(i, _)| *i).collect();
         if wanted == old {
             return;
@@ -1525,7 +1630,7 @@ impl Watch {
         self.launch.retain(|(i, _)| wanted.contains(i));
         let mut existed = Vec::new();
         for &i in wanted.iter().filter(|i| !old.contains(i)) {
-            let event = match platform::Signal::hold(&launch_name(i)) {
+            let event = match platform.ask(&launch_name(i)) {
                 Ok((event, before)) => {
                     if before {
                         existed.push(i);
@@ -1620,10 +1725,53 @@ struct Learner {
     game: Option<String>,
     /// Processes named like it already looked at, by id (dropped once gone from Windows' list).
     seen: Vec<u32>,
+    /// Processes named like it not read yet, and how many times that was tried.
+    unread: Vec<(u32, u32)>,
     /// This app's Windows session, read once.
     session: Option<Result<u32, String>>,
     /// Why the process list was last not read, as logged.
     failed: Option<String>,
+    /// The mark watched for (`Config::game_mark`).
+    marked: Option<GameMark>,
+}
+
+/// How many looks in a row try a process that is not read: one just started may not be yet.
+const READ_TRIES: u32 = 6;
+
+impl Learner {
+    /// Every process is looked at again.
+    fn start_over(&mut self) {
+        self.seen.clear();
+        self.unread.clear();
+    }
+
+    /// Process `pid` was not read: whether the next look tries again, or it counts as looked at.
+    fn not_read(&mut self, pid: u32) -> bool {
+        let at = self.unread.iter().position(|(p, _)| *p == pid);
+        let at = at.unwrap_or_else(|| {
+            self.unread.push((pid, 0));
+            self.unread.len() - 1
+        });
+        self.unread[at].1 += 1;
+        let again = self.unread[at].1 < READ_TRIES;
+        if !again {
+            self.unread.swap_remove(at);
+            self.seen.push(pid);
+        }
+        again
+    }
+}
+
+/// Whether `p` is a process of `window_exe` in Windows session `session`.
+fn runs(p: &ProcessSeen, window_exe: &str, session: u32) -> bool {
+    p.session == session && same_path(&p.path, window_exe)
+}
+
+/// [`ProcessSeen::started`] in Unix ms.
+fn started_ms(p: &ProcessSeen) -> u64 {
+    /// 1601 to 1970.
+    const EPOCH_MS: u64 = 11_644_473_600_000;
+    (p.started / 10_000).saturating_sub(EPOCH_MS)
 }
 
 /// The locks, and the one order they are taken in. `change` first, or not at all: taken blocking
@@ -1657,6 +1805,9 @@ struct Shared {
     version_note: Mutex<Option<String>>,
     /// The update is asked for ([`GameHelper::update_due`]), as last decided by `note_version`.
     update_due: AtomicBool,
+    /// The setup is asked for ([`GameHelper::permission_due`]), as last decided by `note_version`.
+    permission_due: AtomicBool,
+    settable: Mutex<Settable>,
     /// The learned launcher Settings offers while the helper works on with another: logged once
     /// per change.
     found_note: Mutex<Option<String>>,
@@ -1770,9 +1921,13 @@ impl GameHelper {
                 sessions: Vec::new(),
                 front: None,
                 launch: Vec::new(),
+                held: None,
+                turn: 0,
             }),
+            settable: Mutex::default(),
             version_note: Mutex::new(None),
             update_due: AtomicBool::new(false),
+            permission_due: AtomicBool::new(false),
             found_note: Mutex::new(None),
             signal,
             mirror: Mutex::new(mirror),
@@ -1804,6 +1959,7 @@ impl GameHelper {
             if now.duration_since(record_at) >= RECORD_EVERY {
                 record_at = now;
                 self.reread_record();
+                self.look_again();
             }
             let state_every = if lock(&self.0.watch).on {
                 STATE_EVERY_ALLOWED
@@ -1821,6 +1977,7 @@ impl GameHelper {
             }
             // Every look (half a second): Scryde's loader lives about 3.5 s after the game starts.
             self.learn(&mut learner);
+            self.check_pending();
             self.evaluate("");
             std::thread::sleep(WATCH_EVERY);
         }
@@ -1829,14 +1986,20 @@ impl GameHelper {
     /// The game's launcher, from its window exe's parent process: each new process of the window
     /// exe in this Windows session is looked at once ([`launcher_of`]), and a launcher found is
     /// kept in config.json (`game_launch_learned`). Only while a game is chosen; every rejected
-    /// parent is a debug line with why.
+    /// parent is a debug line with why. The same look takes the mark off a game with a process
+    /// started since it was set.
     fn learn(&self, learner: &mut Learner) {
-        let window_exe = lock(&self.0.control.config)
-            .game()
-            .map(|g| g.exe_path.clone());
+        let (window_exe, marked) = {
+            let config = lock(&self.0.control.config);
+            let marked = config
+                .game_mark()
+                .and_then(|m| Some((m.clone(), config.game_by_id(&m.game)?.1)))
+                .map(|(m, g)| (m, g.binding().exe_path.clone()));
+            (config.game().map(|g| g.exe_path.clone()), marked)
+        };
         let Some(window_exe) = window_exe else {
             if learner.game.take().is_some() {
-                learner.seen.clear();
+                learner.start_over();
                 tracing::debug!("game helper: no game chosen; no launcher to learn");
             }
             return;
@@ -1847,7 +2010,13 @@ impl GameHelper {
                 "game helper: watching the game's processes to learn its launcher"
             );
             learner.game = Some(window_exe.clone());
-            learner.seen.clear();
+            learner.start_over();
+        }
+        // Another mark, or none: every process is judged against it once more.
+        let mark = marked.as_ref().map(|(mark, _)| mark);
+        if learner.marked.as_ref() != mark {
+            learner.marked = mark.cloned();
+            learner.start_over();
         }
         let session = match learner.session.get_or_insert_with(platform::this_session) {
             Ok(session) => *session,
@@ -1881,26 +2050,48 @@ impl GameHelper {
             }
         };
         let name = file_name(&window_exe).to_lowercase();
+        let marked_name = marked
+            .as_ref()
+            .map(|(_, exe)| file_name(exe).to_lowercase());
         learner
             .seen
             .retain(|pid| listed.iter().any(|entry| entry.pid == *pid));
+        learner
+            .unread
+            .retain(|(pid, _)| listed.iter().any(|entry| entry.pid == *pid));
         for entry in &listed {
-            if entry.name.to_lowercase() != name || learner.seen.contains(&entry.pid) {
+            let named = entry.name.to_lowercase();
+            if (named != name && Some(&named) != marked_name.as_ref())
+                || learner.seen.contains(&entry.pid)
+            {
                 continue;
             }
-            learner.seen.push(entry.pid);
             let game = match platform::process(entry.pid) {
                 Ok(game) => game,
                 Err(e) => {
+                    let again = learner.not_read(entry.pid);
                     tracing::debug!(
                         pid = entry.pid,
-                        "game helper: a process named like the game's not read ({e}); its parent \
-                         is not looked at"
+                        again,
+                        "game helper: a process named like a game's not read ({e})"
                     );
                     continue;
                 }
             };
-            if game.session != session || !same_path(&game.path, &window_exe) {
+            learner.seen.push(entry.pid);
+            if let Some((mark, exe)) = &marked {
+                if runs(&game, exe, session) && started_ms(&game) > mark.at {
+                    change_game_line(
+                        &self.0.control.config,
+                        "the marked game was started since",
+                        |c| c.clear_game_mark(&mark.game),
+                    );
+                }
+            }
+            if named != name {
+                continue;
+            }
+            if !runs(&game, &window_exe, session) {
                 tracing::debug!(
                     pid = entry.pid,
                     path = %game.path,
@@ -2039,7 +2230,67 @@ impl GameHelper {
             installed.describe()
         );
         *lock(&self.0.installed) = installed;
+        if let Ok(games) = projection(&self.fit().wanted) {
+            self.check_settable(games);
+        }
         self.evaluate(why);
+    }
+
+    /// Looks at the disk for [`Settable`], with no lock held: with the installation read again.
+    fn check_settable(&self, games: Vec<setup::Game>) {
+        let why = refused(&games, |path| self.0.platform.is_file(path)).map(|(_, why)| why);
+        tracing::debug!(
+            why,
+            "game helper: whether the games of the settings can be set up (no reason: they can)"
+        );
+        *lock(&self.0.settable) = Settable {
+            games,
+            ok: Some(why.is_none()),
+        };
+    }
+
+    /// The watch thread's: the list [`Self::settable`] was asked for and does not know.
+    fn check_pending(&self) {
+        let pending = lock(&self.0.settable).ok.is_none();
+        if pending {
+            self.look_again();
+        }
+    }
+
+    /// Looks at the disk again for the list [`Settable`] holds, with no lock held: a file of an
+    /// unchanged list may go or come back. A list changed meanwhile keeps its own answer.
+    fn look_again(&self) {
+        let games = lock(&self.0.settable).games.clone();
+        if games.is_empty() {
+            return;
+        }
+        let why = refused(&games, |path| self.0.platform.is_file(path)).map(|(_, why)| why);
+        let changed = {
+            let mut settable = lock(&self.0.settable);
+            let ok = Some(why.is_none());
+            let changed = settable.games == games && settable.ok != ok;
+            if changed {
+                settable.ok = ok;
+            }
+            changed
+        };
+        if changed {
+            tracing::debug!(
+                why,
+                "game helper: whether the games of the settings can be set up changed (no reason: \
+                 they can)"
+            );
+        }
+    }
+
+    /// Whether `games` can be set up, as last looked at; not known yet: no, until the watch
+    /// thread's next look.
+    fn settable(&self, games: Vec<setup::Game>) -> bool {
+        let mut settable = lock(&self.0.settable);
+        if settable.games != games {
+            *settable = Settable { games, ok: None };
+        }
+        settable.ok == Some(true)
     }
 
     fn reread_record(&self) {
@@ -2243,13 +2494,23 @@ impl GameHelper {
     /// kept alive by a temporary to the end of a statement, across a call that takes it again,
     /// leaves one thread waiting on itself, the config held: «Установить» hangs the window.)
     fn fit_with<T>(&self, read: impl FnOnce(&Config) -> T) -> (Fit, T) {
+        self.fit_without(None, read)
+    }
+
+    /// [`Self::fit_with`], against the settings as they will be with the game with id `without`
+    /// off the list ([`Wanted::keeping`] what is installed for the others).
+    fn fit_without<T>(&self, without: Option<&str>, read: impl FnOnce(&Config) -> T) -> (Fit, T) {
         let state = setup_asked(&lock(&self.0.state));
         let installed = lock(&self.0.installed).clone();
         let (listed, read) = {
             let config = lock(&self.0.control.config);
-            (Wanted::listed(&config), read(&config))
+            (Wanted::listed_without(&config, without), read(&config))
         };
-        (Fit::with(installed, listed.guessed(), state), read)
+        let mut wanted = listed.guessed();
+        if without.is_some() {
+            wanted = wanted.keeping(&installed);
+        }
+        (Fit::with(installed, wanted, state), read)
     }
 
     /// [`Self::fit_with`], nothing else read.
@@ -2344,6 +2605,16 @@ impl GameHelper {
                 *last = other;
             }
         }
+        // Without a launch exe, or with a file gone, the setup would refuse: the game's page says so.
+        let asked = fit.mismatch.is_some()
+            && projection(&fit.wanted).is_ok_and(|games| self.settable(games));
+        if self.0.permission_due.swap(asked, Ordering::Relaxed) != asked {
+            tracing::debug!(
+                asked,
+                mismatch = mismatch.map_or("none", Mismatch::why),
+                "game helper: whether the main view asks for the setup"
+            );
+        }
         if due != was_due {
             tracing::debug!(
                 due,
@@ -2366,13 +2637,39 @@ impl GameHelper {
         }
     }
 
+    /// Whether the main view asks for the setup now: the installation does not match, and the
+    /// settings can be set up ([`Self::settable`]). Decided and read as
+    /// [`Self::update_due`].
+    pub(crate) fn permission_due(&self) -> bool {
+        self.0.permission_due.load(Ordering::Relaxed)
+    }
+
     /// Whether the update is asked for now — the helper on, its installation matching, and outdated
     /// ([`outdated_why`]): Settings' «Нужно обновление» and the main view's line
-    /// (`HomeDto::game_helper_update`). As decided at the last [`Self::evaluate`] (twice a second,
+    /// (`home::GameNote::Update`). As decided at the last [`Self::evaluate`] (twice a second,
     /// and after every change): no lock, no read — the status asks it on the main thread every
     /// second.
     pub(crate) fn update_due(&self) -> bool {
         self.0.update_due.load(Ordering::Relaxed)
+    }
+
+    /// Hold every signal off — allow, launch, the named window — while a setup changes which game an
+    /// index of the record means: the helper reads `Launch.<index>` by the record it runs with. Until
+    /// the guard is dropped, no [`Self::evaluate`] turns anything on. `None`: held already. Under
+    /// `change`, with no other lock held; the guard is kept across the prompt, a lock is not.
+    fn hold(&self, why: &'static str) -> Option<Held> {
+        {
+            let mut watch = lock(&self.0.watch);
+            if watch.held.is_some() {
+                return None;
+            }
+            watch.held = Some(why);
+            watch.turn += 1;
+        }
+        let held = Held(self.clone());
+        tracing::info!(why, "game helper: the signals are held off");
+        self.evaluate("held off");
+        Some(held)
     }
 
     /// Decide the signal now and set it; log a change with its reason (`why`: what asked). Then what
@@ -2385,7 +2682,8 @@ impl GameHelper {
         // whole desktop, and the game is neither launched nor brought back for them; and nothing
         // is done for a session still connecting (`afklink_core::game_access`). A new one of these
         // starts the helper afresh.
-        let seen = self.0.control.helper_sessions();
+        let turn = lock(&self.0.watch).turn;
+        let seen = self.0.platform.sessions(&self.0.control);
         let sessions = seen.game_only.clone();
         // Read before the watch is taken, each under a lock of its own: no lock is held inside
         // another here, and under the watch's nothing else of the helper's is taken.
@@ -2397,7 +2695,14 @@ impl GameHelper {
         self.note_version(&fit, enabled);
         self.note_found(&fit);
         let mut watch = lock(&self.0.watch);
+        if watch.turn != turn {
+            // Decided from the record or the list as they were: the hold's own decision stands.
+            tracing::debug!("game helper: a hold began or ended meanwhile: not decided from here");
+            return;
+        }
         let new_session = sessions.iter().any(|id| !watch.sessions.contains(id));
+        let held = watch.held;
+        let decision = held.map_or(decision, |why| Err(format!("held off: {why}")));
         let (on, reason) = match decision {
             Err(reason) => (false, reason),
             Ok(()) if watch.on && new_session => (
@@ -2466,8 +2771,9 @@ impl GameHelper {
             );
         }
         // Under the watch, as the signal: two callers cannot tell the sessions in the wrong order.
-        watch.name(seen.front);
-        watch.launch(launch_wanted(on, &fit, &seen.launch));
+        let platform = &*self.0.platform;
+        watch.name(seen.front.filter(|_| held.is_none()), platform);
+        watch.launch(launch_wanted(on, &fit, &seen.launch), platform);
         let places = afklink_core::places::PLACES_ENABLED;
         for position in 0..GAMES_MAX {
             let (state, launch, asked_for_launch) =
@@ -2479,9 +2785,10 @@ impl GameHelper {
                 });
             if launch != self.0.control.game_launching(position) {
                 let told = match (launch, state) {
-                    (GameLaunch::Failed, Some(s)) => format!(
-                        "the helper gave up launching the game in this session ({}, {} failed \
+                    (GameLaunch::Failed(why), Some(s)) => format!(
+                        "the helper gave up launching the game in this session ({:?}: {}, {} failed \
                          starts in a row: {})",
+                        why,
                         s.state.as_str(),
                         s.failed_starts,
                         s.reason
@@ -2769,6 +3076,7 @@ impl GameHelper {
         ask: Ask,
     ) -> Result<bool, Failure> {
         let was = self.rule_of(game);
+        let before = game.and_then(|id| lock(&self.0.control.config).rule_before(id));
         if was != rule {
             tracing::debug!(
                 was = was.as_str(),
@@ -2784,8 +3092,13 @@ impl GameHelper {
                 rule = rule.as_str(),
                 "game helper: the setup for the rule did not happen; the rule before is given back"
             );
-            // Gone meanwhile: nothing to give back (said by `save_edit`).
-            let _ = self.save_edit("the helper's switch", game, GameEdit::Rule(was));
+            self.save("the helper's switch", |c| {
+                if let (Some(id), Some(before)) = (game, before) {
+                    if let Err(why) = c.undo_rule(id, before) {
+                        tracing::warn!(?why, "game helper: the rule before is not given back");
+                    }
+                }
+            });
             self.evaluate("the helper did not come on");
         }
         result
@@ -2796,6 +3109,17 @@ impl GameHelper {
     /// revision (or its task's priority) differs, «Заменить» also when only a learned launch exe
     /// does ([`plan`]).
     fn install_wanted(&self, owner: Option<usize>, ask: Ask) -> Result<bool, Failure> {
+        self.install_without(owner, ask, None)
+    }
+
+    /// [`Self::install_wanted`] for the settings as they will be with the game with id `without`
+    /// off the list.
+    fn install_without(
+        &self,
+        owner: Option<usize>,
+        ask: Ask,
+        without: Option<&str>,
+    ) -> Result<bool, Failure> {
         let lang = lock(&self.0.control.config).lang.clone();
         let sid = self.0.sid.clone().map_err(|e| {
             tracing::warn!("game helper: not turned on: the owner's SID is not known ({e})");
@@ -2805,7 +3129,7 @@ impl GameHelper {
         // One copy of the installation, judged with no lock held (`fit_with`): a guard of
         // `installed` kept alive by a temporary to the end of the statement would outlive a call
         // that takes it again — the thread waiting on itself, holding the config; the window hung.
-        let fit = self.fit();
+        let fit = self.fit_without(without, |_| ()).0;
         let wanted = projection(&fit.wanted).map_err(|(failure, why)| {
             tracing::warn!(wanted = %fit.wanted.describe(), "game helper: not turned on: {why}");
             failure
@@ -2862,17 +3186,28 @@ impl GameHelper {
             locale,
             games: games.clone(),
         };
-        // The record's own rules, the setup's first step, before Windows asks the owner: a record
-        // the setup would refuse (a launcher that is a game's program, say) asks nothing.
-        if let Err(why) = setup::check(&install.games) {
-            tracing::warn!("game helper: no setup: the record would be refused: {why}");
-            self.evaluate("the record would be refused");
-            return Err(Failure::Failed);
+        // The setup's first steps, before Windows asks the owner: what it would refuse (a launcher
+        // that is a game's program, a file that is gone) asks nothing.
+        if let Some((failure, why)) = refused(&install.games, |p| self.0.platform.is_file(p)) {
+            tracing::warn!("game helper: no setup: {why}");
+            self.look_again();
+            self.evaluate("the setup would be refused");
+            return Err(failure);
         }
+        let _held = if fit
+            .installed
+            .record
+            .as_ref()
+            .is_some_and(|record| same_indices(record, &install))
+        {
+            None
+        } else {
+            self.hold("the setup changes the record's games")
+        };
         match self.run_setup(&setup::Action::Install(install), owner) {
             Outcome::Done => {
                 self.refresh("after the setup");
-                self.check_after_setup(ask, &games);
+                self.check_after_setup(ask, &games, without);
                 Ok(true)
             }
             Outcome::Cancelled => {
@@ -2889,8 +3224,8 @@ impl GameHelper {
     /// After a setup that went through: whether the installation read again is what was asked —
     /// this build's helper with `games`. Each difference is a warning; a learned launcher still
     /// offered after «Обновить», which keeps the installed games, is a debug line.
-    fn check_after_setup(&self, ask: Ask, games: &[setup::Game]) {
-        let after = self.fit();
+    fn check_after_setup(&self, ask: Ask, games: &[setup::Game], without: Option<&str>) {
+        let after = self.fit_without(without, |_| ()).0;
         let as_asked = after.installed.record.as_ref().is_some_and(|record| {
             let mut put: Vec<setup::Game> = record.games.iter().map(setup::Game::from).collect();
             put.retain(|p| !games.contains(p));
@@ -2988,49 +3323,67 @@ impl GameHelper {
         Some(outcome)
     }
 
-    /// The game with id `game` off the list; with no other game needing the helper
-    /// ([`WantedGame::wants_helper`]), the helper too ([`Self::remove_helper`]: the setup stops its
-    /// task first). Declined: a game that needs it stays as it was (`Ok`); one that does not is
-    /// removed still, an orphaned helper left for the next removal.
-    pub(crate) fn remove_game(&self, game: &str, owner: Option<usize>) -> Result<(), Refused> {
+    /// The game with id `game` off the list, the installed helper first: set up for the games that
+    /// stay while one of them needs it, else removed. Nothing is asked when it is not installed or
+    /// the games that stay cannot be set up ([`refused`]: their page says what is missing).
+    /// `remove_declined` (Windows' prompt) and `remove_failed` change nothing — but a game that does
+    /// not need the helper goes though the owner keeps a helper no game needs. Ending between the two
+    /// steps leaves a record that does not match the list: the helper does nothing, and the setup is
+    /// asked for.
+    pub(crate) fn remove_game(&self, game: &str, owner: Option<usize>) -> Result<(), String> {
         let _one = lock(&self.0.change);
         self.target(Some(game))
-            .map_err(|_| Refused::Other("not in the list"))?;
-        let (before, needs, others) = {
-            let config = lock(&self.0.control.config);
-            let needed = |own: bool| match config.games() {
-                GamesRead::List(list) => list
-                    .iter()
-                    .any(|g| (g.id() == game) == own && WantedGame::of(g).wants_helper()),
-                GamesRead::Unreadable => false,
-            };
-            (rule_flags(&config), needed(true), needed(false))
+            .map_err(|_| game_only::refusal(Refused::Other("not in the list")))?;
+        let (after, (before, needs)) = self.fit_without(Some(game), |config| {
+            let needs = config
+                .game_by_id(game)
+                .is_some_and(|(_, g)| WantedGame::of(g).wants_helper());
+            (rule_flags(config), needs)
+        });
+        let others = after.wanted.helper_on();
+        let set_up = others
+            && after.mismatch != Some(Mismatch::NotInstalled)
+            && projection(&after.wanted)
+                .is_ok_and(|games| refused(&games, |p| self.0.platform.is_file(p)).is_none());
+        // Until the list is changed too: between the two, the record is of another list.
+        let held = (set_up || !others)
+            .then(|| self.hold("a game is being removed"))
+            .flatten();
+        let outcome = if !others {
+            self.remove_helper(owner).filter(|_| needs)
+        } else if set_up {
+            Some(match self.install_without(owner, Ask::Switch, Some(game)) {
+                Ok(true) => Outcome::Done,
+                Ok(false) => Outcome::Cancelled,
+                Err(failure) => Outcome::Failed(failure),
+            })
+        } else {
+            None
         };
-        tracing::debug!(
+        tracing::info!(
             needs,
             others,
-            "game helper: a game is removed; with no other game needing the helper, it goes too \
-             when installed"
-        );
-        let outcome = (!others).then(|| self.remove_helper(owner)).flatten();
-        let keep = needs && outcome == Some(Outcome::Cancelled);
-        tracing::info!(
+            set_up,
             helper = ?outcome,
-            kept = keep,
-            "game helper: the removal answered (kept: the game stays in the list as it was)"
+            "game helper: a game is removed: its helper step answered (none: nothing it depends on)"
         );
-        if keep {
-            return Ok(());
+        match outcome {
+            Some(Outcome::Cancelled) => return Err("remove_declined".to_string()),
+            Some(Outcome::Failed(_)) => return Err("remove_failed".to_string()),
+            Some(Outcome::Done) | None => {}
         }
         let removed = self
             .0
             .control
             .edit_game(game, GameEdit::Remove, &programs_apart);
-        self.evaluate("a game was removed");
+        match held {
+            Some(held) => drop(held),
+            None => self.evaluate("a game was removed"),
+        }
         // The config's lock let go before the event is written.
         let after = rule_flags(&lock(&self.0.control.config));
         report_rules(before, after);
-        removed.map(|_| ())
+        removed.map(|_| ()).map_err(game_only::refusal)
     }
 
     /// Windows' Open dialog in the folder of the game with id `game` (none: game 1); a chosen exe
@@ -4072,6 +4425,66 @@ mod tests {
         }
     }
 
+    /// What the setup would refuse, told before it is asked for: a file that is not there — a game's
+    /// that does not launch too — and a launcher that is a listed game's program.
+    #[test]
+    fn what_the_setup_would_refuse_is_told_before_it() {
+        let games = |edit: fn(&mut serde_json::Value)| {
+            let mut games = with_launcher_rule("launcher", serde_json::json!({}));
+            edit(&mut games);
+            let (config, dir) = listed(games);
+            let games = projection(&Wanted::of(&config)).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            games
+        };
+        let both = games(|_| {});
+        assert_eq!(refused(&both, |_| true), None);
+        for gone in [
+            r"D:\Games\A\a.bin",
+            r"D:\Games\A\a.exe",
+            r"C:\B\b.exe",
+            STEAM,
+            WEBHELPER,
+        ] {
+            let why = refused(&both, |p| p != Path::new(gone));
+            let (failure, why) = why.unwrap();
+            assert!(failure == Failure::NotFound && why.contains(gone), "{why}");
+        }
+        let steam_listed = games(|games| games[0]["launch_exe"] = STEAM.into());
+        let why = refused(&steam_listed, |_| true);
+        assert!(why.is_some_and(|(failure, _)| failure == Failure::Failed));
+    }
+
+    /// A process that is not read is tried again a few looks in a row, then left alone.
+    #[test]
+    fn a_process_not_read_is_tried_a_few_times() {
+        let mut learner = Learner::default();
+        for _ in 1..READ_TRIES {
+            assert!(learner.not_read(7));
+            assert!(!learner.seen.contains(&7));
+        }
+        assert!(learner.not_read(8), "each its own count");
+        assert!(!learner.not_read(7));
+        assert_eq!((learner.seen, learner.unread), (vec![7], vec![(8, 1)]));
+    }
+
+    /// The marked game's process: of its window exe, in this Windows session; and when it started.
+    #[test]
+    fn a_process_of_the_marked_game_is_told_by_its_path_session_and_start() {
+        const EXE: &str = r"D:\Games\A\a.bin";
+        let process = |path: &str, session| ProcessSeen {
+            path: path.into(),
+            // Unix 1_798_243_200 s, and half a millisecond.
+            started: 134_427_168_000_005_000,
+            session,
+            alive: true,
+        };
+        assert!(runs(&process(r"d:\games\a\A.BIN", 1), EXE, 1));
+        assert!(!runs(&process(r"C:\X\a.bin", 1), EXE, 1), "another folder");
+        assert!(!runs(&process(EXE, 2), EXE, 1), "another Windows session");
+        assert_eq!(started_ms(&process(EXE, 1)), 1_798_243_200_000);
+    }
+
     /// The learned launcher offered is said with its game's position in the owner's list.
     #[test]
     fn a_found_launcher_comes_with_its_games_position() {
@@ -4211,11 +4624,14 @@ mod tests {
             launch_pending: pending,
             failed_launch_since_ms: mark.then_some(5),
         };
-        use GameLaunch::{Failed, None as Idle, Pending};
+        use GameLaunch::{None as Idle, Pending};
+        const FAILED: GameLaunch = GameLaunch::Failed(PlaceGaveUp::Starts);
+        const STUCK: GameLaunch = GameLaunch::Failed(PlaceGaveUp::Stuck);
         let launching = state(true, false, 0, HelperState::Launching);
         let gave_up = state(false, true, 3, HelperState::GaveUp);
         let retried = state(true, true, 0, HelperState::Launching);
-        let older = state(false, false, 1, HelperState::GaveUp);
+        // Given up with fewer failed starts: its loader runs on with no window.
+        let stuck = state(false, true, 1, HelperState::GaveUp);
         // A mark an earlier session left, this session's period not given up: retried, not failed.
         let earlier = state(false, true, 0, HelperState::Waiting);
         // A second client given up beside a running one.
@@ -4223,13 +4639,13 @@ mod tests {
         for (s, signal, can, want) in [
             (Some(&launching), true, true, Pending),
             (Some(&launching), false, true, Idle),
-            (Some(&gave_up), true, true, Failed),
+            (Some(&gave_up), true, true, FAILED),
             (Some(&gave_up), false, true, Idle),
             (Some(&gave_up), true, false, Idle),
             (Some(&retried), true, true, Pending),
-            (Some(&older), true, true, Failed),
+            (Some(&stuck), true, true, STUCK),
             (Some(&earlier), true, true, Idle),
-            (Some(&beside), true, true, Failed),
+            (Some(&beside), true, true, FAILED),
             (None, true, true, Idle),
         ] {
             assert_eq!(
@@ -4250,12 +4666,12 @@ mod tests {
                 .map(|p| game_launch(true, state_of(&fit, states, p), launchable(&fit, p), false))
         };
         let b_launching = [Some(launching), Some(gave_up.clone())];
-        assert_eq!(told(&b_launching, false), [Failed, Pending, Idle]);
-        assert_eq!(told(&b_launching, true), [Pending, Failed, Idle]);
+        assert_eq!(told(&b_launching, false), [FAILED, Pending, Idle]);
+        assert_eq!(told(&b_launching, true), [Pending, FAILED, Idle]);
         let both_gave_up = [Some(gave_up.clone()), Some(gave_up)];
         assert_eq!(
             told(&both_gave_up, false),
-            [Failed, Idle, Idle],
+            [FAILED, Idle, Idle],
             "B's rule is none: closed, not failed"
         );
     }
@@ -4288,13 +4704,16 @@ mod tests {
         let states = [Some(gave_up.clone()), Some(gave_up)];
         let told =
             |places: bool| [0, 1].map(|p| launch_at(true, &fit, &states, p, places, |_| false).1);
-        assert_eq!(told(true), [GameLaunch::Failed, GameLaunch::None]);
+        assert_eq!(
+            told(true),
+            [GameLaunch::Failed(PlaceGaveUp::Starts), GameLaunch::None]
+        );
         assert_eq!(told(false), [GameLaunch::None; 2]);
     }
 
     #[test]
     fn evaluate_reports_a_queued_launch_only_while_its_own_request_can_run() {
-        use GameLaunch::{Failed, None as Idle, Pending};
+        use GameLaunch::{None as Idle, Pending};
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let waiting = StateFile {
             format: STATE_FORMAT,
@@ -4331,7 +4750,10 @@ mod tests {
             state: HelperState::GaveUp,
             ..waiting.clone()
         };
-        assert_eq!(told(&fit, 0, true, true, Some(1), gave_up), Failed);
+        assert_eq!(
+            told(&fit, 0, true, true, Some(1), gave_up),
+            GameLaunch::Failed(PlaceGaveUp::Stuck)
+        );
         let stale = StateFile {
             updated_ms: 0,
             ..waiting.clone()
@@ -4456,14 +4878,16 @@ mod tests {
             sessions: Vec::new(),
             front: None,
             launch: Vec::new(),
+            held: None,
+            turn: 0,
         };
         // Held: making it again finds the name; closed: it does not.
         let held = |i: usize| platform::Signal::hold(&launch_name(i)).unwrap().1;
-        watch.launch(vec![5, 6]);
+        watch.launch(vec![5, 6], &Native);
         assert!(held(5) && held(6));
-        watch.launch(vec![6]);
+        watch.launch(vec![6], &Native);
         assert!(!held(5) && held(6));
-        watch.launch(Vec::new());
+        watch.launch(Vec::new(), &Native);
         assert!(!held(6));
         assert!(watch.launch.is_empty());
     }
@@ -5022,31 +5446,33 @@ mod tests {
             sessions: Vec::new(),
             front: None,
             launch: Vec::new(),
+            held: None,
+            turn: 0,
         };
         assert!(!named(a));
-        watch.name(Some(a));
+        watch.name(Some(a), &Native);
         assert!(named(a));
-        watch.name(Some(a));
+        watch.name(Some(a), &Native);
         assert!(named(a), "the same window: kept");
-        watch.name(Some(b));
+        watch.name(Some(b), &Native);
         assert!(!named(a) && named(b), "the old name gone, the new one made");
-        watch.name(None);
+        watch.name(None, &Native);
         assert!(!named(b), "no window wanted: no name");
         assert!(watch.front.is_none());
         // A mutex on a's name: not made, held as tried; not tried again until another is wanted.
         let name = HSTRING::from(front_name(a.pid, a.hwnd as usize));
         // SAFETY: a named mutex with the default security, not owned; closed below.
         let squat = unsafe { CreateMutexW(None, false, &name) }.unwrap();
-        watch.name(Some(a));
+        watch.name(Some(a), &Native);
         assert!(watch.front.as_ref().is_some_and(|n| n._event.is_none()));
         // SAFETY: the test's own handle.
         unsafe { CloseHandle(squat) }.unwrap();
-        watch.name(Some(a));
+        watch.name(Some(a), &Native);
         assert!(!named(a), "the same window: not tried again");
-        watch.name(Some(b));
-        watch.name(Some(a));
+        watch.name(Some(b), &Native);
+        watch.name(Some(a), &Native);
         assert!(named(a), "tried again once another window was wanted");
-        watch.name(None);
+        watch.name(None, &Native);
     }
 
     #[test]
@@ -5619,6 +6045,12 @@ mod tests {
             fails: AtomicBool,
             /// Called once, at the next prompt, before it is answered: what a test looks at then.
             at_prompt: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+            /// Files that are not there; every other is.
+            missing: Mutex<Vec<&'static str>>,
+            /// The live sessions; none unless a test says so.
+            sessions: Mutex<HelperSessions>,
+            /// Called once, when the sessions are next read, after they are.
+            at_sessions: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         }
 
         impl Fake {
@@ -5636,6 +6068,24 @@ mod tests {
                 self.runs.fetch_add(1, Ordering::SeqCst);
                 *lock(&self.task) = TaskSeen::Present { running: true };
                 Ok(())
+            }
+
+            fn is_file(&self, path: &Path) -> bool {
+                !lock(&self.missing).iter().any(|m| Path::new(m) == path)
+            }
+
+            fn sessions(&self, _: &AgentControl) -> HelperSessions {
+                let seen = lock(&self.sessions).clone();
+                let then = lock(&self.at_sessions).take();
+                if let Some(then) = then {
+                    then();
+                }
+                seen
+            }
+
+            /// Under a name of its own, which no helper installed on this PC looks at.
+            fn ask(&self, name: &str) -> Result<(platform::Signal, bool), String> {
+                platform::Signal::hold(&format!("{name}.{}", uuid::Uuid::new_v4()))
             }
 
             fn elevate(
@@ -5742,6 +6192,9 @@ mod tests {
                 declines: AtomicBool::new(false),
                 fails: AtomicBool::new(false),
                 at_prompt: Mutex::new(None),
+                missing: Mutex::default(),
+                sessions: Mutex::default(),
+                at_sessions: Mutex::new(None),
             });
             let helper =
                 GameHelper::new(control.clone(), Ok(SID.into()), Ok(dir), None, fake.clone());
@@ -6469,34 +6922,383 @@ mod tests {
             within("evaluate", LIMIT, move || helper.evaluate("a test's start"));
             let before = (config_bytes(&rig), signal(&rig));
             rig.fake.declines.store(true, Ordering::SeqCst);
-            assert_eq!(remove(&rig, 0), Ok(()));
+            assert_eq!(remove(&rig, 0), Err("remove_declined".to_string()));
             assert_eq!(rig.fake.setups().len(), 1, "the prompt was asked for");
             assert_eq!(rules(&rig), [GameRule::Launch]);
             assert_eq!((config_bytes(&rig), signal(&rig)), before);
             assert!(dto(&rig).installed);
         }
 
-        /// The removal's setup failed: the game is removed still, the signal off.
+        /// The removal's setup failed: as declined, and the window is told which it was.
         #[test]
-        fn a_failed_removal_still_removes_the_game() {
+        fn a_failed_removal_changes_nothing() {
             let rig = one_launching();
+            let before = config_bytes(&rig);
             rig.fake.fails.store(true, Ordering::SeqCst);
-            assert_eq!(remove(&rig, 0), Ok(()));
+            assert_eq!(remove(&rig, 0), Err("remove_failed".to_string()));
             assert_eq!(rig.fake.setups().len(), 1);
-            assert!(rules(&rig).is_empty(), "the game is gone");
-            let (on, why) = signal(&rig);
-            assert!(!on && why.starts_with(OFF), "{why}");
+            assert_eq!(rules(&rig), [GameRule::Launch]);
+            assert_eq!(config_bytes(&rig), before);
+            assert!(dto(&rig).installed);
         }
 
-        /// Another game still launches: no prompt, the game is removed and the helper stays for
-        /// the other.
+        /// The record's games by their window exes.
+        fn recorded(rig: &Rig) -> Vec<String> {
+            let record = fit(rig).installed.record.expect("a record");
+            record.games.into_iter().map(|g| g.window_exe).collect()
+        }
+
+        /// Another game still launches: one prompt sets the helper up for it while the removed one
+        /// is still listed, then the list is changed, and the installation matches it.
         #[test]
-        fn a_removal_beside_another_launching_game_asks_nothing() {
+        fn a_removal_beside_another_launching_game_sets_the_helper_up_for_it() {
+            // Last: a game that does not launch is in the record too.
+            for (removed, rule) in [
+                (0, GameRule::Launch),
+                (1, GameRule::Launch),
+                (1, GameRule::None),
+            ] {
+                let rig = both(rule);
+                let (control, seen) = (rig.control.clone(), Arc::new(Mutex::new(0)));
+                let into = seen.clone();
+                *lock(&rig.fake.at_prompt) = Some(Box::new(move || {
+                    let config = lock(&control.config);
+                    if let GamesRead::List(list) = config.games() {
+                        *lock(&into) = list.len();
+                    }
+                }));
+                assert_eq!(remove(&rig, removed), Ok(()));
+                let setups = rig.fake.setups();
+                assert_eq!(setups.len(), 1, "{setups:?}");
+                assert_eq!(setups[0][1], "install", "{setups:?}");
+                assert_eq!(*lock(&seen), 2, "both listed at the prompt");
+                assert_eq!(recorded(&rig), [[OTHER, GAME][removed]]);
+                assert_eq!(rules(&rig), [GameRule::Launch]);
+                assert_eq!(fit(&rig).mismatch, None);
+            }
+        }
+
+        /// The installation already is the one for the games that stay: no prompt.
+        #[test]
+        fn a_removal_of_a_game_not_installed_asks_nothing() {
+            let rig = two_game_rig(GameRule::Launch);
+            assert_eq!(dto(&rig).mismatch, Some(Mismatch::Game));
+            assert_eq!(remove(&rig, 1), Ok(()));
+            assert!(rig.fake.setups().is_empty(), "no prompt");
+            assert_eq!(fit(&rig).mismatch, None);
+        }
+
+        /// The installation does not match before the removal either: the same one prompt for the
+        /// games that stay, and nothing changes without it.
+        #[test]
+        fn a_removal_over_an_installation_that_does_not_match_asks_too() {
+            let rig = two_game_rig(GameRule::Launch);
+            assert_eq!(dto(&rig).mismatch, Some(Mismatch::Game));
+            let before = config_bytes(&rig);
+            rig.fake.declines.store(true, Ordering::SeqCst);
+            assert_eq!(remove(&rig, 0), Err("remove_declined".to_string()));
+            assert_eq!(config_bytes(&rig), before);
+            assert_eq!(recorded(&rig), [GAME]);
+            rig.fake.declines.store(false, Ordering::SeqCst);
+            assert_eq!(remove(&rig, 0), Ok(()));
+            assert_eq!(rig.fake.setups().len(), 2, "one prompt each");
+            assert_eq!(recorded(&rig), [OTHER]);
+            assert_eq!(fit(&rig).mismatch, None);
+        }
+
+        /// Whether the main view asks for the setup, after the watch thread's look.
+        fn permission(rig: &Rig) -> bool {
+            rig.helper.check_pending();
+            rig.helper.evaluate("a test's look");
+            rig.helper.permission_due()
+        }
+
+        /// The games that stay cannot be set up — a file is gone, or one's launcher is another
+        /// listed game: the other goes with no prompt, and the main view does not ask for a setup
+        /// that would be refused.
+        #[test]
+        fn a_removal_beside_a_game_that_cannot_be_set_up_asks_nothing() {
+            let gone = both(GameRule::Launch);
+            lock(&gone.fake.missing).push(GAME);
+            let refused = two_game_rig(GameRule::None);
+            {
+                let mut config = lock(&refused.control.config);
+                with_launcher(&mut config, 0);
+                config.add_game(GameBinding::new(STEAM, "Steam")).unwrap();
+            }
+            for (rig, left) in [(gone, 1), (refused, 2)] {
+                let record = || std::fs::read(rig.fake.dir.join(RECORD_FILE)).unwrap();
+                let before = record();
+                assert_eq!(remove(&rig, 1), Ok(()));
+                assert!(rig.fake.setups().is_empty(), "no prompt");
+                assert_eq!(rules(&rig).len(), left);
+                assert_eq!(record(), before);
+                assert!(fit(&rig).mismatch.is_some());
+                assert!(!permission(&rig));
+            }
+        }
+
+        /// A file goes under an unchanged list: no prompt for a setup that would be refused, and the
+        /// main view stops asking for it; the file back, it asks again.
+        #[test]
+        fn a_file_gone_under_an_unchanged_list_asks_nothing_until_it_is_back() {
+            let rig = two_game_rig(GameRule::Launch);
+            assert!(permission(&rig));
+            lock(&rig.fake.missing).push(OTHER);
+            assert_eq!(set_rule(&rig, 1, true), Err(Failure::NotFound));
+            assert!(rig.fake.setups().is_empty(), "no prompt");
+            assert!(!rig.helper.permission_due());
+            lock(&rig.fake.missing).clear();
+            assert!(!permission(&rig), "not looked at again yet");
+            rig.helper.look_again();
+            assert!(permission(&rig));
+            lock(&rig.fake.missing).push(OTHER);
+            rig.helper.look_again();
+            assert!(!permission(&rig));
+        }
+
+        /// The record there and its task gone is not an installed helper: no prompt.
+        #[test]
+        fn a_removal_with_the_task_gone_asks_nothing() {
             let rig = both(GameRule::Launch);
+            *lock(&rig.fake.task) = TaskSeen::Absent;
+            let helper = rig.helper.clone();
+            within("a read", LIMIT, move || helper.refresh("a test's task"));
+            assert_eq!(remove(&rig, 1), Ok(()));
+            assert!(rig.fake.setups().is_empty(), "no prompt");
+        }
+
+        /// A connected session that asks for the game at position 0 and names its window.
+        fn live(rig: &Rig) {
+            *lock(&rig.fake.sessions) = HelperSessions {
+                front: Some(HelperFront { hwnd: 1, pid: 1 }),
+                launch: vec![0],
+                ..a_session()
+            };
+        }
+
+        /// What the helper is told: allowed, the record games to launch, whether a window is named.
+        type Told = (bool, Vec<usize>, bool);
+
+        /// What the helper is told now, nothing decided for it.
+        fn told(helper: &GameHelper) -> Told {
+            let watch = lock(&helper.0.watch);
+            let launch = watch.launch.iter().map(|(i, _)| *i).collect();
+            (watch.on, launch, watch.front.is_some())
+        }
+
+        /// What the helper is told after another look, the signal's shortest pause over.
+        fn told_anew(helper: &GameHelper) -> Told {
+            lock(&helper.0.watch).off_since = None;
+            helper.evaluate("a test's look");
+            told(helper)
+        }
+
+        /// What the helper is told at the next prompt: as it opens, and after another look.
+        fn told_at_prompt(rig: &Rig) -> Arc<Mutex<Vec<Told>>> {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (helper, into) = (rig.helper.clone(), seen.clone());
+            *lock(&rig.fake.at_prompt) = Some(Box::new(move || {
+                let at_once = told(&helper);
+                *lock(&into) = vec![at_once, told_anew(&helper)];
+            }));
+            seen
+        }
+
+        /// A removal that moves a game's index in the record, a session asking for that game: the
+        /// helper is told nothing from before the prompt until the list is changed too, whatever
+        /// is decided meanwhile; then its new index — or the old one, when nothing changed.
+        #[test]
+        fn a_removal_tells_the_helper_nothing_until_the_list_is_the_records() {
+            const OFF: Told = (false, Vec::new(), false);
+            for (declines, fails, then) in [(true, false, 1), (false, true, 1), (false, false, 0)] {
+                let rig = both(GameRule::Launch);
+                live(&rig);
+                assert_eq!(told_anew(&rig.helper), (true, vec![1], true));
+                rig.fake.declines.store(declines, Ordering::SeqCst);
+                rig.fake.fails.store(fails, Ordering::SeqCst);
+                let seen = told_at_prompt(&rig);
+                assert_eq!(remove(&rig, 1).is_ok(), !declines && !fails);
+                assert_eq!(*lock(&seen), [OFF, OFF], "at the prompt");
+                // The look at the prompt ended the pause: on again as the hold ends.
+                assert_eq!(told(&rig.helper), (true, vec![then], true));
+            }
+        }
+
+        /// «Обновить» installs the same games at the same indices: a live session's game keeps its
+        /// helper through the prompt.
+        #[test]
+        fn an_update_of_the_same_games_holds_nothing() {
+            let rig = rig(
+                Some(record_of(older(), GAME)),
+                TaskSeen::Present { running: true },
+                |c| {
+                    c.set_game_helper(true);
+                },
+            );
+            live(&rig);
+            assert_eq!(told_anew(&rig.helper), (true, vec![0], true));
+            let seen = told_at_prompt(&rig);
+            let helper = rig.helper.clone();
+            let updated = within("«Обновить»", LIMIT, move || {
+                helper.update(None, Ask::Update)
+            });
+            assert_eq!(updated, Ok(()));
+            assert_eq!(rig.fake.setups().len(), 1);
+            assert_eq!(*lock(&seen), vec![(true, vec![0], true); 2]);
+        }
+
+        /// A hold is one at a time, ends when its change panics, and a decision begun before it is
+        /// not carried out after it.
+        #[test]
+        fn a_hold_ends_with_its_change_and_outdates_what_was_read_before() {
+            const PANIC: &str = "a test's panic in a change";
+            let rig = both(GameRule::Launch);
+            live(&rig);
+            let helper = rig.helper.clone();
+            assert!(told_anew(&helper).0);
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held = helper.hold("a test's change").expect("not held");
+                assert!(helper.hold("another").is_none());
+                assert!(!told(&helper).0, "at once");
+                assert!(!told_anew(&helper).0);
+                panic!("{PANIC}");
+            }));
+            // Not an assertion of the change's that failed.
+            let panic = ended.unwrap_err();
+            assert_eq!(panic.downcast_ref::<String>().unwrap(), PANIC);
+            assert!(told_anew(&helper).0, "decided again");
+
+            // The sessions are read as live; then a hold comes and goes, and they are over.
+            let (inside, fake) = (helper.clone(), rig.fake.clone());
+            *lock(&rig.fake.at_sessions) = Some(Box::new(move || {
+                drop(inside.hold("a test's change"));
+                *lock(&fake.sessions) = HelperSessions::default();
+                lock(&inside.0.watch).off_since = None;
+            }));
+            helper.evaluate("begun before the hold");
+            assert!(!lock(&helper.0.watch).on, "what it read is outdated");
+        }
+
+        /// The prompt of a rule not confirmed, or its setup failed: the game's mark and offer come
+        /// back with its rule — but not over a mark written meanwhile.
+        #[test]
+        fn a_rule_given_back_brings_its_mark_and_offer() {
+            use afklink_core::config::GameMarkKind::{Closed, Failed};
+            for (declined, newer) in [(true, false), (false, false), (true, true)] {
+                let rig = two_game_rig(GameRule::None);
+                let (first, second) = (id_at(&rig, 0), id_at(&rig, 1));
+                assert!(lock(&rig.control.config).mark_game(&second, Closed, 5));
+                rig.fake.declines.store(declined, Ordering::SeqCst);
+                rig.fake.fails.store(!declined, Ordering::SeqCst);
+                if newer {
+                    let (control, first) = (rig.control.clone(), first.clone());
+                    *lock(&rig.fake.at_prompt) = Some(Box::new(move || {
+                        lock(&control.config).mark_game(&first, Failed, 9);
+                    }));
+                }
+                assert_eq!(set_rule(&rig, 1, true).is_ok(), declined);
+                assert_eq!(rules(&rig)[1], GameRule::None);
+                let config = lock(&rig.control.config);
+                let mark = config.game_mark().map(|m| (m.game.as_str(), m.at));
+                let expected = if newer { (&*first, 9) } else { (&*second, 5) };
+                assert_eq!(mark, Some(expected));
+                let (_, game) = config.game_by_id(&second).unwrap();
+                assert!(game.offers_launch());
+            }
+        }
+
+        /// The game that stays launches and has no launch exe, so no setup can be made for it: the
+        /// other one goes with no prompt, the record as it was.
+        #[test]
+        fn a_removal_beside_a_game_with_no_launch_exe_asks_nothing() {
+            let rig = rig(
+                Some(record_of(Some(HELPER_REVISION), GAME)),
+                TaskSeen::Present { running: true },
+                |c| {
+                    c.set_game_helper(true);
+                    let bare = GameBinding::new(r"D:\Games\Bare\Bare.bin", "BareWindow");
+                    let id = c.add_game(bare).unwrap();
+                    c.edit_game(&id, GameEdit::Rule(GameRule::Launch)).unwrap();
+                },
+            );
+            assert_eq!(dto(&rig).mismatch, Some(Mismatch::Game));
+            assert_eq!(remove(&rig, 0), Ok(()));
+            assert!(rig.fake.setups().is_empty(), "no prompt");
+            assert_eq!(rules(&rig), [GameRule::Launch]);
+            assert_eq!(recorded(&rig), [GAME]);
+        }
+
+        /// The game that stays keeps the launch exe installed for it: the launcher learned since is
+        /// not applied with a removal, only offered.
+        #[test]
+        fn a_removal_keeps_the_installed_launch_exe_of_a_game_that_stays() {
+            let rig = both(GameRule::Launch);
+            lock(&rig.control.config).set_game_launch_learned(Some(LEARNED.into()));
+            assert_eq!(fit(&rig).mismatch, None);
+            assert_eq!(remove(&rig, 1), Ok(()));
+            assert_eq!(rig.fake.setups().len(), 1);
+            let after = fit(&rig);
+            let record = after.installed.record.expect("a record");
+            assert_eq!(record.games[0].launch.as_deref(), Some(GAME));
+            assert_eq!(after.mismatch, None);
+            assert_eq!(after.found.as_deref(), Some(LEARNED), "still offered");
+        }
+
+        /// Nothing installed (the permission not given yet): the removal asks nothing, and the main
+        /// view still asks for the setup.
+        #[test]
+        fn a_removal_before_the_permission_asks_nothing() {
+            let rig = two_game_rig(GameRule::Launch);
+            std::fs::remove_file(rig.fake.dir.join(RECORD_FILE)).unwrap();
+            *lock(&rig.fake.task) = TaskSeen::Absent;
+            let helper = rig.helper.clone();
+            within("a read", LIMIT, move || helper.refresh("a test's removal"));
+            assert_eq!(fit(&rig).mismatch, Some(Mismatch::NotInstalled));
             assert_eq!(remove(&rig, 1), Ok(()));
             assert!(rig.fake.setups().is_empty(), "no prompt");
             assert_eq!(rules(&rig), [GameRule::Launch]);
-            assert!(dto(&rig).installed);
+            assert!(permission(&rig));
+        }
+
+        /// The prompt for the games that stay declined, or its setup failed: the saved list, the
+        /// record and the signal exactly as before, and the window is told which it was.
+        #[test]
+        fn a_removal_not_confirmed_or_failed_leaves_list_and_record() {
+            for (declined, code) in [(true, "remove_declined"), (false, "remove_failed")] {
+                let rig = both(GameRule::Launch);
+                let helper = rig.helper.clone();
+                within("evaluate", LIMIT, move || helper.evaluate("a test's start"));
+                let record = || std::fs::read(rig.fake.dir.join(RECORD_FILE)).unwrap();
+                let before = (config_bytes(&rig), record(), signal(&rig));
+                rig.fake.declines.store(declined, Ordering::SeqCst);
+                rig.fake.fails.store(!declined, Ordering::SeqCst);
+                assert_eq!(remove(&rig, 0), Err(code.to_string()));
+                assert_eq!(rig.fake.setups().len(), 1);
+                assert_eq!(rules(&rig), [GameRule::Launch; 2]);
+                assert_eq!((config_bytes(&rig), record(), signal(&rig)), before);
+                assert_eq!(fit(&rig).mismatch, None, "both games work on");
+            }
+        }
+
+        /// The app gone between the two steps: the record without the game, the list still with it.
+        /// The setup is asked for, on the main view too, and nothing is launched — neither the game
+        /// being removed nor the other; the next removal needs no prompt.
+        #[test]
+        fn a_removal_cut_between_its_steps_launches_nothing_and_says_so() {
+            let rig = both(GameRule::Launch);
+            install(&rig, &[(OTHER, "OtherWindow", Some(OTHER))]);
+            let after = fit(&rig);
+            assert_eq!(after.mismatch, Some(Mismatch::Game));
+            assert!(rig.helper.permission_due());
+            let signal = decide(&a_session(), true, true, after.mismatch);
+            assert!(signal.is_err(), "the signal is off with a live session");
+            assert!(!launchable(&after, 0) && !launchable(&after, 1));
+            assert!(launch_wanted(signal.is_ok(), &after, &[0, 1]).is_empty());
+            assert_eq!(remove(&rig, 0), Ok(()));
+            assert!(rig.fake.setups().is_empty(), "no prompt");
+            assert_eq!(fit(&rig).mismatch, None);
+            assert!(!rig.helper.permission_due());
         }
 
         /// The rule of the game at `position` made «Открывать лаунчер», Steam's window its launcher.
@@ -6528,11 +7330,10 @@ mod tests {
             )
         }
 
-        /// The launching game removed while the other, with a launcher, stays, both installed: no
-        /// prompt at the removal and the helper stays, but its record still has the removed game —
-        /// it does nothing, a session connected or not, until the owner confirms «Разрешить» again.
+        /// The launching game removed while the other, with a launcher, stays, both installed: the
+        /// same one prompt, and the launcher stays in the record.
         #[test]
-        fn a_removal_beside_a_launcher_game_leaves_the_helper_waiting_for_the_setup() {
+        fn a_removal_beside_a_launcher_game_keeps_the_launcher() {
             let rig = two_game_rig(GameRule::None);
             with_launcher(&mut lock(&rig.control.config), 1);
             let helper = rig.helper.clone();
@@ -6541,24 +7342,14 @@ mod tests {
             });
             assert_eq!(installed, Ok(()));
             assert_eq!(rig.fake.setups().len(), 1, "both set up");
-            let before = fit(&rig);
-            assert_eq!(before.mismatch, None);
-            assert_eq!(decide(&a_session(), true, true, before.mismatch), Ok(()));
-            let runs = rig.fake.runs.load(Ordering::SeqCst);
+            assert_eq!(fit(&rig).mismatch, None);
 
             assert_eq!(remove(&rig, 0), Ok(()));
             assert_eq!(rules(&rig), [GameRule::Launcher]);
-            assert_eq!(rig.fake.setups().len(), 1, "no prompt");
-            assert!(dto(&rig).installed, "the helper stays");
+            assert_eq!(rig.fake.setups().len(), 2, "one prompt");
             let after = fit(&rig);
-            assert_eq!(after.mismatch, Some(Mismatch::Game), "asked for again");
-            let enabled = after.wanted.helper_on();
-            assert!(enabled, "the launcher still wants it");
-            let signal = decide(&a_session(), true, enabled, after.mismatch);
-            assert!(signal.is_err(), "the signal is off with a live session");
-            assert!(!launchable(&after, 0), "nothing can be launched");
-            assert!(launch_wanted(signal.is_ok(), &after, &[0]).is_empty());
-            assert_eq!(rig.fake.runs.load(Ordering::SeqCst), runs, "no task run");
+            assert_eq!(after.mismatch, None);
+            assert!(launchable(&after, 0), "the launcher opens");
         }
 
         /// The only game, with a launcher, removed: the helper goes with it.
@@ -6571,32 +7362,6 @@ mod tests {
             assert_eq!(setups[0][1..], ["remove", SID], "{setups:?}");
             assert!(rules(&rig).is_empty(), "the game is gone");
             assert!(!dto(&rig).installed, "the helper is gone");
-        }
-
-        /// The prompt declined for a game with a launcher: the game, its rule and launcher stay as
-        /// they were, the helper installed.
-        #[test]
-        fn a_declined_removal_of_a_launcher_game_changes_nothing() {
-            let rig = one_with_launcher();
-            let before = config_bytes(&rig);
-            rig.fake.declines.store(true, Ordering::SeqCst);
-            assert_eq!(remove(&rig, 0), Ok(()));
-            assert_eq!(rig.fake.setups().len(), 1, "the prompt was asked for");
-            assert_eq!(rules(&rig), [GameRule::Launcher]);
-            assert_eq!(config_bytes(&rig), before);
-            assert!(dto(&rig).installed);
-        }
-
-        /// The removal's setup failed for the only game, with a launcher: the game goes, the
-        /// helper is still reported installed.
-        #[test]
-        fn a_failed_removal_of_a_launcher_game_leaves_the_helper_installed() {
-            let rig = one_with_launcher();
-            rig.fake.fails.store(true, Ordering::SeqCst);
-            assert_eq!(remove(&rig, 0), Ok(()));
-            assert_eq!(rig.fake.setups().len(), 1);
-            assert!(rules(&rig).is_empty(), "the game is gone");
-            assert!(dto(&rig).installed);
         }
 
         /// Nothing installed: the last launching game is removed with no prompt.

@@ -269,6 +269,17 @@ pub enum PlaceState {
 /// The heartbeat's places' states, by place id (`hb.ps`).
 pub type PlaceStates = BTreeMap<String, PlaceState>;
 
+/// Why the PC gave up launching the active place's game (`hb.gave_up`), while that place is
+/// `failed` under the rule `launch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceGaveUp {
+    /// Its launches failed several times in a row.
+    Starts,
+    /// The loader the PC started runs on and has opened no window.
+    Stuck,
+}
+
 /// Why the active window gets no input (`PLACE_INPUT_HOLDS`, `hb.input_held`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

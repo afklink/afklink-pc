@@ -245,6 +245,9 @@ struct Harness {
     /// Sessions a removal ended (their verdicts), for an offer whose session ends while its
     /// change is queued.
     gone: BTreeMap<String, Verdict>,
+    /// The grounds that brought a key in here right after the same offer was refused on pause
+    /// ([`Harness::refused_on_pause`]).
+    grounds_refused_on_pause: BTreeSet<&'static str>,
 }
 
 /// The engine and the trust list as a fresh process makes them from the stored files.
@@ -443,6 +446,7 @@ impl Harness {
             last_journal: Vec::new(),
             deciding: None,
             gone: BTreeMap::new(),
+            grounds_refused_on_pause: BTreeSet::new(),
         }
     }
 
@@ -584,6 +588,21 @@ impl Harness {
             "{ctx}: state_after revoked"
         );
         assert_eq!(spent, set(&after["spent"]), "{ctx}: state_after spent");
+        if let Some(want) = after.get("tombstones").and_then(Value::as_object) {
+            for (id, t) in want {
+                let got = store
+                    .tombstones()
+                    .unwrap()
+                    .iter()
+                    .find(|x| x.key_id().as_str() == id)
+                    .map(|x| (x.origin.as_str(), x.at));
+                let want = (
+                    t["origin"].as_str().unwrap(),
+                    t["removed_at"].as_i64().unwrap(),
+                );
+                assert_eq!(got, Some(want), "{ctx}: state_after tombstones {id}");
+            }
+        }
         if let Some(want) = after.get("attempts") {
             let got: BTreeSet<String> = store
                 .attempts()
@@ -697,6 +716,74 @@ impl Harness {
         false
     }
 
+    /// The step's offer as it would be on a paused PC, whose list names every key there is and the
+    /// offer's own, its person the owner by the bindings: an offer that needs a ground is refused
+    /// whatever the ground. The step itself follows, so a trace of this one (a spent number, a
+    /// spent ground, a note) fails it. Whether the offer was one that needs a ground.
+    fn refused_on_pause(&mut self, ctx: &str, step: &Value) -> bool {
+        let proof = &step["proof"];
+        let grounds = proof["admit"].as_array().is_some_and(|a| !a.is_empty());
+        let Some(kid) = proof["key_id"].as_str().and_then(KeyId::parse) else {
+            return false;
+        };
+        let working = matches!(self.store().lookup(&kid), Lookup::Active(_));
+        if !grounds || working {
+            return false;
+        }
+        let mut pass: crate::config::PausePass = self
+            .store()
+            .keys()
+            .map(|keys| keys.iter().map(|k| k.key_id().clone()).collect())
+            .unwrap_or_default();
+        pass.insert(kid);
+        let sid = step["session_id"].as_str().unwrap();
+        let uid = step["session_request"]["telegram_user_id"]
+            .as_i64()
+            .unwrap();
+        let bindings = self.engine.bindings.clone();
+        self.engine.bindings.insert(uid, BindingRole::Owner);
+        let tokens = self.engine.bucket.tokens;
+        let window = (self.trusted.window_token(), self.trusted.counting());
+        self.engine.session_requested(
+            &mut self.trusted,
+            &SessionRequest {
+                session_id: sid,
+                telegram_user_id: uid,
+                role: BindingRole::Owner,
+                first_name: None,
+                username: None,
+                nonce_pc: step["session_request"]["nonce_pc"].as_str(),
+                on_pause: true,
+            },
+        );
+        let d = self.engine.first_offer(
+            &mut self.trusted,
+            &FirstOffer {
+                session_id: sid,
+                sdp: step["sdp"].as_str().unwrap(),
+                proof: Some(proof),
+                is_bound: true,
+                pause: Some(&pass),
+            },
+            step["at_ms"].as_u64().unwrap(),
+        );
+        assert!(matches!(d.outcome, Outcome::Refuse), "{ctx}: on pause");
+        assert!(
+            d.verdict == Verdict::PAUSED || d.verdict.code == "nonce_stale",
+            "{ctx}: on pause: {:?}",
+            d.verdict
+        );
+        assert!(d.journal.is_empty() && d.attempts.is_empty(), "{ctx}");
+        assert_eq!(
+            (self.trusted.window_token(), self.trusted.counting()),
+            window,
+            "{ctx}: on pause: the window"
+        );
+        self.engine.bindings = bindings;
+        self.engine.bucket.tokens = tokens;
+        true
+    }
+
     fn offer(&mut self, ctx: &str, step: &Value) {
         let early = self.named_check_fails(step);
         let mut nested_journal = self.nested(ctx, step, "during_verify");
@@ -716,6 +803,7 @@ impl Harness {
             // nonce and role), as the server sends it.
             self.engine.session_ended(&mut self.trusted, sid);
         }
+        let on_pause = self.refused_on_pause(ctx, step);
         // The request the offer carries is answered by it at once (the reference never holds it
         // Pending): it counts against no window until the offer's checks are over. The product
         // counts it from its request on (the safe side).
@@ -729,6 +817,7 @@ impl Harness {
                 first_name: None,
                 username: None,
                 nonce_pc: req["nonce_pc"].as_str(),
+                on_pause: false,
             },
         );
         let proof = step.get("proof");
@@ -739,6 +828,7 @@ impl Harness {
                 sdp: step["sdp"].as_str().unwrap(),
                 proof,
                 is_bound: true,
+                pause: None,
             },
             at,
         );
@@ -789,6 +879,9 @@ impl Harness {
                 }
             }
         };
+        if let (true, true, Some(ground)) = (on_pause, admitted, admit) {
+            self.grounds_refused_on_pause.insert(ground);
+        }
         // A recovery's commit ends the replaced keys' live sessions (left out when none).
         if step["expect"].is_object() {
             assert_eq!(
@@ -1389,6 +1482,7 @@ impl Harness {
                             sdp: step["sdp"].as_str().unwrap(),
                             proof: step.get("proof"),
                             is_bound: true,
+                            pause: None,
                         },
                         at,
                     );
@@ -1443,6 +1537,7 @@ impl Harness {
                         first_name: None,
                         username: None,
                         nonce_pc: None,
+                        on_pause: false,
                     },
                 );
                 assert!(!d.ignored, "{ctx}: a new session request");
@@ -1654,6 +1749,7 @@ fn scenarios_json_all_pass() {
     let scenarios = v["scenarios"].as_array().unwrap();
     assert_eq!(scenarios.len(), 181);
     let mut failed = Vec::new();
+    let mut refused_on_pause = BTreeSet::new();
     for s in scenarios {
         let name = s["name"].as_str().unwrap();
         let steps = s["steps"].as_array().unwrap();
@@ -1707,6 +1803,7 @@ fn scenarios_json_all_pass() {
             for (i, step) in steps.iter().enumerate() {
                 h.step(i, step);
             }
+            refused_on_pause.append(&mut h.grounds_refused_on_pause);
         }));
         if let Err(e) = run {
             let msg = e
@@ -1735,6 +1832,12 @@ fn scenarios_json_all_pass() {
         failed.len(),
         scenarios.len(),
         failed.join("\n")
+    );
+    // Each ground brought a key in somewhere, and the very same offer had been refused on pause.
+    assert_eq!(
+        refused_on_pause.into_iter().collect::<Vec<_>>(),
+        ["endorse", "first_use", "grant", "recover"],
+        "a party's is the agent's test"
     );
 }
 
@@ -2197,6 +2300,7 @@ fn request(h: &mut Harness, sid: &str, nonce: Option<&str>) -> RequestDecision {
             first_name: None,
             username: None,
             nonce_pc: nonce,
+            on_pause: false,
         },
     )
 }
@@ -2222,6 +2326,7 @@ fn unsigned_offer(h: &mut Harness, sid: &str, is_bound: bool) -> OfferDecision {
             sdp: "",
             proof: None,
             is_bound,
+            pause: None,
         },
         1000,
     )
@@ -2346,6 +2451,7 @@ fn an_offer_without_a_request_and_a_reoffer_of_an_unknown_session_are_refused() 
             sdp: "",
             proof: None,
             is_bound: true,
+            pause: None,
         },
         1000,
     );
@@ -2403,6 +2509,7 @@ fn endorse_main_waiting_bound(mode: &str, is_bound: bool) -> (Harness, Box<Admit
             first_name: None,
             username: None,
             nonce_pc: req["nonce_pc"].as_str(),
+            on_pause: false,
         },
     );
     let d = h.engine.first_offer(
@@ -2412,6 +2519,7 @@ fn endorse_main_waiting_bound(mode: &str, is_bound: bool) -> (Harness, Box<Admit
             sdp: step["sdp"].as_str().unwrap(),
             proof: step.get("proof"),
             is_bound,
+            pause: None,
         },
         1000,
     );
@@ -2565,6 +2673,7 @@ fn offer_through(h: &mut Harness, step: &Value) -> (Verdict, bool, Vec<JournalEv
             first_name: Some("Петя"),
             username: Some("petya"),
             nonce_pc: step["session_request"]["nonce_pc"].as_str(),
+            on_pause: false,
         },
     );
     let d = h.engine.first_offer(
@@ -2574,6 +2683,7 @@ fn offer_through(h: &mut Harness, step: &Value) -> (Verdict, bool, Vec<JournalEv
             sdp: step["sdp"].as_str().unwrap(),
             proof: step.get("proof"),
             is_bound: true,
+            pause: None,
         },
         at,
     );
@@ -3020,6 +3130,7 @@ fn request_as(h: &mut Harness, sid: &str, uid: i64, nonce: &[u8; NONCE_PC_LEN]) 
             first_name: None,
             username: None,
             nonce_pc: Some(&n),
+            on_pause: false,
         },
     );
     assert!(!d.ignored);
@@ -3034,6 +3145,7 @@ fn offer_as(h: &mut Harness, sid: &str, proof: &Value, is_bound: bool) -> OfferD
             sdp: &sdp_with(&FP),
             proof: Some(proof),
             is_bound,
+            pause: None,
         },
         1000,
     )
@@ -3122,6 +3234,7 @@ fn a_second_first_offer_is_a_reoffer_and_never_decided_again() {
                 sdp,
                 proof: Some(proof),
                 is_bound: true,
+                pause: None,
             },
             1000,
         );
@@ -3572,6 +3685,7 @@ fn a_first_use_closed_attempt_is_kept_for_its_person() {
             first_name: None,
             username: None,
             nonce_pc: req["nonce_pc"].as_str(),
+            on_pause: false,
         },
     );
     let d = h.engine.first_offer(
@@ -3581,6 +3695,7 @@ fn a_first_use_closed_attempt_is_kept_for_its_person() {
             sdp: step["sdp"].as_str().unwrap(),
             proof: step.get("proof"),
             is_bound: true,
+            pause: None,
         },
         step["at_ms"].as_u64().unwrap(),
     );
@@ -3588,6 +3703,31 @@ fn a_first_use_closed_attempt_is_kept_for_its_person() {
     let [a] = <[_; 1]>::try_from(d.attempts).expect("one journaled");
     assert_eq!((a.telegram_user_id, a.reason), (1001, "first_use_closed"));
     assert_eq!(h.trusted.attempts_of(1001).len(), 1);
+}
+
+/// The owner has a `first_use` key: a `first_use` naming the owner from a guest's session is no
+/// probe (§9) of the owner's.
+#[test]
+fn a_first_use_in_another_accounts_name_is_no_probe() {
+    let vera = Signer::new();
+    let mut record = vera.record(1001, "owner");
+    record["source"] = json!({"kind": "first_use"});
+    record["unconfirmed"] = true.into();
+    let mut h = Harness::new("probe", &state_of("observe", vec![record]), &[]);
+    h.engine.set_bindings(
+        &mut h.trusted,
+        [(1001, BindingRole::Owner), (456, BindingRole::Guest)],
+    );
+    h.engine.insert_nonce_batch(0, vec![nonce(1)]);
+    let x = Signer::new();
+    let m = crate::viewer_keys::wire::first_use_message(DEV, &x.kid, 1001);
+    let first_use = json!({"kind": "first_use", "uid": 1001, "sig": x.sign(&m)});
+    request_as(&mut h, "s1", 456, &nonce(1));
+    let p = x.proof("s1", &nonce(1), true, vec![first_use]);
+    let d = offer_as(&mut h, "s1", &p, true);
+    assert_eq!(d.verdict, Verdict::admit_refused("first_use_closed"));
+    assert!(d.admitted(), "observe: the bound account goes on");
+    assert!(d.journal.is_empty(), "{:?}", d.journal);
 }
 
 // --- Fix round: the window count, one source (§3.4) -----------------------------------------------
@@ -3654,6 +3794,7 @@ fn unsigned_request(h: &mut Harness, sid: &str) {
             first_name: None,
             username: None,
             nonce_pc: None,
+            on_pause: false,
         },
     );
 }
@@ -3774,6 +3915,7 @@ fn a_bad_recovery_signature_is_another_devices_attempt() {
             first_name: None,
             username: None,
             nonce_pc: req["nonce_pc"].as_str(),
+            on_pause: false,
         },
     );
     let d = h.engine.first_offer(
@@ -3783,6 +3925,7 @@ fn a_bad_recovery_signature_is_another_devices_attempt() {
             sdp: step["sdp"].as_str().unwrap(),
             proof: step.get("proof"),
             is_bound: true,
+            pause: None,
         },
         step["at_ms"].as_u64().unwrap_or(1000),
     );
@@ -3843,6 +3986,7 @@ fn an_offer_refused_by_any_ground_is_one_attempt() {
                 first_name: None,
                 username: None,
                 nonce_pc: req["nonce_pc"].as_str(),
+                on_pause: false,
             },
         );
         let d = h.engine.first_offer(
@@ -3852,6 +3996,7 @@ fn an_offer_refused_by_any_ground_is_one_attempt() {
                 sdp: step["sdp"].as_str().unwrap(),
                 proof: step.get("proof"),
                 is_bound: true,
+                pause: None,
             },
             step["at_ms"].as_u64().unwrap_or(1000),
         );
@@ -3878,8 +4023,8 @@ fn an_offer_refused_by_any_ground_is_one_attempt() {
 }
 
 /// On the list (§10.2: an attempt is a REFUSED offer): an earlier ground
-/// refused (a `first_use` as an owner who has a key here, closed) and a later one (the owner's
-/// grant for a guest) admits the key: no attempt, for either person.
+/// refused (a `first_use` naming the owner from a guest's session, closed) and a later one (the
+/// owner's grant for that guest) admits the key: no attempt, for either person.
 #[test]
 fn an_admitted_key_is_no_attempt() {
     let vera = Signer::new();

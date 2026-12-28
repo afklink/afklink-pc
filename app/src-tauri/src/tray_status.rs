@@ -8,9 +8,11 @@
 //! and its strings exist once.
 //!
 //! In control means the video is up (`SessionInfo::connected`: ICE and DTLS up, media flowing) —
-//! the same moment the «Вера управляет ПК» toast fires; a session still connecting does not
-//! count. After «Приостановить доступ» the PC is paused, and that outranks everything, as in the
-//! window.
+//! the same moment the «Вера подключается» toast fires; a session still connecting does not
+//! count. After «Приостановить доступ» the PC is paused, and that leads, as in the window. A paused
+//! PC may still let the owner's own confirmed device in: the line then says both,
+//! «На паузе · Вера управляет · 12 мин» ([`Presence::PausedLive`]) — nobody is ever in control without the tray saying
+//! so.
 //!
 //! The duration counts from `SessionInfo::connected_at` and is shown in whole minutes, floored: a
 //! text that changes once a minute, so the tray is touched once a minute and never on the 500 ms
@@ -21,7 +23,10 @@
 //! [`LinkWatch`]'s answer, one for the tray and the window ([`SharedLink`]): a drop shorter than
 //! [`OFFLINE_SHOWN_AFTER`] — the handshake at launch, a reconnect — is never shown, so a normal
 //! launch never changes the text. A session outranks the link (its video does not go through the
-//! server), and the pause outranks everything.
+//! server), and the pause outranks the link.
+//!
+//! With the link up, it is «Подключение недоступно» ([`Presence::Unavailable`]) while the trusted
+//! list cannot be read with the mode on: nobody can connect then, and the window says the same.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,15 +51,26 @@ const TOOLTIP_DASH: &str = " — ";
 /// Who is in control, from one read of the orchestrator's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Presence {
-    /// After the kill switch: every session ended, new ones refused until Resume.
+    /// After the kill switch, and nobody in control: new connections refused until Resume, but for
+    /// the owner's devices the pause lets in.
     Paused,
+    /// Paused, and one of those devices is in control: who and for how long, as in
+    /// [`Presence::Live`].
+    PausedLive {
+        viewers: Vec<PersonName>,
+        longest: Duration,
+    },
     /// Nobody's video is up, and the server can reach this PC (or the link has been down for less
-    /// than [`OFFLINE_SHOWN_AFTER`]): «Готов к подключению».
+    /// than [`OFFLINE_SHOWN_AFTER`]): «Готов к подключению». Until [`Presence::with_link`] has said
+    /// otherwise.
     Idle,
     /// Nobody's video is up, and the server cannot reach this PC: the link has been down for
     /// [`OFFLINE_SHOWN_AFTER`], or the backend refuses this agent. «Нет связи», where `Idle` would
     /// be ([`Presence::with_link`]).
     Offline,
+    /// Nobody's video is up, the link is not said to be down, and the trusted list lets nobody in:
+    /// «Подключение недоступно», where `Idle` would be ([`Presence::with_link`]).
+    Unavailable,
     /// The viewers whose video is up, sorted by name so the text does not reorder between polls,
     /// and how long the longest of them has been connected.
     Live {
@@ -68,19 +84,38 @@ impl Presence {
     pub fn kind(&self) -> &'static str {
         match self {
             Presence::Paused => "paused",
+            Presence::PausedLive { .. } => "paused_live",
             Presence::Idle => "idle",
             Presence::Offline => "offline",
+            Presence::Unavailable => "unavailable",
             Presence::Live { .. } => "live",
         }
+    }
+
+    /// Who is in control and for how long, paused or not; `None` when nobody is.
+    fn in_control(&self) -> Option<(&[PersonName], Duration)> {
+        match self {
+            Presence::Live { viewers, longest } | Presence::PausedLive { viewers, longest } => {
+                Some((viewers, *longest))
+            }
+            Presence::Paused | Presence::Idle | Presence::Offline | Presence::Unavailable => None,
+        }
+    }
+
+    /// The PC is paused, whoever is in control.
+    fn paused(&self) -> bool {
+        matches!(self, Presence::Paused | Presence::PausedLive { .. })
     }
 
     /// The same presence with the link to the server said: «Нет связи» in place of
     /// «Готов к подключению» when the link is down long enough ([`Link::offline`]), and nowhere
     /// else — the pause and a live session outrank it (a session's video does not go through the
-    /// server).
-    pub fn with_link(self, link: &Link) -> Presence {
+    /// server). With the link up, `list_shut` — the trusted list is damaged with the mode on, so
+    /// nobody can connect — says «Подключение недоступно» there, as the window's `StatusHero` does.
+    pub fn with_link(self, link: &Link, list_shut: bool) -> Presence {
         match self {
             Presence::Idle if link.offline => Presence::Offline,
+            Presence::Idle if list_shut => Presence::Unavailable,
             other => other,
         }
     }
@@ -89,7 +124,10 @@ impl Presence {
     pub fn why(&self, link: &Link) -> &'static str {
         match self {
             Presence::Paused => {
-                "paused after «Приостановить доступ»: outranks any session and the link"
+                "paused after «Приостановить доступ», nobody in control: outranks the link"
+            }
+            Presence::PausedLive { .. } => {
+                "paused, and a device the pause lets in is in control: both are said"
             }
             Presence::Live { .. } if link.offline => {
                 "someone's video is up; the link to the server is down, but the session does not \
@@ -100,6 +138,10 @@ impl Presence {
                 "nobody in control, and the backend refuses this agent"
             }
             Presence::Offline => "nobody in control, and the link to the server is down",
+            Presence::Unavailable => {
+                "nobody in control, and the trusted list is damaged with the mode on: nobody can \
+                 connect"
+            }
             Presence::Idle if link.connected => "nobody in control; the server can reach this PC",
             Presence::Idle => {
                 "nobody in control; the link to the server is down for less than the threshold \
@@ -110,36 +152,28 @@ impl Presence {
 
     /// Whole minutes of the longest live connection, for the log; 0 when nobody is connected.
     pub fn minutes(&self) -> u64 {
-        match self {
-            Presence::Live { longest, .. } => longest.as_secs() / 60,
-            _ => 0,
-        }
+        self.in_control()
+            .map_or(0, |(_, longest)| longest.as_secs() / 60)
     }
 
     /// The same state with the same people in control — so a changed text is only the minute
     /// turning.
     pub fn same_people(&self, other: &Presence) -> bool {
-        match (self, other) {
-            (Presence::Live { viewers: a, .. }, Presence::Live { viewers: b, .. }) => a == b,
-            (a, b) => a.kind() == b.kind(),
-        }
+        let people = |p: &Presence| p.in_control().map(|(viewers, _)| viewers.to_vec());
+        self.kind() == other.kind() && people(self) == people(other)
     }
 
     /// Which field each live viewer's name came from, for the log — never the names themselves.
     pub fn name_sources(&self) -> Vec<&'static str> {
-        match self {
-            Presence::Live { viewers, .. } => viewers.iter().map(|n| n.source.as_str()).collect(),
-            _ => Vec::new(),
-        }
+        self.in_control().map_or_else(Vec::new, |(viewers, _)| {
+            viewers.iter().map(|n| n.source.as_str()).collect()
+        })
     }
 }
 
 /// Read who is in control from the state: `paused` and the session list as `AgentState` holds
 /// them, at `now`.
 pub fn presence(paused: bool, sessions: &[SessionInfo], now: Instant) -> Presence {
-    if paused {
-        return Presence::Paused;
-    }
     let mut live: Vec<(PersonName, Duration)> = sessions
         .iter()
         .filter(|s| s.connected)
@@ -153,7 +187,11 @@ pub fn presence(paused: bool, sessions: &[SessionInfo], now: Instant) -> Presenc
         })
         .collect();
     if live.is_empty() {
-        return Presence::Idle;
+        return if paused {
+            Presence::Paused
+        } else {
+            Presence::Idle
+        };
     }
     live.sort_by(|a, b| a.0.text.cmp(&b.0.text));
     let longest = live
@@ -161,9 +199,11 @@ pub fn presence(paused: bool, sessions: &[SessionInfo], now: Instant) -> Presenc
         .map(|(_, elapsed)| *elapsed)
         .max()
         .unwrap_or_default();
-    Presence::Live {
-        viewers: live.into_iter().map(|(name, _)| name).collect(),
-        longest,
+    let viewers = live.into_iter().map(|(name, _)| name).collect();
+    if paused {
+        Presence::PausedLive { viewers, longest }
+    } else {
+        Presence::Live { viewers, longest }
     }
 }
 
@@ -226,18 +266,51 @@ fn joined(locale: Locale, viewers: &[PersonName]) -> String {
     locale.and_list(&names)
 }
 
-/// The menu's first line, unescaped: «Готов к подключению», «Нет связи», «Вера управляет · 12 мин»,
-/// «На паузе».
+/// The menu's first line, unescaped: «Готов к подключению», «Нет связи», «Подключение недоступно»,
+/// «Вера управляет · 12 мин», «На паузе», «На паузе · Вера управляет · 12 мин».
 pub fn status_line(locale: Locale, presence: &Presence) -> String {
     match presence {
         Presence::Paused => NativeText::TrayStatusPaused.t(locale).to_string(),
         Presence::Idle => NativeText::TrayStatusIdle.t(locale).to_string(),
         Presence::Offline => NativeText::TrayStatusOffline.t(locale).to_string(),
-        Presence::Live { viewers, longest } => format!(
-            "{}{SEPARATOR}{}",
-            who(locale, &joined(locale, viewers), viewers.len()),
-            duration_text(locale, *longest)
+        Presence::Unavailable => NativeText::TrayStatusUnavailable.t(locale).to_string(),
+        Presence::Live { viewers, longest } => control_line(
+            locale,
+            false,
+            &joined(locale, viewers),
+            viewers.len(),
+            *longest,
         ),
+        Presence::PausedLive { viewers, longest } => control_line(
+            locale,
+            true,
+            &joined(locale, viewers),
+            viewers.len(),
+            *longest,
+        ),
+    }
+}
+
+/// Who is in control and for how long, after «На паузе» when `paused`.
+fn control_line(
+    locale: Locale,
+    paused: bool,
+    names: &str,
+    count: usize,
+    longest: Duration,
+) -> String {
+    let line = format!(
+        "{}{SEPARATOR}{}",
+        who(locale, names, count),
+        duration_text(locale, longest)
+    );
+    if paused {
+        format!(
+            "{}{SEPARATOR}{line}",
+            NativeText::TrayStatusPaused.t(locale)
+        )
+    } else {
+        line
     }
 }
 
@@ -249,22 +322,19 @@ pub fn tooltip(locale: Locale, presence: &Presence) -> String {
     if utf16_len(&full) <= TOOLTIP_MAX_UTF16 {
         return full;
     }
-    if let Presence::Live { viewers, longest } = presence {
+    if let Some((viewers, longest)) = presence.in_control() {
         let names = joined(locale, viewers);
-        let without_names = format!(
-            "{product}{TOOLTIP_DASH}{}{SEPARATOR}{}",
-            who(locale, "", viewers.len()),
-            duration_text(locale, *longest)
-        );
+        let with = |names: &str| {
+            format!(
+                "{product}{TOOLTIP_DASH}{}",
+                control_line(locale, presence.paused(), names, viewers.len(), longest)
+            )
+        };
+        let without_names = with("");
         let budget = TOOLTIP_MAX_UTF16.saturating_sub(utf16_len(&without_names));
         // Room for at least a letter and the ellipsis; otherwise the whole text is cut below.
         if budget >= 2 {
-            let names = fit_utf16(&names, budget);
-            return format!(
-                "{product}{TOOLTIP_DASH}{}{SEPARATOR}{}",
-                who(locale, &names, viewers.len()),
-                duration_text(locale, *longest)
-            );
+            return with(&fit_utf16(&names, budget));
         }
     }
     fit_utf16(&full, TOOLTIP_MAX_UTF16)
@@ -307,7 +377,8 @@ pub struct TrayStatus {
     /// The first menu item's text, escaped for a Windows menu.
     pub menu_text: String,
     pub tooltip: String,
-    /// The live icon set (someone is in control) rather than the idle one.
+    /// Someone is in control, on a paused PC too: the live icon set rather than the idle one, and
+    /// «Прервать сеанс» in the menu.
     pub live: bool,
     /// The PC is paused: «Возобновить» stands where «Приостановить доступ» does.
     pub paused: bool,
@@ -318,8 +389,8 @@ impl TrayStatus {
         TrayStatus {
             menu_text: escape_menu_text(&status_line(locale, presence)),
             tooltip: tooltip(locale, presence),
-            live: matches!(presence, Presence::Live { .. }),
-            paused: matches!(presence, Presence::Paused),
+            live: presence.in_control().is_some(),
+            paused: presence.paused(),
         }
     }
 }
@@ -327,10 +398,9 @@ impl TrayStatus {
 /// The window's timer: how long someone has been in control, in the window's language; `None`
 /// when nobody is.
 pub fn live_for(locale: Locale, presence: &Presence) -> Option<String> {
-    match presence {
-        Presence::Live { longest, .. } => Some(duration_text(locale, *longest)),
-        _ => None,
-    }
+    presence
+        .in_control()
+        .map(|(_, longest)| duration_text(locale, longest))
 }
 
 /// How long the link to the server has to stay down, without a break, before the tray and the
@@ -543,6 +613,9 @@ mod tests {
             first_name: Some(first_name.into()),
             connected: connected_for.is_some(),
             connected_at: connected_for.map(|s| now - Duration::from_secs(s)),
+            owner_device: false,
+            device: None,
+            on_pause: false,
         }
     }
 
@@ -594,12 +667,46 @@ mod tests {
         assert_eq!(presence(false, &up, now), live(&["Вера"], 12 * 60 + 5));
     }
 
+    fn paused_live(names: &[&str], secs: u64) -> Presence {
+        match live(names, secs) {
+            Presence::Live { viewers, longest } => Presence::PausedLive { viewers, longest },
+            other => other,
+        }
+    }
+
+    /// A paused PC still says who is in control: the owner's own device may be let in.
     #[test]
-    fn the_pause_outranks_everything() {
+    fn a_paused_pc_says_who_is_in_control() {
         let now = later();
-        let up = [session("s1", "Вера", Some(60), now)];
-        assert_eq!(presence(true, &up, now), Presence::Paused);
         assert_eq!(presence(true, &[], now), Presence::Paused);
+        let connecting = [session("s1", "Вера", None, now)];
+        assert_eq!(presence(true, &connecting, now), Presence::Paused);
+        let up = [session("s1", "Вера", Some(12 * 60), now)];
+        let p = presence(true, &up, now);
+        assert_eq!(p, paused_live(&["Вера"], 12 * 60));
+        assert_eq!(
+            status_line(Locale::Ru, &p).replace(NBSP, " "),
+            "На паузе · Вера управляет · 12 мин"
+        );
+        assert_eq!(
+            tooltip(Locale::En, &p).replace(NBSP, " "),
+            "AFKLink — Paused · Вера is in control · 12 min"
+        );
+        let status = TrayStatus::new(Locale::Ru, &p);
+        assert!(
+            status.live && status.paused,
+            "«Прервать сеанс» and «Возобновить» are both in the menu"
+        );
+        assert_eq!(
+            live_for(Locale::Ru, &p),
+            Some(duration_text(Locale::Ru, Duration::from_secs(12 * 60)))
+        );
+        assert_eq!((p.kind(), p.minutes()), ("paused_live", 12));
+        assert_eq!(p.name_sources(), vec!["first_name"]);
+        // Only the minute turning keeps the people; the pause set or lifted does not.
+        assert!(p.same_people(&paused_live(&["Вера"], 13 * 60)));
+        assert!(!p.same_people(&live(&["Вера"], 12 * 60)));
+        assert!(!p.same_people(&Presence::Paused));
     }
 
     #[test]
@@ -694,6 +801,15 @@ mod tests {
             "{tip}"
         );
         assert!(tip.contains('…'), "{tip}");
+
+        // Paused as well: the pause and the duration survive, the names give way.
+        let tip = tooltip(Locale::Ru, &paused_live(&refs, 12 * 60));
+        assert!(utf16_len(&tip) <= TOOLTIP_MAX_UTF16, "{tip}");
+        assert!(tip.starts_with("AFKLink — На паузе · 0"), "{tip}");
+        assert!(
+            tip.replace(NBSP, " ").ends_with("управляют · 12 мин"),
+            "{tip}"
+        );
 
         // Characters outside the BMP count double and are never split.
         let emoji = "😀".repeat(40);
@@ -799,7 +915,7 @@ mod tests {
         assert!(up.connected && !up.offline && up.down_for.is_none());
         assert_eq!(up.kind(), "up");
         for link in settling.iter().chain([&up]) {
-            assert_eq!(Presence::Idle.with_link(link), Presence::Idle);
+            assert_eq!(Presence::Idle.with_link(link, false), Presence::Idle);
         }
     }
 
@@ -814,10 +930,10 @@ mod tests {
         let down = watch.observe(false, false, t0 + ms(3000), "tray");
         assert!(down.offline);
         assert_eq!(down.kind(), "down");
-        assert_eq!(Presence::Idle.with_link(&down), Presence::Offline);
+        assert_eq!(Presence::Idle.with_link(&down, false), Presence::Offline);
         // And back the moment the link is.
         let up = watch.observe(true, false, t0 + ms(9000), "tray");
-        assert_eq!(Presence::Idle.with_link(&up), Presence::Idle);
+        assert_eq!(Presence::Idle.with_link(&up, false), Presence::Idle);
     }
 
     /// A reconnect — the first retry after 1 s plus the handshake — is never shown; a drop that
@@ -872,21 +988,47 @@ mod tests {
         assert!(down.offline);
         let up = [session("s1", "Вера", Some(5 * 60), now)];
         assert_eq!(
-            presence(false, &up, now).with_link(&down),
+            presence(false, &up, now).with_link(&down, false),
             live(&["Вера"], 5 * 60)
         );
-        assert_eq!(presence(true, &up, now).with_link(&down), Presence::Paused);
-        assert_eq!(presence(true, &[], now).with_link(&down), Presence::Paused);
         assert_eq!(
-            presence(false, &[], now).with_link(&down),
+            presence(true, &up, now).with_link(&down, false),
+            paused_live(&["Вера"], 5 * 60)
+        );
+        assert_eq!(
+            presence(true, &[], now).with_link(&down, false),
+            Presence::Paused
+        );
+        assert_eq!(
+            presence(false, &[], now).with_link(&down, false),
             Presence::Offline
         );
         // A session still connecting is nobody in control here, as everywhere in the tray.
         let connecting = [session("s1", "Вера", None, now)];
         assert_eq!(
-            presence(false, &connecting, now).with_link(&down),
+            presence(false, &connecting, now).with_link(&down, false),
             Presence::Offline
         );
+    }
+
+    /// «Подключение недоступно» stands only where «Готов к подключению» would, as in the window: the
+    /// link, the pause and someone in control outrank a list that lets nobody in.
+    #[test]
+    fn a_shut_list_is_said_only_when_nothing_outranks_it() {
+        let now = later();
+        let mut watch = LinkWatch::new(now - ms(60_000));
+        let down = watch.observe(false, false, now, "tray");
+        let up = watch.observe(true, false, now, "tray");
+        let shut = Presence::Idle.with_link(&up, true);
+        assert_eq!(shut, Presence::Unavailable);
+        assert_eq!(status_line(Locale::Ru, &shut), "Подключение недоступно");
+        let tray = TrayStatus::new(Locale::En, &shut);
+        assert_eq!(tray.tooltip, "AFKLink — Connection unavailable");
+        assert!(!tray.live && !tray.paused);
+        assert_eq!(Presence::Idle.with_link(&down, true), Presence::Offline);
+        assert_eq!(Presence::Paused.with_link(&up, true), Presence::Paused);
+        let live = live(&["Вера"], 5 * 60);
+        assert_eq!(live.clone().with_link(&up, true), live);
     }
 
     /// The tray and the window read one watch: a drop the window saw first is dated for the tray

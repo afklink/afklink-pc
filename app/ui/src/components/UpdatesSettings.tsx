@@ -52,6 +52,7 @@ const ACTIONS: Record<
 const PLAIN: Partial<Record<UpdateState, TranslationKey>> = {
   checking: "app.updateChecking",
   after_session: "app.updateAfterSession",
+  after_pause: "app.updateAfterPause",
   later: "app.updateLater",
   installing: "app.updateInstalling",
   check_failed: "app.updateCheckFailed",
@@ -72,7 +73,12 @@ interface Line {
  * The status line under «Версия», or null when there is nothing to say yet (the very first start,
  * before the first check, which comes within seconds): the line is then gone, not an empty gap.
  */
-function statusLine(t: Translator, locale: Locale, s: UpdateStatusDto, now: number): Line | null {
+export function statusLine(
+  t: Translator,
+  locale: Locale,
+  s: UpdateStatusDto,
+  now: number,
+): Line | null {
   const plain = (text: string): Line => ({ text, muted: null, spoken: text });
   if (s.unavailable === "dev") return plain(t("app.updateDevBuild"));
   if (s.unavailable === "off") return plain(t("app.updateUnavailable"));

@@ -19,6 +19,8 @@
 //!   stays closed, black, and nothing is opened.
 //! - `launch_exe`, `launch_learned` — the launch exe the owner chose and the one learned from the
 //!   game's parent process, as the single-game keys had them.
+//! - `offer_launch` — the main view offers this game's «Если окно закрыто» once: set when the owner
+//!   chooses the game, gone for good at the first answer ([`Config::settle_launch_offer`]).
 //! - `windows` — the game's window places, `[{id, name?}]`, at least one.
 //!
 //! Caps, as the places contract's: [`GAMES_MAX`] games, [`GAME_WINDOWS_MAX`] window places in all.
@@ -55,11 +57,14 @@
 //! not know and entries past the caps are ignored (one info line) and gone on its next save. A game
 //! with no window place gets one.
 
+use std::sync::Mutex;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use super::Config;
 use crate::game::GameBinding;
+use crate::sync::lock;
 
 #[cfg(test)]
 mod tests;
@@ -224,9 +229,19 @@ pub struct GameEntry {
         deserialize_with = "lenient_launcher"
     )]
     launcher: Option<LauncherBinding>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    offer_launch: bool,
 }
 
 impl GameEntry {
+    /// A game the owner has just chosen: [`Self::fresh`], with the launch offered.
+    fn chosen(binding: GameBinding) -> Self {
+        Self {
+            offer_launch: true,
+            ..Self::fresh(binding, GameRule::None)
+        }
+    }
+
     /// A game just added: fresh ids, one window place, no name, no launch exe.
     fn fresh(binding: GameBinding, rule: GameRule) -> Self {
         Self {
@@ -238,6 +253,7 @@ impl GameEntry {
             launch_learned: None,
             windows: vec![GameWindowSlot::fresh()],
             launcher: None,
+            offer_launch: false,
         }
     }
 
@@ -285,9 +301,42 @@ impl GameEntry {
         self.launch_learned.as_deref()
     }
 
+    /// The owner chose this game and has not answered whether to launch it.
+    pub fn offers_launch(&self) -> bool {
+        self.offer_launch
+    }
+
     pub fn windows(&self) -> &[GameWindowSlot] {
         &self.windows
     }
+}
+
+/// The mark a session left on the game it was on ([`Config::game_mark`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameMark {
+    /// The game's id in the list.
+    pub game: String,
+    pub kind: GameMarkKind,
+    /// When the session ended, Unix ms: a process of the game started later takes the mark off.
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameMarkKind {
+    /// Closed, with the rule `none`.
+    Closed,
+    /// The PC gave up launching it, or opening its launcher.
+    Failed,
+}
+
+/// A game's rule with what choosing another takes off: its offer and its mark
+/// ([`Config::rule_before`]).
+#[derive(Debug, Clone)]
+pub struct RuleBefore {
+    rule: GameRule,
+    offered: bool,
+    mark: Option<GameMark>,
 }
 
 /// The list as this build can use it.
@@ -504,6 +553,7 @@ const ENTRY_KEYS: &[&str] = &[
     "launch_learned",
     "windows",
     "launcher",
+    "offer_launch",
 ];
 const SLOT_KEYS: &[&str] = &["id", "name"];
 
@@ -609,6 +659,35 @@ pub fn new_id() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// Make `change` of what the main view's line about a game goes by — the mark, a game's offer — and
+/// save it when it changed anything (`why`: what for). Holds the config's lock across the file's
+/// write, as every save does: never on the async runtime, and with no other lock held.
+pub fn change_game_line(
+    config: &Mutex<Config>,
+    why: &str,
+    change: impl FnOnce(&mut Config) -> bool,
+) -> bool {
+    let mut c = lock(config);
+    let was = c.game_mark.as_ref().map(|m| m.kind);
+    let changed = change(&mut c);
+    tracing::debug!(
+        changed,
+        from = ?was,
+        to = ?c.game_mark.as_ref().map(|m| m.kind),
+        why,
+        "config: the main view's line about a game: its mark"
+    );
+    if changed {
+        if let Err(e) = c.save() {
+            tracing::warn!(
+                "the main view's line about a game not saved to config.json: {e:#}; in force until \
+                 exit"
+            );
+        }
+    }
+    changed
+}
+
 impl Config {
     /// The single-game keys written from game 1 (see the module's «The mirror»).
     fn mirror(&mut self) {
@@ -708,7 +787,7 @@ impl Config {
                 }
             },
             (true, Some(binding)) => {
-                games.push(GameEntry::fresh(binding, GameRule::None));
+                games.push(GameEntry::chosen(binding));
                 tracing::debug!("config: game 1 added with fresh ids, rule none");
                 changed = true;
             }
@@ -800,7 +879,7 @@ impl Config {
         if games.iter().map(|g| g.windows.len()).sum::<usize>() >= GAME_WINDOWS_MAX {
             return Err(Refused::Other("the games hold the most windows they may"));
         }
-        let game = GameEntry::fresh(binding, GameRule::None);
+        let game = GameEntry::chosen(binding);
         let id = game.id.clone();
         games.push(game);
         tracing::debug!(
@@ -852,6 +931,11 @@ impl Config {
             }
             GameEdit::Rule(rule) => {
                 games[at].rule = rule.as_str().to_string();
+                games[at].offer_launch = false;
+                if self.game_mark.as_ref().is_some_and(|m| m.game == game) {
+                    tracing::debug!("config: the game's mark is gone: its rule changed");
+                    self.game_mark = None;
+                }
                 true
             }
             GameEdit::LaunchExe(exe) => replace(&mut games[at].launch_exe, exe),
@@ -903,6 +987,69 @@ impl Config {
             self.mirror();
         }
         Ok(changed)
+    }
+
+    /// The mark the last sessions left ([`GameMark`]).
+    pub fn game_mark(&self) -> Option<&GameMark> {
+        self.game_mark.as_ref()
+    }
+
+    /// The rule of the game with id `game` as it is now, for [`Self::undo_rule`].
+    pub fn rule_before(&self, game: &str) -> Option<RuleBefore> {
+        let (_, g) = self.game_by_id(game)?;
+        Some(RuleBefore {
+            rule: g.rule(),
+            offered: g.offer_launch,
+            mark: self.game_mark.clone().filter(|m| m.game == game),
+        })
+    }
+
+    /// A change of the rule of the game with id `game` did not happen: the rule `before` it, the
+    /// offer and the mark back — but not over a mark written since.
+    pub fn undo_rule(&mut self, game: &str, before: RuleBefore) -> Result<(), Refused> {
+        let since = self.game_mark.clone();
+        self.edit_game(game, GameEdit::Rule(before.rule))?;
+        if let GameList::Read(games) = &mut self.games.list {
+            for g in games.iter_mut().filter(|g| g.id == game) {
+                g.offer_launch = before.offered;
+            }
+        }
+        self.game_mark = since.or(before.mark);
+        Ok(())
+    }
+
+    /// Mark the listed game with id `game`, in place of any mark before — closed only under the
+    /// rule `none`, whether or not another rule can be carried out. True when that changed it.
+    pub fn mark_game(&mut self, game: &str, kind: GameMarkKind, at: u64) -> bool {
+        let Some((_, listed)) = self.game_by_id(game) else {
+            return false;
+        };
+        if kind == GameMarkKind::Closed && listed.rule() != GameRule::None {
+            return false;
+        }
+        let mark = GameMark {
+            game: game.to_string(),
+            kind,
+            at,
+        };
+        replace(&mut self.game_mark, Some(mark))
+    }
+
+    /// Take the mark off the game with id `game`. True when it had one.
+    pub fn clear_game_mark(&mut self, game: &str) -> bool {
+        self.game_mark.take_if(|m| m.game == game).is_some()
+    }
+
+    /// The owner answered the offer to launch the game with id `game`: never offered again. True
+    /// when it was offered.
+    pub fn settle_launch_offer(&mut self, game: &str) -> bool {
+        let GameList::Read(games) = &mut self.games.list else {
+            return false;
+        };
+        games
+            .iter_mut()
+            .find(|g| g.id == game)
+            .is_some_and(|g| std::mem::take(&mut g.offer_launch))
     }
 
     /// Pick the launcher window of the game with id `game` for the rule `launcher`, or forget it
@@ -985,6 +1132,7 @@ fn rebind(games: &mut [GameEntry], at: usize, binding: GameBinding) -> Result<bo
         if game.rule() == GameRule::Launcher {
             game.rule = GameRule::None.as_str().to_string();
         }
+        game.offer_launch = game.rule() == GameRule::None;
     }
     if !(game.binding.exe_matches(&binding.exe_path)
         && game.binding.class_matches(&binding.window_class))

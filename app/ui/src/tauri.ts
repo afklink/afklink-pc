@@ -129,6 +129,10 @@ export interface SessionDto {
   display_name: string;
   /** False while ICE is still negotiating: requested, not yet watching. */
   connected: boolean;
+  /** Signed by a confirmed owner key of this PC's list: the owner's own device. */
+  owner_device: boolean;
+  /** The device whose key signed the session; null for an unsigned one. */
+  device: TrustedDeviceRefDto | null;
 }
 
 export interface PendingPairDto {
@@ -188,7 +192,7 @@ export interface PendingPairDto {
    */
   will_be_unconfirmed?: boolean;
   /**
-   * When this request's key was removed at this PC (its removed record of origin `pc`), unix ms
+   * When this request's key was removed from this PC's list, at the PC or by the server, unix ms
    * (the core's `removed_here_at`): a fact, it gates nothing — «Удалено из доверенных: {when}»
    * under the title. Absent: no such removal of this key.
    */
@@ -272,13 +276,20 @@ export type PairLink = "live" | "lost" | "rechecking";
 /**
  * Why the agent is not reconnecting at its usual pace. `replaced`: another agent with this
  * device's identity is running, and nothing is retried until the owner asks. `outdated`: the
- * backend does not serve this build's protocol (`protocol_unsupported`) — only an update helps.
+ * backend does not serve this build's protocol (`protocol_unsupported`) — only an update helps, and
+ * the window offers the way to it.
  * `blocked`: an admin blocked this PC (`device_blocked`, the invite-only beta) — no press here can
  * help, so nothing is offered; the agent still tries every 15 minutes, and a lifted block brings the
  * PC back by itself. `fatal`: the backend refused this agent with another fatal code, and it retries
  * every 15 minutes. The code itself is in the log only.
  */
 export type Refusal = "replaced" | "outdated" | "blocked" | "fatal";
+
+/**
+ * Why nobody could reach this PC at the last try, judged by the agent (`AgentState::way_hint`): what it
+ * sends goes into a VPN, or its network or antivirus is in the way.
+ */
+export type WayHint = "vpn" | "pc_network";
 
 /**
  * The pairing panel as the agent sees it (`afklink_core::pairing`). `redeemed`: someone entered the
@@ -291,7 +302,13 @@ export type PairingPanel = "closed" | "open" | "redeemed" | "paired";
 export type PairingOpenReason = "opened" | "retry";
 
 /** Why the window closes the pairing panel, for the agent's log. */
-export type PairingCloseReason = "closed" | "redeemed" | "paired" | "expired";
+export type PairingCloseReason =
+  | "closed"
+  | "redeemed"
+  | "paired"
+  | "expired"
+  /** The main window was closed to the tray (`onPairingWindowClosed`). */
+  | "window_closed";
 
 export interface StatusDto {
   connected: boolean;
@@ -306,13 +323,30 @@ export interface StatusDto {
   offline: boolean;
   /** Set while the backend refuses this agent; null otherwise. */
   refusal: Refusal | null;
-  /** After «Приостановить доступ»: new connections are refused until Resume or an app restart. */
+  /** Goes with the next session that connects or the next link to the server; null otherwise. */
+  way_hint?: WayHint | null;
+  /**
+   * After «Приостановить доступ»: new connections are refused until Resume — a restart or an update
+   * does not end it — but for the owner's devices the pause lets in, so `sessions` may not be empty.
+   */
   paused: boolean;
-  /** Six digits, or null when no pairing panel is open. */
+  /** The pause lets some of the owner's confirmed devices in; false while not paused. */
+  pause_open_to_owner: boolean;
+  /**
+   * The access reset (`afklink_core::AccessReset`): `busy` — going on, new sessions are refused;
+   * `failed` — nothing was sent; `half` — the trusted devices are gone, people are still bound.
+   */
+  access_reset?: "busy" | "failed" | "half" | null;
+  /** Six digits, or null: no pairing panel is open, no code yet, or it is withheld. */
   pairing_code: string | null;
+  /**
+   * A session other than the owner's from a confirmed device is live or pending: the code, its
+   * ceiling, link and QR are not in this answer, and an open panel shows a placeholder in their place.
+   */
+  code_withheld: boolean;
   /** The pairing panel as the agent sees it; see `PairingPanel`. */
   pairing_panel: PairingPanel;
-  /** The code's ceiling, Unix ms: the backend refuses it after this. Null without a code. */
+  /** The code's ceiling, Unix ms: the backend refuses it after this. Null without a code, and while it is withheld. */
   pairing_expires_at: number | null;
   /**
    * The pairing request waiting for the owner's answer. Only the request window near the tray draws
@@ -353,13 +387,16 @@ export interface StatusDto {
   device_id: string;
   /** Mirrors `Config.autostart`: launch at sign-in, explicit opt-in. */
   autostart: boolean;
+  /** «Затемнять монитор» and «Не давать ПК засыпать» (`Config.dark_screen`, `keep_awake`). */
+  dark_screen: boolean;
+  keep_awake: boolean;
   deep_link: string | null;
   /** A data: URI, so the QR needs no file and no remote origin. */
   qr_svg: string | null;
   /**
    * How long someone has been in control — «меньше минуты», «12 мин», «1 ч 05 мин» — finished text
    * from Rust in the language passed to `getStatus`, the same the tray's menu line and tooltip show
-   * (`tray_status.rs`). Null while nobody's video is up, and while the PC is paused.
+   * (`tray_status.rs`). Null while nobody's video is up.
    */
   live_for: string | null;
   /** The main view's card and the one-off autostart card, decided in Rust (`home.rs`). */
@@ -405,7 +442,8 @@ export type JournalKind =
  * The trusted devices' entries (device keys milestone 1): a new device in the list, a key restored
  * on the same device, a connection turned down for its key, the mode switched, a device removed
  * from trusted, a connection attempt from a person's device that is not in the list
- * (`other_device_attempt`: the person, no device). Milestone 1 writes `trusted_on`, `trusted_off`
+ * (`other_device_attempt`: the person, no device), the owner's device let in while the PC was paused
+ * (`paused_entry`: the person and the device). Milestone 1 writes `trusted_on`, `trusted_off`
  * and `device_untrusted`; the others come with admission. An older agent sends none.
  */
 export type TrustedJournalKind =
@@ -418,6 +456,7 @@ export type TrustedJournalKind =
   | "trusted_off"
   | "device_untrusted"
   | "other_device_attempt"
+  | "paused_entry"
   | PartyJournalKind;
 
 /**
@@ -490,18 +529,24 @@ export type AccessSource = "server" | "cache" | "new_device" | "unknown";
  */
 export type Zone = "loading" | "refused" | "steps" | "autostart" | "card";
 
+/**
+ * The one line under the game-only row (`home::GameNote`), decided in Rust: `update` — the game
+ * helper is on and outdated («Обновить»); `permission` — its setup is asked for («Разрешить»); then, with «Автозапуск» — `game`'s page — and a cross:
+ * `failed` — it did not start in a session, `closed` — it was closed in one and nothing launches it,
+ * `offer` — it was just chosen.
+ */
+export type GameNote =
+  | { kind: "update" | "permission" }
+  | { kind: "failed" | "closed" | "offer"; game: string };
+
 /** The main view's card (`home::HomeDto`). */
 export interface HomeDto {
   driver: DriverRow;
   game: GameRow;
   /** The bound game's name (whether the mode is on or off); null without a game. */
   game_name: string | null;
-  /**
-   * The game helper is on and outdated — another revision installed (`game_helper::update_due`,
-   * the same decision as `GameHelperDto.outdated` with the helper on and matching): a line under the
-   * game-only row with «Обновить» (`updateGameHelper`). False once it is updated.
-   */
-  game_helper_update: boolean;
+  /** The line under the game-only row, or null. */
+  game_note: GameNote | null;
   /**
    * «Только для гостей», as config.json has it: the mode applies to guests' sessions only. Not shown
    * on the main view (no mark there); Settings' switch opens in its place with it.
@@ -589,8 +634,7 @@ export const requestPairing = (reason: PairingOpenReason) =>
 /**
  * Close the pairing panel, invalidating the code now.
  *
- * Not merely cosmetic: a live code left on screen is also in the video stream of anyone already
- * connected, which is enough for a viewer to mint itself a second, independent binding.
+ * Not merely cosmetic: a code left live with nobody looking at it is an open way in.
  */
 export const cancelPairing = (reason: PairingCloseReason) =>
   invoke<void>("cancel_pairing", { reason });
@@ -653,11 +697,36 @@ export function onPairPrompt(handler: () => void): Promise<() => void> {
   return bridge.event.listen(PAIR_PROMPT_EVENT, () => handler());
 }
 
+/** `pairing_panel::CLOSED_EVENT`: the main window was closed to the tray. */
+const PAIRING_CLOSED_EVENT = "pairing-window-closed";
+
+/**
+ * Called when the main window is closed to the tray, which this page answers by closing an open
+ * pairing panel: it runs on while hidden, and nobody else closes it. Resolves to the unsubscribe
+ * function.
+ */
+export function onPairingWindowClosed(handler: () => void): Promise<() => void> {
+  const bridge = window.__TAURI__;
+  if (!bridge) return Promise.reject(new Error(`not running in Tauri: ${PAIRING_CLOSED_EVENT}`));
+  return bridge.event.listen(PAIRING_CLOSED_EVENT, () => handler());
+}
+
 /**
  * «Отвязать»: a guest's access goes at once; the owner's waits for the owner's confirmation in
  * Telegram (Rust decides by the roles it has), and the row shows the request.
  */
 export const unbind = (telegramUserId: number) => invoke<void>("unbind", { telegramUserId });
+
+/**
+ * The question before the access reset. `true` resolves once no session's input can reach this
+ * window: only then may the question be drawn; it rejects when it may not. `false`: the question is
+ * gone.
+ */
+export const accessResetQuestion = (open: boolean) =>
+  invoke<void>("access_reset_question", { open });
+
+/** «Сбросить» in that question, which it ends; how it goes is `StatusDto.access_reset`. */
+export const resetAccess = () => invoke<void>("reset_access");
 
 /* ── Trusted devices (device keys milestone 1) ─────────────────────────────────────────────────
  * The window's IPC (docs/design/viewer-device-keys.md §3.2,
@@ -698,6 +767,11 @@ export interface TrustedDeviceDto extends TrustedDeviceRefDto {
   source: TrustedSource;
   /** `party`: the party whose leader let it in (`TrustedPartyDto.party_id`). Absent elsewhere. */
   party_id?: string | null;
+  /**
+   * It came through a party the PC is in — its leader let it in, or a device that got in so did:
+   * «Убрать доступ» leaves it. Absent from an older agent.
+   */
+  through_party?: boolean;
   /** `endorsed` / `owner`: the device that signed it in, while it is still in the list. */
   by: TrustedDeviceRefDto | null;
   by_key_id: string | null;
@@ -791,8 +865,9 @@ export interface TrustedDto {
   /**
    * Where the owner's own device stands for the switch (§10.2), the agent's reading: `ready` — it
    * may go on; `needs_confirm` — the owner's devices here are all unconfirmed: «Подтвердить» one
-   * first; `needs_device` — none: add one at this PC first. Turning it off is never held. Absent
-   * from an older agent: as before, offered.
+   * first; `needs_device` — none: add one at this PC first; `needs_decision` — a confirmed one is
+   * here, and another of the owner's own (an attempt or an unconfirmed device) waits for an answer.
+   * Turning it off is never held. Absent from an older agent: as before, offered.
    */
   owner_device?: OwnerDevice;
   /**
@@ -851,6 +926,7 @@ export type TrustedError =
   | "added"
   | "key_other_person"
   | "no_owner_device"
+  | "own_device_undecided"
   | "role"
   | "refused";
 
@@ -870,12 +946,13 @@ const TRUSTED_ERRORS: readonly TrustedError[] = [
   "added",
   "key_other_person",
   "no_owner_device",
+  "own_device_undecided",
   "role",
   "refused",
 ];
 
 /** `TrustedDto.owner_device`. */
-export type OwnerDevice = "ready" | "needs_confirm" | "needs_device";
+export type OwnerDevice = "ready" | "needs_confirm" | "needs_device" | "needs_decision";
 
 /** A trusted command's rejection as its code; anything else (no bridge, a crash) is `refused`. */
 export function trustedError(e: unknown): TrustedError {
@@ -1033,6 +1110,8 @@ export const retryConnection = () => invoke<void>("retry_connection");
 
 /** Launch at sign-in. Explicit opt-in, OFF by default; applies immediately. */
 export const setAutostart = (enabled: boolean) => invoke<void>("set_autostart", { enabled });
+export const setDarkScreen = (enabled: boolean) => invoke<void>("set_dark_screen", { enabled });
+export const setKeepAwake = (enabled: boolean) => invoke<void>("set_keep_awake", { enabled });
 
 /**
  * The main view's one-off card «Запускать вместе с Windows?»: «Включить» (`true`) turns autostart on
@@ -1258,6 +1337,11 @@ export interface GameHelperDto {
 export interface GameOnlyDto {
   enabled: boolean;
   for_guests: boolean;
+  /**
+   * The accounts chosen to see the whole screen (list mode), whatever their role; absent: none. One
+   * with no access to this PC now is not shown or counted (`lib/whole-screen.ts`).
+   */
+  whole_screen_guests?: number[];
   game: GameDto | null;
   helper: GameHelperDto;
   /** `game_only::GameEntryDto`s; absent where places are not served. */
@@ -1311,7 +1395,10 @@ export type GameEdit =
 export const addGame = (exePath: string, windowClass: string) =>
   invoke<GameOnlyDto>("add_game", { exePath, windowClass });
 
-/** `game_only::edit_game`; rejects as `addGame`. */
+/**
+ * `game_only::edit_game`; rejects as `addGame`. A removal also with `remove_declined` (Windows'
+ * prompt not confirmed) or `remove_failed`: nothing changed.
+ */
 export const editGame = (game: string, edit: GameEdit) =>
   invoke<GameOnlyDto>("edit_game", { game, edit });
 
@@ -1332,6 +1419,23 @@ export interface GameWindowDto {
 }
 
 export const getGameOnly = () => invoke<GameOnlyDto>("get_game_only");
+
+/**
+ * The main view's line (`game`: the one it names) came on screen, its button was pressed, or its
+ * cross (`game_only::game_line`): Rust counts it, and a cross — or the offer's button — takes it away.
+ */
+export const gameLine = (
+  line: Exclude<GameNote["kind"], "update">,
+  act: "shown" | "pressed" | "dismissed",
+  game: string | null,
+) => invoke<void>("game_line", { line, act, game });
+
+/**
+ * More than one window of the game's launcher is open: the viewer gets black in its place
+ * (`game_only::launcher_has_many_windows`).
+ */
+export const launcherHasManyWindows = (game: string) =>
+  invoke<boolean>("launcher_has_many_windows", { game });
 
 /**
  * A game's rule for a closed window — «Если окно закрыто» on its page, or (no `game`: game 1) the
@@ -1389,7 +1493,15 @@ export const setGameOnly = (enabled: boolean, from: ChangeOrigin = "settings") =
 export const setGameOnlyForGuests = (enabled: boolean) =>
   invoke<GameOnlyDto>("set_game_only_for_guests", { enabled });
 
-/** The visible windows of other apps, sorted by app. */
+/**
+ * «Кто видит весь экран»: a person's switch, the owner's too (Rust sorts out his `for_guests`).
+ * Applies at once and is saved; answers with the state in force. Rejects when the person has no
+ * access any more.
+ */
+export const setWholeScreen = (telegramUserId: number, on: boolean) =>
+  invoke<GameOnlyDto>("set_whole_screen", { telegramUserId, on });
+
+/** The visible windows of other apps: the one used last first, minimized ones at the end. */
 export const listGameWindows = () => invoke<GameWindowDto[]>("list_game_windows");
 
 /**
@@ -1434,9 +1546,9 @@ export const getBuildInfo = () => invoke<BuildInfoDto>("get_build_info");
 /**
  * Settings → «Обновления», as the updater's loop sees it (`updater::UpdateStatusDto`). `idle`:
  * nothing checked yet in this run. `available`: a newer version waits for «Установить» (automatic
- * updates off). `after_session`: it is downloaded and waits for the session to end; `later`: for the
- * server, a pairing prompt or a driver operation — with nobody connected and nothing in the way it is
- * `installing` at once. `rolled_back`: it failed before (the previous version was put back) and is
+ * updates off). `after_session`: it is downloaded and waits for the session to end; `after_pause`: for
+ * «Возобновить»; `later`: for the server, a pairing prompt or a driver operation — with nobody
+ * connected and nothing in the way it is `installing` at once. `rolled_back`: it failed before (the previous version was put back) and is
  * not retried yet. Why, in each case, is in the app log.
  */
 export type UpdateState =
@@ -1446,6 +1558,7 @@ export type UpdateState =
   | "available"
   | "downloading"
   | "after_session"
+  | "after_pause"
   | "later"
   | "installing"
   | "check_failed"

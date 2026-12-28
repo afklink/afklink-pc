@@ -5,7 +5,7 @@
 //! session's first line and that it is over before the lines of whatever comes next. The
 //! [`crate::AgentEvent`]s cannot tell it that: they reach a subscriber through a channel, after the
 //! lines they are about, and `SessionStarted` comes only once the setup — the offer, the peer, the
-//! capture, some four hundred milliseconds of lines — is behind the session. These calls are made on
+//! encoder, some four hundred milliseconds of lines — is behind the session. These calls are made on
 //! the thread that takes the step, before or right after its own line.
 //!
 //! The agent is given one with [`crate::Agent::with_session_log`]; the CLI gives none, and nothing
@@ -15,7 +15,7 @@
 //!
 //! 1. [`SessionLog::opened`] — a `session_request` is accepted, just before its
 //!    `session_request … from user …` line. A request refused (unbound, paused) is never opened.
-//! 2. [`SessionLog::started`] — capture, encoder and peer are running (with
+//! 2. [`SessionLog::started`] — encoder and peer are running, the capture is starting (with
 //!    `AgentEvent::SessionStarted`).
 //! 3. [`SessionLog::ended`] — it is over: with every `AgentEvent::SessionEnded`, and when a request
 //!    that never became a session is dropped without one (the backend ended it before its offer, an
@@ -34,7 +34,7 @@
 pub trait SessionLog: Send + Sync {
     /// A session request was accepted; the session's lines start now.
     fn opened(&self, session_id: &str, telegram_user_id: i64);
-    /// The session's capture, encoder and peer are running.
+    /// The session's encoder and peer are running; its capture is starting.
     fn started(&self, session_id: &str);
     /// The session is over, with the reason the backend is told (or why its setup failed); its
     /// teardown lines follow.

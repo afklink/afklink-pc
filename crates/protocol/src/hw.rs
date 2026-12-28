@@ -4,11 +4,13 @@
 //! The agent sends a SHA-256 of what it could read of the PC — MachineGuid, the SMBIOS system UUID,
 //! the serial of the disk the system is on (`afklink_core::hw` reads and hashes them) — as base64url
 //! without padding, with how many of the three went in and whether the SMBIOS maker says a virtual
-//! machine. The server never keeps the hash as it comes: it stores an HMAC of it with a secret of its
-//! own, and logs neither. A fact, not a key: nothing is let in or refused by it.
+//! machine; and, beside it, a hash of each part read on its own ([`AgentHwPartHashes`]). The server
+//! never keeps a hash as it comes: it stores an HMAC of it with a secret of its own, and logs neither.
 //!
-//! The hash is never logged here either: [`AgentHw`]'s `Debug` prints its length only, so a hello
-//! that reaches a `{:?}` somewhere says nothing about the PC.
+//! What they are for: identifying the device. Nothing is let in by a hash.
+//!
+//! No hash is logged here either: `Debug` prints the whole one's length and nothing of the parts'
+//! own, so a hello that reaches a `{:?}` somewhere says nothing about the PC.
 
 use std::fmt;
 
@@ -45,10 +47,26 @@ pub struct AgentHw {
     pub vm: bool,
     /// How many of the [`AGENT_HW_PARTS`] went into `hash`: fewer is a weaker fingerprint.
     pub parts: u8,
+    /// Each part read, hashed on its own: a PC that changed one part is still known by the others.
+    /// Absent from an agent older than it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_hashes: Option<AgentHwPartHashes>,
+}
+
+/// A hash per part, in the form of [`AgentHw::hash`]; a part that could not be read is absent.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentHwPartHashes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_guid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smbios_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_serial: Option<String>,
 }
 
 impl AgentHw {
-    /// Every field against the contract's rules; the first that fails is named. A hello the server's
+    /// `hash` and `parts` against the contract's rules; the first that fails is named (`part_hashes`
+    /// come from the same encoder as `hash`). A hello the server's
     /// schema refuses would be refused on every attempt, so the agent sends no `hw` rather than one
     /// that fails this.
     pub fn check(&self) -> Result<(), InvalidField> {
@@ -62,6 +80,13 @@ impl AgentHw {
     }
 }
 
+/// Never a hash.
+impl fmt::Debug for AgentHwPartHashes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<hashes>")
+    }
+}
+
 /// The hash's length only: the hash is a fact about this PC and never goes into a log.
 impl fmt::Debug for AgentHw {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -69,6 +94,7 @@ impl fmt::Debug for AgentHw {
             .field("hash", &format_args!("<{} chars>", self.hash.len()))
             .field("vm", &self.vm)
             .field("parts", &self.parts)
+            .field("part_hashes", &self.part_hashes)
             .finish()
     }
 }
@@ -102,6 +128,7 @@ mod tests {
             hash: HASH.into(),
             vm: false,
             parts: 3,
+            part_hashes: None,
         };
         assert_eq!(ok.check(), Ok(()));
         for parts in [1, 2, 3] {
@@ -137,14 +164,47 @@ mod tests {
     }
 
     #[test]
-    fn debug_never_prints_the_hash() {
+    fn debug_never_prints_a_hash() {
         let hw = AgentHw {
             hash: HASH.into(),
             vm: true,
             parts: 2,
+            part_hashes: Some(AgentHwPartHashes {
+                machine_guid: Some(HASH.into()),
+                smbios_uuid: None,
+                disk_serial: Some(HASH.into()),
+            }),
         };
-        let shown = format!("{hw:?}");
-        assert!(!shown.contains(HASH), "{shown}");
-        assert_eq!(shown, "AgentHw { hash: <43 chars>, vm: true, parts: 2 }");
+        for shown in [format!("{hw:?}"), format!("{hw:#?}")] {
+            assert!(!shown.contains(HASH), "{shown}");
+        }
+        assert_eq!(
+            format!("{hw:?}"),
+            "AgentHw { hash: <43 chars>, vm: true, parts: 2, part_hashes: Some(<hashes>) }"
+        );
+    }
+
+    /// Absent parts are absent keys, never null; a hello of an older agent still parses.
+    #[test]
+    fn part_hashes_are_absent_when_there_are_none() {
+        let old = format!(r#"{{"hash":"{HASH}","vm":false,"parts":1}}"#);
+        let hw: AgentHw = serde_json::from_str(&old).expect("parses");
+        assert_eq!(hw.part_hashes, None);
+        assert_eq!(serde_json::to_string(&hw).expect("serialises"), old);
+        let one = AgentHw {
+            part_hashes: Some(AgentHwPartHashes {
+                smbios_uuid: Some(HASH.into()),
+                ..AgentHwPartHashes::default()
+            }),
+            ..hw
+        };
+        let text = serde_json::to_string(&one).expect("serialises");
+        assert_eq!(
+            text,
+            format!(
+                r#"{{"hash":"{HASH}","vm":false,"parts":1,"part_hashes":{{"smbios_uuid":"{HASH}"}}}}"#
+            )
+        );
+        assert_eq!(serde_json::from_str::<AgentHw>(&text).expect("parses"), one);
     }
 }

@@ -248,8 +248,12 @@ pub mod ended_detail {
     pub const VIEWER: &str = "viewer";
     /// str0m closed the peer by itself: ICE, DTLS, SDP — no goodbye from the viewer.
     pub const RTC: &str = "rtc";
-    /// Both, in the contract's order.
-    pub const PEER_CLOSED: [&str; 2] = [VIEWER, RTC];
+    /// The agent ended it: nobody can reach this PC, and what it sends goes into a tunnel.
+    pub const VPN: &str = "vpn";
+    /// The same with no tunnel: its network, a firewall or an antivirus.
+    pub const PC_NETWORK: &str = "pc_network";
+    /// All, in the contract's order.
+    pub const PEER_CLOSED: [&str; 4] = [VIEWER, RTC, VPN, PC_NETWORK];
 }
 
 /// How far the end's peer got when the session ended (`PEER_STAGES`).
@@ -469,6 +473,29 @@ pub struct InputCounts {
     pub text: u64,
 }
 
+/// The PC's layout following what the viewer types as keys (`layoutFollowCountsSchema`): counts only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutFollowCounts {
+    pub by_request: u64,
+    pub by_hotkey: u64,
+    pub no_layout: u64,
+    pub not_switched: u64,
+    pub dropped: u64,
+}
+
+impl LayoutFollowCounts {
+    /// What was counted since `start`.
+    pub fn since(self, start: Self) -> Self {
+        Self {
+            by_request: self.by_request.saturating_sub(start.by_request),
+            by_hotkey: self.by_hotkey.saturating_sub(start.by_hotkey),
+            no_layout: self.no_layout.saturating_sub(start.no_layout),
+            not_switched: self.not_switched.saturating_sub(start.not_switched),
+            dropped: self.dropped.saturating_sub(start.dropped),
+        }
+    }
+}
+
 /// How input was applied (`INPUT_PATHS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -555,6 +582,9 @@ pub struct AgentSessionSummary {
     pub input_path: Option<InputPath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_blocked_n: Option<u64>,
+    /// Absent when nothing was typed as keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_follow: Option<LayoutFollowCounts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_mode: Option<CaptureMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -565,6 +595,10 @@ pub struct AgentSessionSummary {
     pub bytes_socket: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes_relay: Option<u64>,
+    /// How the PC reached its own relay (`session_request.pc_relay`), when the session's picture went
+    /// by it; absent when it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pc_relay: Option<PcRelayWay>,
     /// The quality profile the session ran on, `"<id>.v<v>"`; at most 48 characters on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_profile: Option<String>,
@@ -587,6 +621,25 @@ pub struct AgentSessionSummary {
     /// The PC's mode (`KEY_MODES`): an enum on the wire, the server knowing every mode first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_mode: Option<crate::viewer_keys::KeyMode>,
+    /// The PC's display was off when the viewer connected; absent while Windows had not said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_off_at_connect: Option<bool>,
+    /// Milliseconds from that connection until the display came on, at most [`SESSION_MS_MAX`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_wake_ms: Option<u64>,
+    /// Seconds with the monitor blacked out («Затемнять монитор»); absent when it never was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark_s: Option<f64>,
+}
+
+/// How the PC reached its own relay: the words of [`RELAY_TRANSPORTS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PcRelayWay {
+    /// The contract's word; this agent has no such way and never says it.
+    Udp,
+    Tcp,
+    Tls,
 }
 
 /// Where a session's quality profile came from (`QUALITY_PROFILE_SOURCES`): the server's
@@ -636,6 +689,12 @@ impl AgentSessionSummary {
         if self.freeze_s.is_some_and(|v| !seconds(v)) {
             return err("summary.freeze_s");
         }
+        if self.dark_s.is_some_and(|v| !seconds(v)) {
+            return err("summary.dark_s");
+        }
+        if self.display_wake_ms.is_some_and(|v| v > SESSION_MS_MAX) {
+            return err("summary.display_wake_ms");
+        }
         if let Some(episodes) = &self.episodes {
             if episodes.len() > SUMMARY_EPISODES_MAX {
                 return err("summary.episodes");
@@ -671,6 +730,20 @@ impl AgentSessionSummary {
                 .any(|&n| n > COUNT_MAX)
             {
                 return err("summary.input");
+            }
+        }
+        if let Some(l) = self.layout_follow {
+            if [
+                l.by_request,
+                l.by_hotkey,
+                l.no_layout,
+                l.not_switched,
+                l.dropped,
+            ]
+            .iter()
+            .any(|&n| n > COUNT_MAX)
+            {
+                return err("summary.layout_follow");
             }
         }
         if self
@@ -765,17 +838,32 @@ pub enum AgentEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         game_only: Option<bool>,
     },
+    /// The PC was paused, or its pause lifted, on this PC: only a real change. `paused`: the state
+    /// after it. Only to a server whose `agent_ready` said `pause_state`.
+    PauseChanged { paused: bool, source: PauseSource },
+    /// The window's pairing panel — the code and its QR — closed: one per opening, however it
+    /// closed. Never the code itself.
+    PairingPanelClosed {
+        end: PairingPanelEnd,
+        code: PairingPanelCode,
+    },
+    /// The main view's line about a game was shown, pressed or dismissed. Never which game. Only to
+    /// a server whose `agent_ready` said `game_line`.
+    GameLine { line: GameLine, act: GameLineAct },
 }
 
 impl AgentEventKind {
     /// Every kind's wire word, in the contract's order (`AGENT_EVENT_KINDS`).
-    pub const KINDS: [&'static str; 6] = [
+    pub const KINDS: [&'static str; 9] = [
         "agent_started",
         "agent_crashed",
         "update_finished",
         "driver_install_finished",
         "pc_setting_changed",
         "secure_desktop_ended",
+        "pause_changed",
+        "pairing_panel_closed",
+        "game_line",
     ];
 
     /// This event's wire word (`kind`).
@@ -787,6 +875,9 @@ impl AgentEventKind {
             Self::DriverInstallFinished { .. } => "driver_install_finished",
             Self::PcSettingChanged { .. } => "pc_setting_changed",
             Self::SecureDesktopEnded { .. } => "secure_desktop_ended",
+            Self::PauseChanged { .. } => "pause_changed",
+            Self::PairingPanelClosed { .. } => "pairing_panel_closed",
+            Self::GameLine { .. } => "game_line",
         }
     }
 }
@@ -887,8 +978,74 @@ impl AgentEvent {
                     return err("session_id");
                 }
             }
+            // Closed vocabularies: nothing to check.
+            AgentEventKind::PauseChanged { .. }
+            | AgentEventKind::PairingPanelClosed { .. }
+            | AgentEventKind::GameLine { .. } => {}
         }
         Ok(())
+    }
+}
+
+/// What closed the window's pairing panel (`PAIRING_PANEL_ENDS`, `pairing_panel_closed.end`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingPanelEnd {
+    /// Someone entered the code.
+    Redeemed,
+    /// The PC was paired.
+    Paired,
+    /// The code reached its ceiling.
+    Expired,
+    /// The panel's own close.
+    Closed,
+    /// The main window was closed to the tray.
+    WindowClosed,
+}
+
+impl PairingPanelEnd {
+    /// Every end, in the contract's order.
+    pub const ALL: [Self; 5] = [
+        Self::Redeemed,
+        Self::Paired,
+        Self::Expired,
+        Self::Closed,
+        Self::WindowClosed,
+    ];
+
+    /// The wire word.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Redeemed => "redeemed",
+            Self::Paired => "paired",
+            Self::Expired => "expired",
+            Self::Closed => "closed",
+            Self::WindowClosed => "window_closed",
+        }
+    }
+}
+
+/// Whether the panel withheld the code during the opening (`PAIRING_PANEL_CODES`,
+/// `pairing_panel_closed.code`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingPanelCode {
+    /// Never.
+    Visible,
+    /// A placeholder stood in its place for at least part of it.
+    Withheld,
+}
+
+impl PairingPanelCode {
+    /// Both, in the contract's order.
+    pub const ALL: [Self; 2] = [Self::Visible, Self::Withheld];
+
+    /// The wire word.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Visible => "visible",
+            Self::Withheld => "withheld",
+        }
     }
 }
 
@@ -941,6 +1098,84 @@ impl UpdateOutcome {
     }
 }
 
+/// Where on the PC the pause was set or lifted (`PAUSE_SOURCES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseSource {
+    Window,
+    Tray,
+    Hotkey,
+    Cli,
+}
+
+impl PauseSource {
+    /// Every source, in the contract's order.
+    pub const ALL: [Self; 4] = [Self::Window, Self::Tray, Self::Hotkey, Self::Cli];
+
+    /// The wire word.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::Tray => "tray",
+            Self::Hotkey => "hotkey",
+            Self::Cli => "cli",
+        }
+    }
+}
+
+/// The main view's lines about a game that are counted (`GAME_LINES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameLine {
+    /// «В сеансе игра была закрыта».
+    Closed,
+    /// «Игра не запускается».
+    Failed,
+    /// The offer to launch a game just chosen.
+    Offer,
+    /// «Автозапуск игры: нужно разрешение».
+    Permission,
+}
+
+impl GameLine {
+    /// Every line, in the contract's order.
+    pub const ALL: [Self; 4] = [Self::Closed, Self::Failed, Self::Offer, Self::Permission];
+
+    /// The wire word.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Failed => "failed",
+            Self::Offer => "offer",
+            Self::Permission => "permission",
+        }
+    }
+}
+
+/// What became of a [`GameLine`] (`GAME_LINE_ACTS`): it appeared, its button was pressed, its cross
+/// was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameLineAct {
+    Shown,
+    Pressed,
+    Dismissed,
+}
+
+impl GameLineAct {
+    /// Every act, in the contract's order.
+    pub const ALL: [Self; 3] = [Self::Shown, Self::Pressed, Self::Dismissed];
+
+    /// The wire word.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shown => "shown",
+            Self::Pressed => "pressed",
+            Self::Dismissed => "dismissed",
+        }
+    }
+}
+
 /// How the driver's installer ended (`DRIVER_INSTALL_OUTCOMES`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -970,24 +1205,33 @@ impl DriverInstallOutcome {
 pub enum PcSettingKey {
     GameOnly,
     GameOnlyForGuests,
+    /// Whether the owner's list of who sees the whole screen has someone (a boolean).
+    WholeScreenGuests,
     GameHelper,
     /// Whether some game of the owner's list has the rule «Открывать лаунчер» (a boolean).
     GameLauncher,
     Autostart,
     AutoUpdate,
     LogLevel,
+    /// «Затемнять монитор».
+    DarkScreen,
+    /// «Не давать ПК засыпать».
+    KeepAwake,
 }
 
 impl PcSettingKey {
     /// Every key, in the contract's order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::GameOnly,
         Self::GameOnlyForGuests,
+        Self::WholeScreenGuests,
         Self::GameHelper,
         Self::GameLauncher,
         Self::Autostart,
         Self::AutoUpdate,
         Self::LogLevel,
+        Self::DarkScreen,
+        Self::KeepAwake,
     ];
 
     /// The wire word.
@@ -995,11 +1239,14 @@ impl PcSettingKey {
         match self {
             Self::GameOnly => "game_only",
             Self::GameOnlyForGuests => "game_only_for_guests",
+            Self::WholeScreenGuests => "whole_screen_guests",
             Self::GameHelper => "game_helper",
             Self::GameLauncher => "game_launcher",
             Self::Autostart => "autostart",
             Self::AutoUpdate => "auto_update",
             Self::LogLevel => "log_level",
+            Self::DarkScreen => "dark_screen",
+            Self::KeepAwake => "keep_awake",
         }
     }
 }

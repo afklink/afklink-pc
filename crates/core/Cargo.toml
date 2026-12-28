@@ -9,6 +9,10 @@ authors.workspace = true
 name = "afklink_core"
 path = "src/lib.rs"
 
+[features]
+# The guard on AFKLink's own windows for another crate's tests (`test_support`); no build has it.
+test-support = []
+
 [dependencies]
 afklink-protocol = { path = "../protocol" }
 afklink-transport = { path = "../transport" }
@@ -43,6 +47,7 @@ aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-
 # `secure_desktop`: which desktop has the input (its name), our session's lock state and the
 # process list with sessions (`consent.exe`: NtQuerySystemInformation, no process opened). The
 # workspace already builds the ntdll features (capture, transport, game-helper).
+# `person_at_pc`: the PC's last input time and the pointer's place.
 windows = { workspace = true, features = [
     "Win32_System_SystemInformation",
     "Win32_Foundation",
@@ -51,9 +56,13 @@ windows = { workspace = true, features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
+# A TLS handshake that blocks its thread (`transport::signaling::stall`).
+afklink-transport = { path = "../transport", features = ["test-stall"] }
 # The reconnect test in `agent.rs` runs the real signaling client against a local WebSocket backend.
 tokio-tungstenite = { workspace = true }
 # Paused time for the places task's tests (`tokio::time::advance`).

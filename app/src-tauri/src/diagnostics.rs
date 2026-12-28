@@ -664,6 +664,7 @@ fn live_sessions(control: &AgentControl) -> Vec<String> {
 /// `report.json`'s `entry`: which way to the server this PC uses now.
 fn entry_json(entry: &afklink_core::entry::Entry) -> Value {
     json!({
+        "home": entry.home().as_str(),
         "preferred": entry.preferred().as_str(),
         "primary": entry.url_of(afklink_core::entry::Endpoint::Primary),
         "ru": entry

@@ -11,7 +11,7 @@
  * id held to a pattern (`metrics.ts`); the one bounded free text is a client error's `message`.
  */
 import { z } from "zod";
-import { deviceIdSchema, sessionIdSchema } from "./common";
+import { deviceIdSchema, partyIdSchema, sessionIdSchema } from "./common";
 import {
   AGENT_EXIT_KINDS,
   AGENT_VERSION_PATTERN,
@@ -24,20 +24,34 @@ import {
   CLIENT_SURFACES,
   CONNECT_ALL_FROM,
   CONNECT_OUTCOMES,
+  CONNECT_ROW_HOLDERS,
   CONNECT_SIGNINGS,
   CONNECT_STAGES,
+  CONNECT_VIAS,
   DRIVER_INSTALL_OUTCOMES,
   DRIVER_STATES,
   END_DETAIL_CODE_PATTERN,
+  GAME_LINE_ACTS,
+  GAME_LINES,
+  GET_PROGRAM_ACTIONS,
   INPUT_PATHS,
+  INVITE_RESENT_OUTCOMES,
+  INVITE_WAITING_COUNT_MAX,
+  PAIRING_PANEL_CODES,
+  PAIRING_PANEL_ENDS,
+  PARTY_EXIT_AS,
+  PARTY_EXIT_FROMS,
+  PAUSE_SOURCES,
   PC_SETTING_KEYS,
   PLACE_HASH_PATTERN,
   PREVIOUS_RECORD_STATES,
+  PROGRAM_PLACES,
   RATING_ANSWERS,
   RATING_LIMITS,
   RATING_PLACES,
   RATING_REASONS,
   type RatingAnswer,
+  SEND_FILE_RESULTS,
   SESSION_EPISODE_KINDS,
   SHORT_ID_PATTERN,
   SIGNALING_STATUSES,
@@ -51,6 +65,7 @@ import {
   UPDATE_OUTCOMES,
   VIEWER_BUILD_PATTERN,
 } from "./metrics";
+import { RELAY_TRANSPORTS } from "./relay";
 import { SECURE_DESKTOP_KINDS, SECURE_DESKTOP_LIMITS } from "./secure-desktop";
 import { AGENT_BUILD_CHANNELS } from "./start-failure";
 import { KEY_MODES } from "./viewer-keys";
@@ -169,6 +184,22 @@ export const inputCountsSchema = z.object({
 export type InputCounts = z.infer<typeof inputCountsSchema>;
 
 /**
+ * The PC's keyboard layout following what the viewer types as keys, for the session: switches the
+ * window took when asked (`by_request`) and by the person's language hotkey (`by_hotkey`); keys whose
+ * character no installed layout has on that key (`no_layout`), keys that went on another layout because
+ * a switch was not possible or did not take (`not_switched`), presses dropped while they waited for one
+ * (`dropped`). Counts only: never a key, a character, a language, a window or a time.
+ */
+export const layoutFollowCountsSchema = z.object({
+  by_request: count,
+  by_hotkey: count,
+  no_layout: count,
+  not_switched: count,
+  dropped: count,
+});
+export type LayoutFollowCounts = z.infer<typeof layoutFollowCountsSchema>;
+
+/**
  * Where a session's quality profile came from: the server's `quality_profile`, or the agent's
  * compiled one — because the server sent none, or what it sent did not validate. Here and not in
  * `quality-profile.ts`, which no module of the index may import (its field map stays out of web
@@ -220,6 +251,8 @@ export const agentSessionSummarySchema = z.object({
   input_path: z.enum(INPUT_PATHS).optional(),
   /** Times the viewer's input did not reach the window in front (`input_blocked` in the heartbeat). */
   input_blocked_n: count.optional(),
+  /** The PC's layout following the viewer's keys (`layoutFollowCountsSchema`); absent when none were typed. */
+  layout_follow: layoutFollowCountsSchema.optional(),
   /** What the PC captured (`CAPTURE_MODES`). */
   capture_mode: z.enum(CAPTURE_MODES).optional(),
   /** The input driver on the PC (`DRIVER_STATES`). */
@@ -233,6 +266,11 @@ export const agentSessionSummarySchema = z.object({
   bytes_socket: count.optional(),
   /** Of those, bytes through a TURN relay. */
   bytes_relay: count.optional(),
+  /**
+   * How the PC reached its own relay (`session_request.pc_relay`), when the session's picture went by
+   * it; absent when it did not, and from an agent older than the field.
+   */
+  pc_relay: z.enum(RELAY_TRANSPORTS).optional(),
   /**
    * The quality profile the session ran on, `"<id>.v<v>"` (`qualityProfileLabel`). Only a length
    * cap, not the label's pattern: the server parses the whole message, and a malformed label must
@@ -254,6 +292,12 @@ export const agentSessionSummarySchema = z.object({
   key_detail: keyCode.optional(),
   key_admit: keyCode.optional(),
   key_mode: z.enum(KEY_MODES).optional(),
+  /** Whether the PC's display was off when the viewer connected; absent while Windows had not said. */
+  display_off_at_connect: z.boolean().optional(),
+  /** Milliseconds from that connection until the display came on. */
+  display_wake_ms: sessionMs.optional(),
+  /** Seconds with the PC's monitor blacked out («Затемнять монитор»); absent when it never was. */
+  dark_s: sessionSeconds.optional(),
 });
 export type AgentSessionSummary = z.infer<typeof agentSessionSummarySchema>;
 
@@ -409,6 +453,34 @@ export const secureDesktopEndedStoredPropsSchema = secureDesktopEndedPropsSchema
   session_id: true,
 });
 
+/**
+ * `pause_changed`: the PC was paused, or its pause lifted (docs/design/pause.md in the umbrella). Only
+ * a real change: a second press on a paused PC is none, and neither is a restart, which keeps the
+ * pause. How long a pause lasted is the server's to count, from the pair of events.
+ */
+export const pauseChangedPropsSchema = z.object({
+  /** The state after the change: true — paused, false — lifted. */
+  paused: z.boolean(),
+  source: z.enum(PAUSE_SOURCES),
+});
+
+/** `pairing_panel_closed`: the PC window's pairing panel closed, once per opening. */
+export const pairingPanelClosedPropsSchema = z.object({
+  end: z.enum(PAIRING_PANEL_ENDS),
+  /** Whether the code was withheld (`PAIRING_PANEL_CODES`), never the code itself. */
+  code: z.enum(PAIRING_PANEL_CODES),
+});
+
+/**
+ * `game_line`: the line about a game on the main view of the AFKLink window
+ * (docs/design/game-closed-card.md in the umbrella) was shown, pressed or dismissed. Which line and
+ * what became of it, never which game.
+ */
+export const gameLinePropsSchema = z.object({
+  line: z.enum(GAME_LINES),
+  act: z.enum(GAME_LINE_ACTS),
+});
+
 /** Each agent event's props, by kind (`AGENT_EVENT_KINDS`). */
 export const AGENT_EVENT_PROPS = {
   agent_started: agentStartedPropsSchema,
@@ -417,6 +489,9 @@ export const AGENT_EVENT_PROPS = {
   driver_install_finished: driverInstallFinishedPropsSchema,
   pc_setting_changed: pcSettingChangedPropsSchema,
   secure_desktop_ended: secureDesktopEndedPropsSchema,
+  pause_changed: pauseChangedPropsSchema,
+  pairing_panel_closed: pairingPanelClosedPropsSchema,
+  game_line: gameLinePropsSchema,
 } as const satisfies Record<AgentEventKind, z.ZodObject>;
 
 /* --- the viewer's connect attempt ---------------------------------------------------------- */
@@ -582,6 +657,17 @@ export const connectAttemptShape = {
    * alone, never the attempt with it; a server older than the field strips it.
    */
   signing: z.enum(CONNECT_SIGNINGS).optional().catch(undefined),
+  /**
+   * Who the list's row said controls the PC at the tap (`CONNECT_ROW_HOLDERS`). A value this server
+   * does not know is dropped alone, never the attempt with it; a server older than the field strips it.
+   */
+  row_holder: z.enum(CONNECT_ROW_HOLDERS).optional().catch(undefined),
+  /**
+   * Where it was pressed (`CONNECT_VIAS`); absent: in the list, by a link, or from an older viewer. A
+   * value this server does not know is dropped alone, never the attempt with it; a server older than
+   * the field strips it.
+   */
+  via: z.enum(CONNECT_VIAS).optional().catch(undefined),
 };
 export const connectAttemptSchema = z.object(connectAttemptShape);
 export type ConnectAttempt = z.infer<typeof connectAttemptSchema>;
@@ -610,16 +696,20 @@ export const clientErrorShape = {
 export const clientErrorSchema = z.object(clientErrorShape);
 export type ClientError = z.infer<typeof clientErrorSchema>;
 
-/* --- the website's download beacon --------------------------------------------------------- */
+/* --- getting the program onto the PC ------------------------------------------------------- */
 
-/**
- * Body of `POST /api/viewer/download` (`VIEWER_DOWNLOAD_PATH`): the website's «Скачать для Windows»
- * went — `download_sent` with `via` `site`. `version`: the release the page fetched, as `latest.json`
- * names it; absent when the page did not learn it. The server takes a version not of this form as
- * none (the download still counts), and answers `204`.
- */
-export const viewerDownloadRequestSchema = z.object({ version: agentVersionSchema.optional() });
-export type ViewerDownloadRequest = z.infer<typeof viewerDownloadRequestSchema>;
+/** The answer to `POST /api/viewer/send-file` (`VIEWER_SEND_FILE_PATH`), which takes no body. */
+export const sendFileResponseSchema = z.object({ result: z.enum(SEND_FILE_RESULTS) });
+export type SendFileResponse = z.infer<typeof sendFileResponseSchema>;
+
+/** `get_program`'s props, and the body of its beacon (`VIEWER_GET_PROGRAM_PATH`). */
+export const getProgramShape = {
+  action: z.enum(GET_PROGRAM_ACTIONS),
+  place: z.enum(PROGRAM_PLACES),
+};
+/** Body of `POST /api/viewer/get-program` (`VIEWER_GET_PROGRAM_PATH`). */
+export const getProgramSchema = z.object(getProgramShape);
+export type GetProgram = z.infer<typeof getProgramSchema>;
 
 /* --- the session rating -------------------------------------------------------------------- */
 
@@ -629,7 +719,7 @@ export type ViewerDownloadRequest = z.infer<typeof viewerDownloadRequestSchema>;
  *
  *   answer            `good`, `bad` or `skipped` (`RATING_ANSWERS`)
  *   reason            what went wrong (`RATING_REASONS`), only with `bad`; `null` — none picked
- *   place             where it was asked: the person's own exit or an end card (`RATING_PLACES`)
+ *   place             where it was asked: the person's own exit; `end` from old tabs (`RATING_PLACES`)
  *   visit_visible_ms  milliseconds of picture in the visit — every session of one viewer screen
  *   visit_sessions    how many sessions the visit had (reconnects make more than one)
  *   report_id         the receipt of a report sent from the card (`diagnosticsReceiptSchema`), only
@@ -699,3 +789,28 @@ export type SessionRating = z.infer<typeof sessionRatingSchema>;
 /** Body of `POST /api/viewer/key-confirm` (`VIEWER_KEY_CONFIRM_PATH`): the refused session. */
 export const keyConfirmPressedSchema = z.object({ session_id: sessionIdSchema });
 export type KeyConfirmPressed = z.infer<typeof keyConfirmPressedSchema>;
+
+/* --- leaving a party ----------------------------------------------------------------------- */
+
+/** Body of `POST /api/viewer/party-exit` (`VIEWER_PARTY_EXIT_PATH`), and `party_exit_opened`'s props. */
+export const partyExitOpenedSchema = z.object({
+  party_id: partyIdSchema,
+  from: z.enum(PARTY_EXIT_FROMS),
+  as: z.enum(PARTY_EXIT_AS),
+});
+export type PartyExitOpened = z.infer<typeof partyExitOpenedSchema>;
+/* --- invites: «Ждём ответа», a link sent again --------------------------------------------- */
+
+/** `invite_waiting_shown`'s props: how many rows, at most `INVITE_WAITING_COUNT_MAX`. */
+export const inviteWaitingShownPropsShape = {
+  count: z.number().int().min(1).max(INVITE_WAITING_COUNT_MAX),
+};
+/** `invite_resent`'s props: how the second share ended. */
+export const inviteResentPropsShape = { outcome: z.enum(INVITE_RESENT_OUTCOMES) };
+
+/** Body of `POST /api/viewer/invite-seen` (`VIEWER_INVITE_SEEN_PATH`): never a PC or an invite's id. */
+export const inviteSeenSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("waiting_shown"), ...inviteWaitingShownPropsShape }),
+  z.object({ kind: z.literal("resent"), ...inviteResentPropsShape }),
+]);
+export type InviteSeen = z.infer<typeof inviteSeenSchema>;

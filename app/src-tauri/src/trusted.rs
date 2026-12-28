@@ -38,7 +38,7 @@ pub(crate) struct TrustedDto {
     waiting: Vec<i64>,
     /// Where the owner's own device stands for the switch (§10.2): `"ready"` — «Включить» may
     /// go on; `"needs_confirm"` — «Подтвердить» the owner's device first; `"needs_device"` — add
-    /// one at the PC first.
+    /// one at the PC first; `"needs_decision"` — a device of the owner's own waits for an answer.
     owner_device: &'static str,
     clean: bool,
     /// The window token: the epoch, as a decimal string.
@@ -130,6 +130,8 @@ pub(crate) struct TrustedDeviceDto {
     source: &'static str,
     /// `"party"`: the party whose leader let it in, by its id (`TrustedPartyDto::party_id`).
     party_id: Option<String>,
+    /// It came through a party the PC is in: «Убрать доступ» leaves it.
+    through_party: bool,
     by: Option<TrustedDeviceRefDto>,
     by_key_id: Option<String>,
     unconfirmed: bool,
@@ -202,6 +204,7 @@ fn device_dto(d: &TrustedDeviceView) -> TrustedDeviceDto {
         role: role_name(d.role),
         source: source_name(d.source),
         party_id: d.party.as_ref().map(|p| p.as_str().to_string()),
+        through_party: d.through_party,
         by: d.by.as_ref().map(device_ref),
         by_key_id: d.by_key_id.as_ref().map(|k| k.as_str().to_string()),
         unconfirmed: d.unconfirmed,
@@ -604,6 +607,7 @@ mod tests {
             role: BindingRole::Guest,
             source,
             party: None,
+            through_party: false,
             by: None,
             by_key_id: None,
             unconfirmed: true,
@@ -655,7 +659,7 @@ mod tests {
                 needs_second_step: true,
             }],
             waiting: vec![9],
-            owner_device: afklink_core::viewer_keys::OwnerDevice::Ready,
+            owner_device: afklink_core::viewer_keys::OwnerDevice::Ready.into(),
             clean: false,
             token: 42,
             full: true,
@@ -786,6 +790,7 @@ mod tests {
             (TrustedError::Added, "added"),
             (TrustedError::OtherPerson, "key_other_person"),
             (TrustedError::NoOwnerDevice, "no_owner_device"),
+            (TrustedError::OwnDeviceUndecided, "own_device_undecided"),
             (TrustedError::Role, "role"),
         ] {
             assert_eq!(e.as_str(), code);
@@ -812,7 +817,7 @@ mod tests {
                 needs_second_step: false,
             }],
             waiting: vec![],
-            owner_device: afklink_core::viewer_keys::OwnerDevice::Missing,
+            owner_device: afklink_core::viewer_keys::OwnerDevice::Missing.into(),
             clean: true,
             token: 1,
             full: false,
@@ -849,7 +854,7 @@ mod tests {
                 trusted_mode: false,
                 people: vec![],
                 waiting: vec![],
-                owner_device: afklink_core::viewer_keys::OwnerDevice::Missing,
+                owner_device: afklink_core::viewer_keys::OwnerDevice::Missing.into(),
                 clean: true,
                 token: 1,
                 full: false,
@@ -897,6 +902,7 @@ mod tests {
         let party = GroundId::parse(&format!("{}A", "B".repeat(21))).expect("a party id");
         let mut member = device(kid('C'), "telegram", "party");
         member.party = Some(party.clone());
+        member.through_party = true;
         let view = TrustedView {
             rev: 3,
             damage: None,
@@ -911,7 +917,7 @@ mod tests {
                 needs_second_step: false,
             }],
             waiting: vec![],
-            owner_device: afklink_core::viewer_keys::OwnerDevice::Ready,
+            owner_device: afklink_core::viewer_keys::OwnerDevice::Ready.into(),
             clean: true,
             token: 4,
             full: false,
@@ -937,6 +943,7 @@ mod tests {
         let d = &json["people"][0]["devices"][0];
         assert_eq!(d["source"], "party");
         assert_eq!(d["party_id"], party.as_str());
+        assert_eq!(d["through_party"], true);
         assert_eq!(
             serde_json::to_value(trusted_dto(&TrustedView {
                 parties: vec![],

@@ -22,6 +22,33 @@ impl Driver for FakeDriver {
     }
 }
 
+/// Every report that moves the pointer is noted, by the real clock and even when refused; a button, a
+/// key and the wheel are not.
+#[test]
+fn the_driver_notes_every_motion_report() {
+    type Send = fn(&mut State<FakeDriver>) -> Result<()>;
+    let sends: [(Send, bool); 7] = [
+        (|s| s.movement(3, 0), true),
+        (|s| s.relative(0.1, 0.0, 1000, 1000), true),
+        (|s| s.absolute(10, 10, 1000, 1000), true),
+        (|s| s.position(10, 10, 1000, 1000), true),
+        (|s| s.button(0, true), false),
+        (|s| s.key(Key::Usage(4), true), false),
+        (|s| s.wheel(0.0, 240.0, WheelMode::Pixel).map(drop), false),
+    ];
+    for refused in [false, true] {
+        for (n, (send, noted)) in sends.iter().enumerate() {
+            let mut state = State::new(FakeDriver::default());
+            state.driver.failures.push_back(refused);
+            let before = Instant::now();
+            assert_eq!(send(&mut state).is_err(), refused, "{n}");
+            let settled = state.motion.settled_at();
+            let fresh = settled.is_some_and(|at| at >= before + HID_SETTLES);
+            assert_eq!(fresh, *noted, "{n}, refused {refused}");
+        }
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn direct_mouse_matches_ordinary_hid_report_bytes() {
@@ -79,6 +106,24 @@ fn keyboard_report_matches_native_wrapper_and_physical_keys() {
     assert_eq!(key("IntlBackslash"), Some(Key::Usage(0x64)));
     assert_eq!(key("F13"), None); // Outside the upstream usage range; SendInput fallback.
     assert_eq!(key("Unidentified"), None);
+}
+
+/// What the driver holds down, for telling Windows' own repeats from a person at the PC.
+#[test]
+fn only_a_keyboard_report_says_whether_a_key_is_held() {
+    let mut state = State::new(FakeDriver::default());
+    state.key(key("ShiftLeft").unwrap(), true).unwrap();
+    let last = |s: &State<FakeDriver>| own_input(s.driver.reports.last().unwrap());
+    assert_eq!(last(&state), (Kind::Keys, Some(true)));
+    state.key(key("ShiftLeft").unwrap(), false).unwrap();
+    assert_eq!(last(&state), (Kind::Keys, Some(false)));
+    let full = (0x04..0x0a).collect();
+    assert_eq!(own_input(&keyboard(0, &full)), (Kind::Keys, Some(true)));
+    for media in [0, 1] {
+        assert_eq!(own_input(&wrap(&[2, media, 0, 0])), (Kind::Keys, None));
+    }
+    assert_eq!(own_input(&mouse(7, 1, 1, 1, 1)), (Kind::Mouse, None));
+    assert_eq!(own_input(&absolute_mouse(1, 1)), (Kind::Mouse, None));
 }
 
 #[test]
@@ -726,7 +771,7 @@ fn a_failed_m_is_not_replayed_and_a_dead_device_leaves_m_to_sendinput() {
             .log
             .iter()
             .filter_map(|(_, o)| match o {
-                fake::Out::Report(r) => Some(r[2]),
+                fake::Out::Report(r) | fake::Out::Refused(r) => Some(r[2]),
                 _ => None,
             })
             .collect()
@@ -752,12 +797,16 @@ fn a_failed_m_is_not_replayed_and_a_dead_device_leaves_m_to_sendinput() {
     assert_eq!(sent_moves(&h), 0);
 
     let mut h = fake::Harness::new();
-    h.world().failures.extend([true, true]);
+    h.world().failures.extend([true; 4]);
     assert!(h.inject(InputMessage::Move { x: 0.5, y: 0.5 }).is_err());
     h.at(16);
     h.inject(InputMessage::Move { x: 0.25, y: 0.25 }).unwrap();
     assert!(h.rt.broken);
-    assert_eq!(ids(&h), [4, 3], "the failed m and the failed cleanup");
+    assert_eq!(
+        ids(&h),
+        [4, 3, 3, 3],
+        "the failed m and the failed cleanup, three times"
+    );
     assert_eq!(sent_moves(&h), 1, "the next m by SendInput");
 }
 
@@ -1230,7 +1279,7 @@ fn a_stepped_wheel_falls_back_to_sendinput_where_hid_may_not_go() {
     // A device that takes neither a report nor its neutral cleanup: everything by SendInput.
     let mut h = fake::Harness::new();
     h.world().elevation = elevated("Taskmgr.exe", false);
-    h.world().failures.extend([true, true]);
+    h.world().failures.extend([true; 4]);
     assert!(h.inject(InputMessage::Move { x: 0.5, y: 0.5 }).is_err());
     h.at(16);
     h.inject(scroll(0.0, 100.0)).unwrap();
@@ -1725,7 +1774,7 @@ fn an_activation_clicks_failed_report_goes_through_the_recovery() {
     let mut h = fake::Harness::new();
     h.plan_moves(144);
     h.at(16);
-    h.world().failures.extend([false, true, true]);
+    h.world().failures.extend([false, true, true, true, true]);
     let now = h.now;
     assert!(h
         .rt
@@ -2382,4 +2431,86 @@ fn a_press_after_the_placements_bound_is_a_look_only() {
     assert_eq!(h.world().press_positions.len(), 1, "the next one goes");
     h.button(0, false).unwrap();
     h.run();
+}
+
+/// What a window of AFKLink taking the front does (`afklink_core::own_windows`) and the access
+/// reset's question: `release_all`. A long text half typed, with an Enter and a click behind it,
+/// is gone whole; what was held through the driver and through `SendInput` is let go; and what is
+/// pressed afterwards goes and comes up as ever. Two hundred times over, at any moment of the text.
+#[test]
+fn release_all_drops_the_text_the_enter_and_the_click_and_input_goes_on() {
+    const ENTER: u8 = 0x28;
+    let mut h = fake::Harness::new();
+    h.plan_moves(144);
+    for round in 0..200_u64 {
+        let start = round * 1000;
+        h.at(start);
+        h.button(1, true).unwrap();
+        h.key("F8", true).unwrap();
+        h.world().sendinput_keys.push("VolumeUp".into());
+        h.game_text("abcdefghijklmnopqrstuvwxyz");
+        h.key("Enter", true).unwrap();
+        h.key("Enter", false).unwrap();
+        h.button(0, true).unwrap();
+        h.button(0, false).unwrap();
+        h.at(start + 1 + round * 7 % 400);
+        assert!(h.rt.typist.has_work(), "round {round}: in the middle");
+        h.release_all();
+        let (sent, pressed) = {
+            let w = h.world();
+            assert_eq!(w.device_buttons, 0, "round {round}: no button is down");
+            assert!(w.sendinput_keys.is_empty(), "round {round}");
+            assert!(!w.usages().contains(&ENTER), "round {round}: no Enter");
+            (w.log.len(), w.press_positions.len())
+        };
+        assert_eq!(pressed as u64, round + round + 1, "no click of the queue");
+        assert!(h.rt.state.held.keys.is_empty() && h.rt.state.held.modifiers == 0);
+        h.at(start + 600);
+        assert_eq!(
+            h.world().log.len(),
+            sent,
+            "round {round}: nothing goes later"
+        );
+        // An ordinary press after it.
+        h.button(0, true).unwrap();
+        h.key("KeyW", true).unwrap();
+        assert!(h.rt.state.holds_button(0) && !h.rt.state.held.keys.is_empty());
+        h.at(start + 700);
+        h.key("KeyW", false).unwrap();
+        h.button(0, false).unwrap();
+        h.run();
+        assert!(!h.rt.typist.has_work() && h.rt.state.held.keys.is_empty());
+        assert_eq!(h.world().device_buttons, 0);
+    }
+}
+
+/// `release_all` at every moment of a text typed while the viewer holds Shift, between two letters
+/// too, when the device itself holds nothing: Shift is let go, and the next key goes without it. With
+/// nothing held it writes no report, the second time in a row included.
+#[test]
+fn release_all_between_two_typed_letters_lets_go_of_shift() {
+    let mut between = 0;
+    for ms in 0..400 {
+        let mut h = fake::Harness::new();
+        h.release_all();
+        assert!(h.world().keyboard_reports().is_empty(), "nothing was held");
+        h.key("ShiftLeft", true).unwrap();
+        h.game_text("abcdefghijklmnopqrstuvwxyz");
+        h.at(ms);
+        between += u32::from(!h.rt.state.held.dirty_keyboard);
+        h.release_all();
+        assert_eq!(h.rt.state.held.modifiers, 0, "at {ms} ms");
+        let released = h.world().keyboard_reports();
+        let (_, modifiers, keys) = released.last().unwrap();
+        assert!(*modifiers == 0 && keys.is_empty(), "at {ms} ms: the device");
+        h.release_all();
+        let sent = h.world().keyboard_reports().len();
+        assert_eq!(sent, released.len(), "at {ms} ms: nothing left to release");
+        h.key("KeyW", true).unwrap();
+        h.run();
+        let after = h.world().keyboard_reports().split_off(sent);
+        let pressed: Vec<_> = after.into_iter().map(|(_, m, k)| (m, k)).collect();
+        assert_eq!(pressed, [(0, vec![0x1a])], "at {ms} ms: W without Shift");
+    }
+    assert!(between > 0, "some moments fell between two letters");
 }

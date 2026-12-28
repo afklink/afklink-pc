@@ -1,7 +1,7 @@
 //! Whether the main thread and the async runtime still answer: a watch that writes to the log only
 //! when one of them does not. A main thread (Tauri's event loop — the windows, the tray, every
 //! command the window calls without `async`) waiting for a lock that another thread holds while it
-//! waits for the main thread (`capture_guard`) leaves the window «Не отвечает» and the PC off the
+//! waits for the main thread leaves the window «Не отвечает» and the PC off the
 //! server's list, with nothing in the log. Whatever hangs one of them, the log says when it began,
 //! how long it lasted and when it ended.
 //!

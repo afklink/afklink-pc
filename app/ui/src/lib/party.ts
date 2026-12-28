@@ -1,6 +1,12 @@
 import { type Locale, pluralRu, type TranslationKey, type Translator } from "@afklink/i18n/pc";
 
-import type { BindingDto, TrustedDeviceDto, TrustedDto, TrustedPartyDto } from "../tauri";
+import type {
+  BindingDto,
+  BindingRole,
+  TrustedDeviceDto,
+  TrustedDto,
+  TrustedPartyDto,
+} from "../tauri";
 
 /**
  * The parties in «Доступ» (party spec §3.1, process §6): a card per party the PC is in. The server
@@ -82,6 +88,12 @@ const GUESTS = {
   many: "app.partyGuestsMany",
 } as const satisfies Record<string, TranslationKey>;
 
+/** «1 гость», «2 гостя», «8 гостей»; `n` is not 0. */
+export function guestsCount(t: Translator, locale: Locale, n: number): string {
+  const key = locale === "ru" ? pluralRu(n, GUESTS) : n === 1 ? GUESTS.one : GUESTS.many;
+  return t(key, { count: n });
+}
+
 /** «Лидер: Лёха · 8 гостей», or «… · гостей пока нет». */
 export function delegationLine(
   t: Translator,
@@ -89,17 +101,9 @@ export function delegationLine(
   party: TrustedPartyDto,
   guests: number,
 ): string {
-  const key: TranslationKey =
-    guests === 0
-      ? "app.partyGuestsNone"
-      : locale === "ru"
-        ? pluralRu(guests, GUESTS)
-        : guests === 1
-          ? GUESTS.one
-          : GUESTS.many;
   return t("app.partyDelegation", {
     leader: leaderName(party),
-    guests: t(key, { count: guests }),
+    guests: guests === 0 ? t("app.partyGuestsNone") : guestsCount(t, locale, guests),
   });
 }
 
@@ -175,41 +179,138 @@ export function partyQuestionGone(trusted: TrustedDto | null, partyId: string): 
   return trusted.parties?.some((p) => p.party_id === partyId) !== true;
 }
 
-/** The first of a person's devices' parties the PC is in, by name: what the removal notes name. */
+/**
+ * The party the notes about removing a person's devices name: the first the PC is in that let one
+ * of `devices` in, else the first that holds the person here (`binding`); null: none.
+ */
 export function devicesParty(
   trusted: TrustedDto | null,
   devices: readonly TrustedDeviceDto[] | null,
-): string | null {
-  for (const d of devices ?? []) {
-    const p = trusted?.parties?.find((x) => x.party_id === d.party_id);
-    if (p) return p.party;
+  binding: BindingDto | null,
+): TrustedPartyDto | null {
+  const ids = [...(devices ?? []).map((d) => d.party_id), ...(binding?.parties ?? [])];
+  for (const id of ids) {
+    const p = trusted?.parties?.find((x) => x.party_id === id);
+    if (p) return p;
   }
   return null;
 }
 
 /**
- * Under «Отвязать?» of a person a party of this PC also holds here: they stay a guest through it —
- * `app.revokePartyStaysOne` naming the one party, `app.revokePartyStaysMany` for several. Only the
- * person's parties (`BindingDto.parties`) the PC is in (`here`, the list's parties: the cards)
- * count; none: no line.
+ * Whether `partyId` is all that lets the person in, so «Убрать ПК из пати» closes the PC to them: a
+ * binding through that party alone, or none at all. Personal access or another party: no.
  */
-export function revokeStaysLine(
+export function onlyPartyHolds(binding: BindingDto | null, partyId: string): boolean {
+  if (binding === null) return true;
+  return binding.via === "party" && (binding.parties ?? []).every((id) => id === partyId);
+}
+
+/**
+ * «Убрать доступ?» on a guest a party holds here too (`BindingDto.parties`): what goes and what
+ * stays — they stay a guest through the party (`app.revokePartyStaysOne` by its name,
+ * `app.revokePartyStaysMany` for several); their listed devices that did not come through a party
+ * leave the list — a leader can bring them back only into a party the PC's list names
+ * (`app.revokeDevicesNoteAgain` otherwise); and their session from such a device ends. One party
+ * the PC's list does not name: `app.revokePartyStaysUnnamed`. Nobody else: no lines — with no party
+ * to stay through, every device goes with the access.
+ */
+export function revokeStays(
   t: Translator,
-  here: readonly TrustedPartyDto[],
-  parties: readonly string[] | undefined,
+  trusted: TrustedDto | null,
+  binding: BindingDto | null,
   user: string,
-): string | null {
-  const held = here.filter((p) => (parties ?? []).includes(p.party_id));
-  const [only] = held;
-  if (only === undefined) return null;
-  if (held.length === 1) return t("app.revokePartyStaysOne", { user, party: only.party });
-  return t("app.revokePartyStaysMany", { user });
+): string[] {
+  const parties = binding?.parties ?? [];
+  if (binding?.role !== "guest" || parties.length === 0) return [];
+  const lines: string[] = [];
+  if (parties.length > 1) {
+    lines.push(t("app.revokePartyStaysMany", { user, count: parties.length }));
+  } else {
+    const party = trusted?.parties?.find((p) => p.party_id === parties[0]);
+    lines.push(
+      party
+        ? t("app.revokePartyStaysOne", { user, party: party.party })
+        : t("app.revokePartyStaysUnnamed", { user }),
+    );
+  }
+  const person = trusted?.people.find((p) => p.telegram_user_id === binding.telegram_user_id);
+  const go = (person?.devices ?? []).filter((d) => d.role === "guest" && d.through_party === false);
+  const mode = trusted?.trusted_mode === true;
+  const leader = trusted?.parties?.some((p) => parties.includes(p.party_id)) === true;
+  if (go.length > 0) {
+    lines.push(t(leader ? "app.revokeDevicesNote" : "app.revokeDevicesNoteAgain"));
+  }
+  if (go.some((d) => d.in_session)) {
+    lines.push(t(mode ? "app.revokeDevicesLive" : "app.revokeDevicesLiveObserve"));
+  }
+  return lines;
+}
+
+/**
+ * «Убрать ПК из пати»'s lines: with «Доверенные устройства» on, someone with personal access here
+ * whose device leaves with the party is told to need it added again. A device is the party's when
+ * its leader let it in, or when it came through a party by a device on the list; one whose way in
+ * cannot be read off the list counts too.
+ */
+export function leaveNotes(
+  t: Translator,
+  trusted: TrustedDto | null,
+  bindings: readonly BindingDto[],
+  partyId: string,
+): string[] {
+  const lines = [t("app.partyLeaveNote")];
+  if (trusted?.trusted_mode !== true) return lines;
+  const byKey = new Map(trusted.people.flatMap((p) => p.devices).map((d) => [d.key_id, d]));
+  const goes = (d: TrustedDeviceDto): boolean => {
+    if (d.role !== "guest" || d.through_party !== true) return false;
+    const seen = new Set<string>();
+    let at: TrustedDeviceDto | undefined = d;
+    while (at !== undefined && at.party_id == null && !seen.has(at.key_id)) {
+      seen.add(at.key_id);
+      at = at.by_key_id === null ? undefined : byKey.get(at.by_key_id);
+    }
+    return at?.party_id == null || at.party_id === partyId;
+  };
+  const personal = new Set(
+    bindings.filter((b) => b.role !== "owner" && b.via !== "party").map((b) => b.telegram_user_id),
+  );
+  if (trusted.people.some((p) => personal.has(p.telegram_user_id) && p.devices.some(goes))) {
+    lines.push(t("app.partyLeaveDevicesNote"));
+  }
+  return lines;
+}
+
+/** The words on the button that takes a person's binding away. */
+export type RevokeKey = "app.revokeAccess" | "app.removeAccess";
+
+/**
+ * «Убрать доступ» on a guest, held by a party too or not; «Отвязать» on the owner and on anyone
+ * whose role is not known. The action is the same.
+ */
+export function revokeKey(person: { role?: BindingRole | null }): RevokeKey {
+  return person.role === "guest" ? "app.removeAccess" : "app.revokeAccess";
+}
+
+/**
+ * A guest only through parties: nothing personal to take from them, so no «Убрать доступ», in
+ * «Доступ» and in the journal alike — who comes through a party is its leader's to decide.
+ */
+export function onlyThroughParties(person: {
+  via?: BindingDto["via"] | undefined;
+  role?: BindingRole | null;
+}): boolean {
+  return person.via === "party" && person.role !== "owner";
+}
+
+/** The button a journal's entry offers on the person, or null (`onlyThroughParties`). */
+export function journalRevokeKey(binding: BindingDto): RevokeKey | null {
+  return onlyThroughParties(binding) ? null : revokeKey(binding);
 }
 
 /**
  * The lines over «Отвязать?»'s buttons: the owner's request note (`app.unbindOwnerNote`) on the
- * owner, then the party line (`revokeStaysLine`) when there is one.
+ * owner, then what stays through a party (`revokeStays`).
  */
-export function revokeNotes(t: Translator, owner: boolean, stays: string | null): string[] {
-  return [...(owner ? [t("app.unbindOwnerNote")] : []), ...(stays === null ? [] : [stays])];
+export function revokeNotes(t: Translator, owner: boolean, stays: readonly string[]): string[] {
+  return [...(owner ? [t("app.unbindOwnerNote")] : []), ...stays];
 }

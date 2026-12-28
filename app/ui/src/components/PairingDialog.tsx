@@ -1,7 +1,8 @@
-import { Check, Copy, Loader2, RotateCw, WifiOff } from "lucide-react";
+import { Check, Copy, EyeOff, Loader2, RotateCw, WifiOff } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { useT } from "../i18n";
+import { ceilingIn, type PairingView, pairingView } from "../lib/pairing";
 import { cn } from "../lib/utils";
 import { type PairingCloseReason, requestPairing, type StatusDto } from "../tauri";
 import { Steps } from "./Steps";
@@ -33,32 +34,29 @@ const CODE_ROW =
   "inline-flex h-11 items-center justify-center gap-3 border border-transparent px-3";
 const ICON_SLOT = "size-4 shrink-0";
 
-/**
- * The QR (168px) inside its 10px white padding — on a short window (`short:`, under 560px tall) the
- * QR is 112px in 8px, so the panel fits the 480px minimum without scrolling. Every state keeps this
- * box, so nothing moves. At 120px the Russian panel is 8px too tall at 340×480 once the first step
- * wraps («Открой AFKLink в Telegram или браузере»), and it scrolls; 112px still scans from a phone
- * held to the screen.
- */
-const QR_FRAME =
-  "flex size-[188px] shrink-0 items-center justify-center rounded-control short:size-[128px]";
-const QR_IMAGE = "block size-[168px] short:size-[112px]";
-const QR_PLACEHOLDER = cn(QR_FRAME, "border border-line bg-recessed");
+/** The recessed frame of everything that stands in for the code. */
+const RECESSED = "flex items-center justify-center rounded-control border border-line bg-recessed";
 
 /**
- * What the panel shows. `code`: the digits and the QR. `waiting`: the code is on its way.
- * `offline`: signaling is down, the code died with the connection, and the agent asks for a new
- * one when it is back. `stalled`: nothing came within `CODE_WAIT_MS`.
+ * The QR's box, 188px — 128px on a short window (`short:`, under 560px tall), so the panel fits the
+ * 480px minimum without scrolling. Every state keeps this box, so nothing moves. The picture fills
+ * it: its light tile and the margin a reader needs are its own (`afklink_core::qr`), and the box
+ * rounds its corners. At 128px it still scans from a phone held to the screen.
  */
-type View = "code" | "waiting" | "offline" | "stalled";
+const QR_BOX = "size-[188px] shrink-0 rounded-control short:size-[128px]";
+const QR_PLACEHOLDER = cn(RECESSED, QR_BOX, "px-2 text-center");
 
 /**
  * Pairing as a modal, not a card in the scroll.
  *
- * Closed by default — a security property: a live code left on screen also sits
- * in the video stream of anyone already connected. Opening mints the code,
- * closing invalidates it immediately. Digits grouped three-and-three so they
- * read back over the phone the way the Mini App shows them.
+ * Closed by default: opening mints the code, closing invalidates it immediately, and closing the
+ * main window to the tray closes it too. Digits grouped three-and-three so they read back over the
+ * phone the way the Mini App shows them.
+ *
+ * While a session other than the owner's from a confirmed device runs, whoever it is sees this
+ * window: then there is no code here at all (Rust withholds it, `code_withheld`) and one placeholder
+ * stands in place of the code, its hint, the QR and the link. When the session is over the same code
+ * is back by itself, or the panel closes if the code ran out meanwhile.
  *
  * Top to bottom: the code and «Действует, пока окно
  * открыто», the QR, «Скопировать ссылку» right under it — the other way in for the same link — and
@@ -72,14 +70,15 @@ type View = "code" | "waiting" | "offline" | "stalled";
  * are separate. A clipboard that refuses shows neither — the digits are still there to type.
  *
  * The steps are numbered because they are a sequence — the same steps the Mini
- * App shows, from this side: open AFKLink, enter the code (or scan the QR), press «Разрешить» here.
- * The two done on the phone are lime — the person's to do now — and still: nothing in the list
- * blinks. The third is neutral: it is not the person's turn until the request
- * comes, and the request's card then carries that «3» itself (`PairRequestPrompt`). Nothing here is
+ * App shows, from this side: open AFKLink, enter the code (or scan the QR), press «Разрешить» in the
+ * request's window. The two done on the phone are lime — the person's to do now, the second only
+ * once there is a code — and still: nothing in the list blinks. The third is neutral: it is not the
+ * person's turn until the request comes, and the request's card then carries that «3» itself
+ * (`PairRequestPrompt`). Nothing here is
  * ticked: the window cannot know AFKLink was opened on the phone, and the code entered closes the
  * panel. «Пока окно открыто» only once there is a code to be valid.
  *
- * One layout for every `View`, so nothing jumps when the code arrives: the code line (its icon's
+ * One layout for every `PairingView`, so nothing jumps when the code arrives: the code line (its icon's
  * slots included, `CODE_ROW`), its hint line and the QR frame keep their size, and only what is
  * inside them changes — a skeleton where the digits go, no icon, and a loader in the frame while the
  * code is on its way.
@@ -102,12 +101,17 @@ export function PairingDialog({
   const t = useT();
   const codeCopy = useCopied();
   const linkCopy = useCopied();
-  const code = status.pairing_code;
+  const withheld = status.code_withheld;
+  const expired = useCeiling(status, onClose);
+  const code = expired ? null : status.pairing_code;
   const qr = code === null ? null : status.qr_svg;
-  const wait = useCodeWait(status.connected && code === null);
-  const view: View =
-    code !== null ? "code" : !status.connected ? "offline" : wait.stalled ? "stalled" : "waiting";
-  useCeiling(code, status.pairing_expires_at, onClose);
+  const wait = useCodeWait(status.connected && code === null && !withheld);
+  const view = pairingView({
+    withheld,
+    hasCode: code !== null,
+    connected: status.connected,
+    stalled: wait.stalled,
+  });
 
   // The digits alone, no space: «482913» goes into any field.
   const copyCode = (digits: string) => void copyText("code", digits, codeCopy.flash);
@@ -129,31 +133,45 @@ export function PairingDialog({
 
   return (
     <Dialog title={t("pair.title")} onClose={() => onClose("closed")} wide>
-      <div className="flex flex-col items-center text-center">
-        <CodeLines
-          code={code}
-          pulsing={view === "waiting"}
-          copied={codeCopy.copied}
-          onCopy={copyCode}
-        />
+      <div className="relative">
+        {/* Under the placeholder the same content stays, unseen, and holds the height. */}
+        <div
+          className={cn(
+            "flex flex-col items-center text-center",
+            view === "withheld" && "invisible",
+          )}
+        >
+          <CodeLines
+            code={code}
+            pulsing={view === "waiting"}
+            copied={codeCopy.copied}
+            onCopy={copyCode}
+          />
 
-        {qrArea ? (
-          <div className="mt-4">
-            <QrFrame view={view} qr={qr} onRetry={retry} />
+          {qrArea ? (
+            <div className="mt-4">
+              <QrFrame view={view} qr={qr} onRetry={retry} />
+            </div>
+          ) : null}
+
+          {copyButton ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="mt-2"
+              onClick={copyLink}
+              disabled={!status.deep_link}
+            >
+              {linkCopy.copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+              {linkCopy.copied ? t("app.copied") : t("app.copyLink")}
+            </Button>
+          ) : null}
+        </div>
+        {view === "withheld" ? (
+          <div role="status" className={cn(RECESSED, "absolute inset-0 flex-col gap-2")}>
+            <EyeOff className="size-6 text-faint" aria-hidden="true" />
+            <p className="text-hint text-muted">{t("app.codeHiddenInSession")}</p>
           </div>
-        ) : null}
-
-        {copyButton ? (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="mt-2"
-            onClick={copyLink}
-            disabled={!status.deep_link}
-          >
-            {linkCopy.copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
-            {linkCopy.copied ? t("app.copied") : t("app.copyLink")}
-          </Button>
         ) : null}
       </div>
 
@@ -161,7 +179,11 @@ export function PairingDialog({
         className="mt-4"
         items={[
           { text: t("app.stepOpenApp"), tone: "now" },
-          { text: qrArea ? t("app.stepCodeOrQr") : t("app.stepCode"), tone: "now" },
+          {
+            text: qrArea ? t("app.stepCodeOrQr") : t("app.stepCode"),
+            // Nothing to enter or scan until there is a code.
+            tone: view === "code" ? "now" : "later",
+          },
           { text: t("app.stepAllow", { button: t("app.pairApprove") }), tone: "later" },
         ]}
       />
@@ -278,47 +300,60 @@ function CodeLines({
 }
 
 /** The QR's frame: the QR, or what stands in for it until the code comes. */
-function QrFrame({ view, qr, onRetry }: { view: View; qr: string | null; onRetry: () => void }) {
+function QrFrame({
+  view,
+  qr,
+  onRetry,
+}: {
+  view: PairingView;
+  qr: string | null;
+  onRetry: () => void;
+}) {
   const t = useT();
-  switch (view) {
-    case "code":
-      // Without a QR the caller shows no frame at all.
-      return qr === null ? null : (
-        <div className={cn(QR_FRAME, "bg-white")}>
-          <img src={qr} alt={t("app.qrAlt")} width={168} height={168} className={QR_IMAGE} />
-        </div>
-      );
-    case "waiting":
-      return (
-        <div role="status" aria-label={t("common.loading")} className={QR_PLACEHOLDER}>
-          <Loader2
-            className="size-6 animate-spin text-faint motion-reduce:animate-none"
-            aria-hidden="true"
-          />
-        </div>
-      );
-    case "offline":
-      return (
-        <div role="status" className={cn(QR_PLACEHOLDER, "flex-col gap-2")}>
+  if (view === "code") {
+    // Without a QR the caller shows no frame at all.
+    return qr === null ? null : (
+      <img src={qr} alt={t("app.qrAlt")} width={188} height={188} className={cn("block", QR_BOX)} />
+    );
+  }
+  return (
+    <div
+      role="status"
+      aria-label={view === "waiting" ? t("common.loading") : undefined}
+      className={cn(QR_PLACEHOLDER, "flex-col gap-2")}
+    >
+      {view === "waiting" ? (
+        <Loader2
+          className="size-6 animate-spin text-faint motion-reduce:animate-none"
+          aria-hidden="true"
+        />
+      ) : null}
+      {view === "offline" ? (
+        <>
           <WifiOff className="size-6 text-faint" aria-hidden="true" />
-          <p className="text-hint text-muted">{t("common.offline")}</p>
-        </div>
-      );
-    case "stalled":
-      return (
-        <div className={QR_PLACEHOLDER}>
+          <div className="text-balance text-hint">
+            <p className="text-muted">{t("app.heroOffline")}</p>
+            <p className="text-faint">{t("app.codeComesItself")}</p>
+          </div>
+        </>
+      ) : null}
+      {view === "stalled" ? (
+        <>
+          <p className="text-balance text-hint text-muted">{t("app.codeFailed")}</p>
           <Button size="sm" onClick={onRetry}>
             <RotateCw aria-hidden="true" />
             {t("common.retry")}
           </Button>
-        </div>
-      );
-  }
+        </>
+      ) : null}
+    </div>
+  );
 }
 
 /**
  * Whether the code has been awaited for `CODE_WAIT_MS`. A wait starts whenever `awaiting` turns on
- * (the panel opened, or signaling came back) and again on `restart` (Retry).
+ * (the panel opened, signaling came back, or the code was withheld until now) and again on
+ * `restart` (Retry).
  */
 function useCodeWait(awaiting: boolean): { stalled: boolean; restart: () => void } {
   const [attempt, setAttempt] = useState(0);
@@ -340,19 +375,21 @@ function useCodeWait(awaiting: boolean): { stalled: boolean; restart: () => void
 /**
  * Close the panel at the code's ceiling. The backend refuses the code after it, and a panel left
  * open that long is the case the ceiling exists for, so the panel closes rather than keep showing
- * a dead code. A code already past its ceiling by this PC's clock says the clocks disagree, not
- * that it expired: then nothing is closed (the agent logs the code's `expires_at`).
+ * a dead code. Returns whether the code is past it, so a code that ran out while it was withheld is
+ * not drawn even once. A code past its ceiling at the first sight of it says the clocks disagree
+ * (`ceilingIn`; the agent logs the code's `expires_at`).
  */
-function useCeiling(
-  code: string | null,
-  expiresAt: number | null,
-  onClose: (reason: PairingCloseReason) => void,
-) {
+function useCeiling(status: StatusDto, onClose: (reason: PairingCloseReason) => void): boolean {
+  const withheldBefore = useRef(false);
+  if (status.code_withheld) withheldBefore.current = true;
+  const expiresAt = status.pairing_code === null ? null : status.pairing_expires_at;
+  const returned = withheldBefore.current;
+  const expired = expiresAt !== null && ceilingIn(expiresAt, returned, Date.now()) === 0;
   useEffect(() => {
-    if (code === null || expiresAt === null) return;
-    const ttl = expiresAt - Date.now();
-    if (ttl <= 0) return;
+    const ttl = expiresAt === null ? null : ceilingIn(expiresAt, returned, Date.now());
+    if (ttl === null) return;
     const id = window.setTimeout(() => onClose("expired"), ttl);
     return () => window.clearTimeout(id);
-  }, [code, expiresAt, onClose]);
+  }, [expiresAt, returned, onClose]);
+  return expired;
 }

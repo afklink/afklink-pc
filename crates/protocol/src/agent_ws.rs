@@ -6,7 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::common::{BindingInfo, IceCandidate, PairDeclineReason, SdpType, TurnCreds};
+use crate::common::{
+    BindingInfo, IceCandidate, PairDeclineReason, PcRelayWire, SdpType, TurnCreds,
+};
 use crate::hw::AgentHw;
 use crate::invites::BindingVia;
 use crate::metrics::{
@@ -63,6 +65,9 @@ impl std::fmt::Debug for GrantTokenText {
     }
 }
 
+/// `agent_ready.way`: this PC's address is Russian, the entry in Russia goes first. The only word.
+pub const WAY_RU: &str = "ru";
+
 /// Messages the agent sends to the backend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -90,6 +95,15 @@ pub enum AgentToServer {
         /// `unknown`, as before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hw: Option<AgentHw>,
+        /// This agent offers every distinct address its STUN servers report, not only the first: the
+        /// server may put its own STUN servers first in the list. `Some(true)` from this build
+        /// (the contract's literal `true`); absent from an older agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stun_all: Option<bool>,
+        /// This agent can open a relay of its own ([`ServerToAgent::SessionRequest`]'s `pc_relay`),
+        /// which the server names only to one that says so. `Some(true)` from this build.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pc_relay: Option<bool>,
     },
     /// Signature over the challenge nonce, proving ownership of the private key.
     AgentAuth {
@@ -100,6 +114,10 @@ pub enum AgentToServer {
     RequestPairing,
     /// The owner closed the pairing panel; invalidate the code now.
     PairingCancel,
+    /// «Сбросить доступ к этому ПК» pressed at the PC, once its trusted devices are cleared on
+    /// disk: the server removes every binding of this PC. Answered with
+    /// [`ServerToAgent::AccessResetDone`]. Never repeated.
+    AccessReset {},
     /// The owner's answer to a `PairRequest`. Only this creates a binding.
     PairResponse {
         request_id: String,
@@ -199,6 +217,11 @@ pub enum AgentToServer {
         session_id: String,
         sdp_type: SdpType,
         sdp: String,
+        /// `Some(true)` only on the first answer of a session the PC let in while it was paused: the
+        /// server's cue to tell the PC's owner in the bot, once per session. `None` on every other
+        /// description; an older server drops the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_pause: Option<bool>,
     },
     Ice {
         session_id: String,
@@ -253,6 +276,15 @@ pub enum AgentToServer {
         session_id: String,
         desktop: crate::SecureDesktopKind,
         at: u64,
+    },
+    /// The PC's pause: `paused` — new sessions are refused `paused_on_pc`, but for the keys of
+    /// `pass`; `pass` — the `key_id`s that would be let in now, `None` for nobody. Sent on each
+    /// connection whose `agent_ready` said `pause_state` (an older server answers `bad_message`)
+    /// and at every change. For the server's display only: the PC alone decides whom it lets in.
+    PauseState {
+        paused: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pass: Option<Vec<String>>,
     },
 }
 
@@ -379,6 +411,21 @@ pub enum ServerToAgent {
         /// and only on one that said so. `Some(true)` from such a server; `None` from an older one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         secure_desktop: Option<bool>,
+        /// The server takes [`AgentToServer::PauseState`] and the `agent_event` `pause_changed`: the
+        /// agent sends them on this connection, and only on one that said so. `Some(true)` from such
+        /// a server; `None` from an older one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pause_state: Option<bool>,
+        /// The server takes the `agent_event` `game_line`: the agent sends it on this connection, and
+        /// only on one that said so. `Some(true)` from such a server; `None` from an older one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        game_line: Option<bool>,
+        /// [`WAY_RU`]: the server sees this PC's address as Russian, so the entry in Russia goes
+        /// first (`afklink_core::entry`). A string, so that a word this build does not know costs
+        /// neither the message nor the connection: it counts as none. Absent for every other PC and
+        /// from an older server.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        way: Option<String>,
     },
     /// The code to display. `expires_at` is a ceiling, not the expected lifetime.
     PairingCode {
@@ -420,6 +467,10 @@ pub enum ServerToAgent {
         request_id: String,
         reason: PairDeclineReason,
     },
+    /// The answer to [`AgentToServer::AccessReset`]: `ok` — nobody is bound to this PC any more.
+    AccessResetDone {
+        ok: bool,
+    },
     BindingAdded {
         telegram_user_id: i64,
         username: Option<String>,
@@ -443,6 +494,20 @@ pub enum ServerToAgent {
     },
     BindingRemoved {
         telegram_user_id: i64,
+    },
+    /// Why a guest already bound to this PC is one now: the agent replaces the `via` and `parties`
+    /// it keeps for them. Never about the owner, never a new person, never a removal
+    /// ([`Self::BindingRemoved`]).
+    GuestReasons {
+        telegram_user_id: i64,
+        /// Whether the person has a personal reason now.
+        personal: bool,
+        /// The parties through which this person is a guest of this PC now (`party_id`s).
+        parties: Vec<String>,
+        /// The personal reason was taken away: this message is that news, and what came with it
+        /// goes even when `personal` says a new one was given since. On the wire `true` or absent.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        personal_ended: bool,
     },
     /// The PC's owner changed other than by a new binding: this account is the owner now and every
     /// other binding a guest; `None` (`null` on the wire, never absent) — the PC has no owner. The
@@ -523,6 +588,10 @@ pub enum ServerToAgent {
         /// older than device keys. Never logged.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nonce_pc: Option<String>,
+        /// The relay this PC may open for itself in this session; the server names one only to an
+        /// agent whose hello said `pc_relay`. Its credential lives 15 minutes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pc_relay: Option<PcRelayWire>,
     },
     /// The viewer's SDP, relayed.
     Sdp {
@@ -568,6 +637,7 @@ impl AgentToServer {
             Self::AgentAuth { .. } => "agent_auth",
             Self::RequestPairing => "request_pairing",
             Self::PairingCancel => "pairing_cancel",
+            Self::AccessReset {} => "access_reset",
             Self::PairResponse { .. } => "pair_response",
             Self::DeviceName { .. } => "device_name",
             Self::SessionNonces { .. } => "session_nonces",
@@ -586,6 +656,7 @@ impl AgentToServer {
             Self::AgentGoodbye { .. } => "agent_goodbye",
             Self::AgentEvent(_) => "agent_event",
             Self::SecureDesktopOngoing { .. } => "secure_desktop_ongoing",
+            Self::PauseState { .. } => "pause_state",
         }
     }
 
@@ -618,8 +689,10 @@ impl ServerToAgent {
             Self::PairingCode { .. } => "pairing_code",
             Self::PairRequest { .. } => "pair_request",
             Self::PairCancelled { .. } => "pair_cancelled",
+            Self::AccessResetDone { .. } => "access_reset_done",
             Self::BindingAdded { .. } => "binding_added",
             Self::BindingRemoved { .. } => "binding_removed",
+            Self::GuestReasons { .. } => "guest_reasons",
             Self::OwnerChanged { .. } => "owner_changed",
             Self::OwnerRequestState { .. } => "owner_request_state",
             Self::PartyJoin { .. } => "party_join",
@@ -689,10 +762,13 @@ mod tests {
                 boot_id: None,
                 last_exit: None,
                 hw: None,
+                stun_all: Some(true),
+                pc_relay: Some(true),
             },
             AgentToServer::AgentAuth { signature: s() },
             AgentToServer::RequestPairing,
             AgentToServer::PairingCancel,
+            AgentToServer::AccessReset {},
             AgentToServer::PairResponse {
                 request_id: s(),
                 accept: true,
@@ -729,6 +805,7 @@ mod tests {
                 session_id: s(),
                 sdp_type: SdpType::Answer,
                 sdp: s(),
+                on_pause: Some(true),
             },
             AgentToServer::Ice {
                 session_id: s(),
@@ -760,6 +837,10 @@ mod tests {
                 desktop: crate::SecureDesktopKind::Uac,
                 at: 1,
             },
+            AgentToServer::PauseState {
+                paused: true,
+                pass: Some(vec![s()]),
+            },
         ];
         for m in &outgoing {
             let v = serde_json::to_value(m).expect("serialises");
@@ -775,6 +856,9 @@ mod tests {
                 grant_token: Some(true),
                 party: Some(true),
                 secure_desktop: Some(true),
+                pause_state: Some(true),
+                game_line: Some(true),
+                way: Some(WAY_RU.into()),
             },
             ServerToAgent::PairingCode {
                 code: s(),
@@ -791,6 +875,7 @@ mod tests {
                 has_owner: None,
                 viewer_key: Some(serde_json::json!({})),
             },
+            ServerToAgent::AccessResetDone { ok: true },
             ServerToAgent::PairCancelled {
                 request_id: s(),
                 reason: PairDeclineReason::Declined,
@@ -805,6 +890,12 @@ mod tests {
             },
             ServerToAgent::BindingRemoved {
                 telegram_user_id: 1,
+            },
+            ServerToAgent::GuestReasons {
+                telegram_user_id: 1,
+                personal: false,
+                parties: vec![s()],
+                personal_ended: true,
             },
             ServerToAgent::OwnerChanged {
                 telegram_user_id: None,
@@ -834,6 +925,7 @@ mod tests {
                 },
                 quality_profile: None,
                 nonce_pc: Some(s()),
+                pc_relay: None,
             },
             ServerToAgent::Sdp {
                 session_id: s(),
@@ -1051,6 +1143,23 @@ mod tests {
         assert_eq!(parsed, none);
     }
 
+    /// `way` is read whatever word it carries, so a later server's word never costs the connection;
+    /// absent, nothing is made up or written back.
+    #[test]
+    fn a_way_this_build_does_not_know_does_not_cost_the_message() {
+        let ready = r#"{"type":"agent_ready","protocol_version":1,"min_supported_protocol":1,"bindings":[]}"#;
+        let msg: ServerToAgent = serde_json::from_str(ready).expect("an older server's");
+        assert!(matches!(msg, ServerToAgent::AgentReady { way: None, .. }));
+        assert_eq!(serde_json::to_string(&msg).expect("serialises"), ready);
+        for word in [WAY_RU, "mars"] {
+            let with = ready.replace('}', &format!(r#","way":"{word}"}}"#));
+            let msg: ServerToAgent = serde_json::from_str(&with).expect("parses");
+            assert!(
+                matches!(&msg, ServerToAgent::AgentReady { way: Some(way), .. } if way == word)
+            );
+        }
+    }
+
     /// Contract v2's fields are additive: a hello, an end and a report without them are exactly the
     /// old frames (no key, not `null`), and the old frames still read.
     #[test]
@@ -1063,6 +1172,8 @@ mod tests {
             boot_id: None,
             last_exit: None,
             hw: None,
+            stun_all: None,
+            pc_relay: None,
         };
         assert_eq!(
             serde_json::to_string(&hello).expect("serialises"),
@@ -1079,7 +1190,10 @@ mod tests {
                 hash: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),
                 vm: false,
                 parts: 2,
+                part_hashes: None,
             }),
+            stun_all: None,
+            pc_relay: None,
         };
         assert_eq!(
             serde_json::to_string(&with_hw).expect("serialises"),

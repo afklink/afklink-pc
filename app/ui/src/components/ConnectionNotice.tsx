@@ -1,15 +1,16 @@
 import type { TranslationKey } from "@afklink/i18n/pc";
-import { CloudOff, RotateCw, TriangleAlert } from "lucide-react";
+import { CloudOff, TriangleAlert } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useT } from "../i18n";
-import { type Refusal, retryConnection } from "../tauri";
+import { type Refusal, retryConnection, type StatusDto, type WayHint } from "../tauri";
 import { Button } from "./ui/button";
 import { Toast, type ToastSpec, ToastViewport } from "./ui/toast";
 
 /**
- * What the window says when the backend refuses this agent, two or three words each — in this toast
- * and in the zone under the hero while the access list has not come (`App`'s `BottomZone`).
+ * What the window says when the backend refuses this agent, two or three words each (`REFUSAL_HINT`
+ * goes under them) — in this toast and in the zone under the hero while the access list has not come
+ * (`App`'s `BottomZone`).
  */
 export const REFUSAL_TEXT: Record<Refusal, TranslationKey> = {
   replaced: "app.statusReplaced",
@@ -20,12 +21,47 @@ export const REFUSAL_TEXT: Record<Refusal, TranslationKey> = {
 };
 
 /**
- * Whether a press here can help — «Повторить» in this toast, «Переподключиться» in the zone. Not for
- * `outdated` (only an update) nor `blocked` (only an admin lifting the block); the agent's slow retry
- * runs all the same.
+ * The small line under a refusal's words, in the toast and in the zone alike. Only `replaced` has
+ * one: its two words do not say what is running, and closing that copy is the person's to do.
  */
-export function refusalOffersRetry(refusal: Refusal): boolean {
-  return refusal !== "outdated" && refusal !== "blocked";
+export const REFUSAL_HINT: Partial<Record<Refusal, TranslationKey>> = {
+  replaced: "app.statusReplacedAbout",
+};
+
+/** What keeps people out of this PC, and under it what to do about it. */
+export const WAY_HINT_TEXT: Record<WayHint, { text: TranslationKey; hint: TranslationKey }> = {
+  vpn: { text: "app.statusVpn", hint: "app.statusVpnAbout" },
+  pc_network: { text: "app.statusPcNetwork", hint: "app.statusPcNetworkAbout" },
+};
+
+/**
+ * The line under the toast's words, or undefined: only while the toast itself says the refusal
+ * (`ConnectionNotice` stands down for the zone's), or what keeps people out, which is said after a
+ * refusal and after no link. The hero makes room by it (`StatusHero`).
+ */
+export function noticeHint(
+  { refusal, offline, way_hint }: Pick<StatusDto, "refusal" | "offline" | "way_hint">,
+  refusalInZone: boolean,
+): TranslationKey | undefined {
+  if (refusal !== null) return refusalInZone ? undefined : REFUSAL_HINT[refusal];
+  return way_hint && !offline ? WAY_HINT_TEXT[way_hint].hint : undefined;
+}
+
+/**
+ * What a press here can do about a refusal, in this toast and in the zone alike: `retry` —
+ * «Повторить» here, «Переподключиться» there; `update` — «Обновить», which only opens «Обновления» in
+ * Settings (`outdated`: no retry brings back a build the server does not speak to); null — nothing
+ * (`blocked`: only an admin lifts the block). The agent's slow retry runs all the same.
+ */
+export function refusalAction(refusal: Refusal): "retry" | "update" | null {
+  switch (refusal) {
+    case "outdated":
+      return "update";
+    case "blocked":
+      return null;
+    default:
+      return "retry";
+  }
 }
 
 /**
@@ -37,9 +73,9 @@ const PRESS_HOLD_MS = 500;
 
 /**
  * The connection toast: nothing while connected, "no connection" once the agent has been
- * reconnecting for a while, and — while the backend refuses this agent — why, with Retry (not for
- * `outdated`, which only an update fixes, nor for `blocked`, which only an admin lifting the block
- * does — the agent's slow retry finds that by itself). Each
+ * reconnecting for a while, and — while the backend refuses this agent — why, with Retry, or with
+ * «Обновить» for `outdated`, which only an update fixes (nothing for `blocked`: only an admin lifts
+ * the block, and the agent's slow retry finds that by itself — `refusalAction`). Each
  * stays for as long as its condition lasts and leaves when it ends; none times out, since each is
  * still true while shown. Server trouble only: the kill switch's pause is not a condition of the
  * link but a mode the owner chose, and lives where it was chosen — the footer turns into
@@ -60,21 +96,30 @@ const PRESS_HOLD_MS = 500;
  * where it helps (`App`'s `BottomZone`, Rust's zone `refused`) — so the toast stands down then
  * (`refusalInZone`), rather than say it twice with two buttons (the owner's call). Once the list is
  * known, from wherever, the zone shows it, and a refusal is the toast's again.
+ *
+ * Last, with the link up and no refusal: why nobody could reach this PC (`StatusDto.way_hint`), with
+ * what to do under it and no press. The agent takes it back.
  */
 export function ConnectionNotice({
   offline,
   refusal,
+  wayHint,
   refusalInZone,
   onRetried,
+  onUpdate,
   className,
 }: {
   /** The link has been down long enough to say so (`StatusDto.offline`). */
   offline: boolean;
   refusal: Refusal | null;
+  /** Why nobody could reach this PC (`StatusDto.way_hint`). */
+  wayHint: WayHint | null;
   /** The zone under the hero is showing this refusal: no toast for it. */
   refusalInZone: boolean;
   /** Re-read the status after Retry rather than waiting for the next poll. */
   onRetried: () => void;
+  /** «Обновить»: Settings at «Обновления». */
+  onUpdate: () => void;
   /** Where the toast sits (`ToastViewport`). */
   className?: string | undefined;
 }) {
@@ -119,30 +164,45 @@ export function ConnectionNotice({
   };
 
   // Amber belongs to the pairing request's countdown alone: a link that is down is an Ash mark (it
-  // heals by itself), a refusal a Cut one (it waits for the owner's Retry).
+  // heals by itself), a refusal a Cut one (it waits for the owner).
   // A refusal the zone is showing leaves no toast at all (not the offline one either).
   let toast: ToastSpec | null = null;
   if (refusal !== null && !standDown) {
+    const action = refusalAction(refusal);
+    const hint = REFUSAL_HINT[refusal];
     toast = {
       id: refusal,
       icon: <TriangleAlert className="text-danger" />,
       text: t(REFUSAL_TEXT[refusal]),
-      // No Retry for `outdated`: the server does not speak this build's protocol, and only an
-      // update brings it back (the agent still tries every 15 minutes, for a server rollback). None
-      // for `blocked` either: an admin blocked this PC, and a retry cannot help — the agent's own
-      // every 15 minutes sees the block lifted (app.statusDeviceBlocked's comment in the contract).
-      action: refusalOffersRetry(refusal) ? (
-        <Button size="sm" aria-disabled={pending || undefined} onClick={retry}>
-          <RotateCw aria-hidden="true" />
-          {t("common.retry")}
-        </Button>
-      ) : undefined,
+      hint: hint && t(hint),
+      // Words alone on the buttons: with an icon in «Повторить» the refusal's own words are cut in
+      // the 340 px window. «Обновить» for `outdated`: the server does not speak this build's
+      // protocol, and only an update brings it back (the agent still tries every 15 minutes, for a
+      // server rollback). No button for `blocked`: an admin blocked this PC, and a retry cannot
+      // help — the agent's own every 15 minutes sees the block lifted.
+      action:
+        action === "retry" ? (
+          <Button size="sm" aria-disabled={pending || undefined} onClick={retry}>
+            {t("common.retry")}
+          </Button>
+        ) : action === "update" ? (
+          <Button size="sm" onClick={onUpdate}>
+            {t("app.outdatedUpdate")}
+          </Button>
+        ) : undefined,
     };
   } else if (refusal === null && offline) {
     toast = {
       id: "offline",
       icon: <CloudOff className="text-muted" />,
       text: t("app.statusDisconnected"),
+    };
+  } else if (refusal === null && wayHint !== null) {
+    toast = {
+      id: wayHint,
+      icon: <TriangleAlert className="text-muted" />,
+      text: t(WAY_HINT_TEXT[wayHint].text),
+      hint: t(WAY_HINT_TEXT[wayHint].hint),
     };
   }
 

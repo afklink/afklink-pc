@@ -5,6 +5,9 @@
  */
 
 import { describe, expect, test } from "bun:test";
+import { translator } from "@afklink/i18n/pc";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
 import {
   allowOffer,
@@ -15,7 +18,9 @@ import {
   ownerStepShown,
   pairAllowPress,
   pairPhase,
+  TrustedDeviceLine,
 } from "../src/components/PairRequestDialog";
+import { I18nProvider } from "../src/i18n";
 import type { PendingPairDto } from "../src/tauri";
 
 const AT = 1_731_300_000_000;
@@ -75,6 +80,15 @@ describe("«Разрешить» only where it lets the person connect (`allowOf
     }
   });
 
+  test("another person's device: why, where «Разрешить» is offered too", () => {
+    const r = request({ allow_gives: "connects", device_line: "other_person" });
+    const html = renderToStaticMarkup(
+      createElement(I18nProvider, null, createElement(TrustedDeviceLine, { request: r })),
+    );
+    expect(html).toContain(translator("en")("app.pairOtherPersonAbout"));
+    expect(html).not.toContain("text-attention");
+  });
+
   test("one table: every answer, its fact and step; «Разрешить» exactly when it connects", () => {
     const cases = [
       // [allow_gives, allow_connects, owner_here, fact, step]
@@ -84,7 +98,7 @@ describe("«Разрешить» only where it lets the person connect (`allowOf
       ["no_key", false, true, "app.pairNoKey", "app.pairNoKeyOwner"],
       ["session", false, false, "app.pairNotTrustedSession", "app.pairNotTrustedSessionAbout"],
       ["session", false, true, "app.pairNotTrustedSession", "app.pairNotTrustedSessionAbout"],
-      ["other_person", false, false, "app.trustedAttemptOtherPerson", null],
+      ["other_person", false, false, "app.trustedAttemptOtherPerson", "app.pairOtherPersonAbout"],
       ["list_closed", false, false, "app.pairListClosed", null],
       ["listed_waiting", false, false, "app.pairListedWaiting", "app.pairListedConfirm"],
     ] as const;

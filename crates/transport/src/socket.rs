@@ -19,6 +19,11 @@ pub(crate) enum PeerSocket {
     Shaped(ShapedSocket),
     /// A host-driven peer: the socket its host supplied. See `crate::host_peer`.
     Host(Box<dyn crate::host_peer::HostSocket>),
+    /// Given up: the session goes by the PC's own relay. Takes nothing and hears nothing.
+    Closed,
+    /// A test's NAT: the machine at the first address is seen at the second.
+    #[cfg(test)]
+    Nat(UdpSocket, SocketAddr, SocketAddr),
 }
 
 impl PeerSocket {
@@ -35,6 +40,9 @@ impl PeerSocket {
             Self::Direct(s) => s.send_to(buf, to).await,
             Self::Shaped(s) => s.send_to(buf, to),
             Self::Host(s) => s.send_to(buf, to).await,
+            Self::Closed => Err(io::ErrorKind::NotConnected.into()),
+            #[cfg(test)]
+            Self::Nat(s, real, seen) => s.send_to(buf, if to == *seen { *real } else { to }).await,
         }
     }
 
@@ -56,6 +64,12 @@ impl PeerSocket {
             Self::Direct(s) => s.recv_from(buf).await,
             Self::Shaped(s) => s.recv_from(buf).await,
             Self::Host(s) => s.recv_from(buf).await,
+            Self::Closed => std::future::pending().await,
+            #[cfg(test)]
+            Self::Nat(s, real, seen) => {
+                let (n, from) = s.recv_from(buf).await?;
+                Ok((n, if from == *real { *seen } else { from }))
+            }
         }
     }
 

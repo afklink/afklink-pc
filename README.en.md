@@ -89,16 +89,16 @@ confirm the Windows prompt. You can remove it in the same place.
 ## Privacy
 
 To run the service, the app sends the AFKLink server the PC's ID and public key, the app
-version, a hash of hardware identifiers, the PC's name, pairing and connection setup data,
+version, hashes of hardware identifiers, the PC's name, pairing and connection setup data,
 session statistics and app events. The statistics count input events by type, not which keys
 you press. Logs go to the server when you click “Send logs”. After a crash, a hang, a long loss
 of connection or a failed session, the app sends a short automatic report, unless the log level
 is “Off”.
 
-Video, input and, if the viewer turns on “Sync clipboard”, the clipboard go between the PC and
+Video, input and the clipboard (the viewer can turn clipboard sync on or off) go between the PC and
 your device directly, or through the AFKLink TURN relay when there is no direct path. WebRTC
-encrypts all of it. The AFKLink server decides who may connect, so it is part of the trust
-boundary: see [SECURITY.md](SECURITY.md#trust-model). “History” (who connected and when) stays on
+encrypts all of it. You decide who connects: turn on “Trusted devices”, and the PC itself
+lets in only confirmed devices ([SECURITY.md](SECURITY.md#trust-model)). “History” (who connected and when) stays on
 the PC; log files leave it only as described above.
 
 Everything the app sends, item by item: [PRIVACY.en.md](PRIVACY.en.md).

@@ -169,7 +169,13 @@ fn session(viewer: &Viewer, edit: impl Fn(&str) -> String) -> (String, Outcome, 
     api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
     api.add_channel("input".to_string());
     let (offer, pending) = api.apply().expect("an offer");
-    let sdp = edit(&offer.to_sdp_string());
+    let offer = offer.to_sdp_string();
+    // str0m draws the two mids at random and may draw one twice (1 in 216 000); a browser does not.
+    let mids: Vec<&str> = offer.lines().filter(|l| l.starts_with("a=mid:")).collect();
+    if mids[0] == mids[1] {
+        return session(viewer, edit);
+    }
+    let sdp = edit(&offer);
 
     let mut agent = peer_rtc_config(None).build(start);
     agent.add_local_candidate(Candidate::host(agent_addr(), "udp").expect("agent candidate"));

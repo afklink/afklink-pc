@@ -170,6 +170,54 @@ export type ViewerInputMode = (typeof VIEWER_INPUT_MODES)[number];
 export const KEYBOARD_STATES = ["hidden", "typing", "full"] as const;
 export type KeyboardState = (typeof KEYBOARD_STATES)[number];
 
+/**
+ * The card over a black picture that says what became of the game (`usage.game_cards`): which one was
+ * shown, by its meaning rather than its words (docs/design/game-closed-card.md in the umbrella).
+ *
+ *   closed_wait            closed, and the PC will try to launch the game by itself
+ *   closed_at_pc           closed, and the game's rule is `none`: only someone at the PC can start it
+ *   closed_late            closed under rule `launch`, and the PC launched nothing for 90 s
+ *   starting_late          the game's process has run without a window for 90 s
+ *   choose                 closed, and the PC waits for a window to be chosen
+ *   launching              the PC is launching the game
+ *   launching_late         the same, past the time a launch may take
+ *   stuck                  the loader the PC started never opened the game's window
+ *   failed                 the PC stopped launching the game; «Повторить» not pressed yet
+ *   failed_again           the same after «Повторить»
+ *   minimized              the game's window is minimized, and nothing in the session restores it
+ *   unfocused              the game's window is behind another one and a press on the card brings it
+ *                          back (`hb.input_held` is `behind`)
+ *   no_game                no game is chosen on the PC
+ *   launcher_closed        the launcher cannot be shown
+ *   launcher_failed        the PC failed to open the launcher; «Повторить» not pressed yet
+ *   launcher_failed_again  the same after «Повторить»
+ */
+export const GAME_CARD_KINDS = [
+  "closed_wait",
+  "closed_at_pc",
+  "closed_late",
+  "starting_late",
+  "choose",
+  "launching",
+  "launching_late",
+  "stuck",
+  "failed",
+  "failed_again",
+  "minimized",
+  "unfocused",
+  "no_game",
+  "launcher_closed",
+  "launcher_failed",
+  "launcher_failed_again",
+] as const;
+export type GameCardKind = (typeof GAME_CARD_KINDS)[number];
+
+/**
+ * How long after «Повторить» the game's window still counts as brought back by it
+ * (`usage.game_retry_back.shown_ms`): 3 minutes.
+ */
+export const GAME_RETRY_BACK_MAX_MS = 180_000;
+
 /* --- how a session ended (§5) -------------------------------------------------------------- */
 
 /** Who ended a session (`sessions.ended_by`): written by the server, never sent. */
@@ -184,17 +232,21 @@ export type SessionEndedBy = (typeof SESSION_ENDED_BY)[number];
  *                       the screen unmounted otherwise (`unmount`), the page hidden for good
  *                       (`pagehide`)
  *   peer_closed         the agent's peer closed: the viewer said goodbye on the data channel
- *                       (`viewer`), or str0m closed it by itself — ICE, DTLS, SDP (`rtc`)
+ *                       (`viewer`), or str0m closed it by itself — ICE, DTLS, SDP (`rtc`); or the
+ *                       agent ended a session that never connected, no server or relay reachable
+ *                       from its PC: through a tunnel (`vpn`) or not (`pc_network`)
  *   agent_disconnected  the server's own: the agent's socket did not come back within the grace
  *                       window. Its goodbye on that socket (`goodbye:<reason>`), the next process
  *                       saying the last one died (`crash`), or neither (`network`)
  *   viewer_disconnected the server's own: the viewer's socket did not come back within the grace
  *                       window. `hidden` — its page had said it was hidden (`viewer_visibility`), so
  *                       the window was the long one (10 min, not 20 s); none — the ordinary one
+ *   capture_error       the agent's: its Windows is older than the capture needs (`windows_old`), so
+ *                       no new session can help; none — any other failure to start the capture
  */
 export const SESSION_END_DETAILS = {
   viewer_closed: ["button", "back", "unmount", "pagehide"],
-  peer_closed: ["viewer", "rtc"],
+  peer_closed: ["viewer", "rtc", "vpn", "pc_network"],
   agent_disconnected: [
     "goodbye:quit",
     "goodbye:shutdown",
@@ -204,6 +256,7 @@ export const SESSION_END_DETAILS = {
     "network",
   ],
   viewer_disconnected: ["hidden"],
+  capture_error: ["windows_old"],
   // Viewer device keys (docs/design/viewer-device-keys-protocol.md §11; `KEY_END_REASONS` in
   // viewer-keys.ts): the agent's, and relayed to the viewer (`session_end.detail`). `key_unknown`,
   // `key_unconfirmed`, `key_revoked` and `fingerprint_changed` have none.
@@ -250,12 +303,13 @@ export type SessionEndDetailsByReason = typeof SESSION_END_DETAILS;
 
 /**
  * The details a client may send in `session_end.detail.ended_detail`: those of the reasons a client
- * ends with — the agent's device-key reasons among them. `agent_disconnected`'s and
+ * ends with — the agent's own reasons among them. `agent_disconnected`'s and
  * `viewer_disconnected`'s are the server's, derived from what it saw.
  */
 export const CLIENT_END_DETAILS = [
   ...SESSION_END_DETAILS.viewer_closed,
   ...SESSION_END_DETAILS.peer_closed,
+  ...SESSION_END_DETAILS.capture_error,
   ...SESSION_END_DETAILS.nonce_stale,
   ...SESSION_END_DETAILS.key_required,
   ...SESSION_END_DETAILS.admit_refused,
@@ -377,6 +431,28 @@ export const CONNECT_SIGNINGS = [
 ] as const;
 export type ConnectSigning = (typeof CONNECT_SIGNINGS)[number];
 
+/**
+ * Who the list's row said controls the PC at the tap (`connect_attempt.row_holder`):
+ *
+ *   none    nobody
+ *   owner   the PC's owner
+ *   guest   a guest
+ *   mine    this account's own session, whatever its role
+ *
+ * Absent: the row did not know (a server older than `DeviceInfo.holder`), or there was no row.
+ */
+export const CONNECT_ROW_HOLDERS = ["none", "owner", "guest", "mine"] as const;
+export type ConnectRowHolder = (typeof CONNECT_ROW_HOLDERS)[number];
+
+/**
+ * Where the connect was pressed, when not in the list of PCs (`connect_attempt.via`):
+ *
+ *   overview  a PC's row in the open viewer's overview, or the busy PC's question that answers such
+ *             a connect
+ */
+export const CONNECT_VIAS = ["overview"] as const;
+export type ConnectVia = (typeof CONNECT_VIAS)[number];
+
 /** Where «Подключить все» was pressed: the list of PCs, or the bot's button. */
 export const CONNECT_ALL_FROM = ["list", "bot"] as const;
 export type ConnectAllFrom = (typeof CONNECT_ALL_FROM)[number];
@@ -469,6 +545,11 @@ export const STACK_HASH_PATTERN = /^[0-9a-f]{8,64}$/;
  *   pc_setting_changed       the owner changed a setting on the PC (`PC_SETTING_KEYS`)
  *   secure_desktop_ended     an episode of the PC's input on another Windows desktop (a UAC prompt,
  *                            the lock screen; `secure-desktop.ts`) ended — in a session or not
+ *   pause_changed            the PC was paused, or its pause lifted (`PAUSE_SOURCES`)
+ *   pairing_panel_closed     the PC window's pairing panel (the code and its QR) closed: one per
+ *                            opening, however it closed (`PAIRING_PANEL_ENDS`)
+ *   game_line                the line about a game on the AFKLink window's main view was shown,
+ *                            pressed or dismissed (`GAME_LINES`, `GAME_LINE_ACTS`)
  */
 export const AGENT_EVENT_KINDS = [
   "agent_started",
@@ -477,6 +558,9 @@ export const AGENT_EVENT_KINDS = [
   "driver_install_finished",
   "pc_setting_changed",
   "secure_desktop_ended",
+  "pause_changed",
+  "pairing_panel_closed",
+  "game_line",
 ] as const;
 export type AgentEventKind = (typeof AGENT_EVENT_KINDS)[number];
 
@@ -484,14 +568,45 @@ export type AgentEventKind = (typeof AGENT_EVENT_KINDS)[number];
 export const PC_SETTING_KEYS = [
   "game_only",
   "game_only_for_guests",
+  /** Whether the owner's list of who sees the whole screen has someone (a boolean, never who). */
+  "whole_screen_guests",
   "game_helper",
   /** Whether some game of the owner's list has the rule «Открывать лаунчер» (a boolean). */
   "game_launcher",
   "autostart",
   "auto_update",
   "log_level",
+  /** «Затемнять монитор» and «Не давать ПК засыпать» (booleans). */
+  "dark_screen",
+  "keep_awake",
 ] as const;
 export type PcSettingKey = (typeof PC_SETTING_KEYS)[number];
+
+/**
+ * Where at the PC the pause was set or lifted (`pause_changed.source`):
+ *
+ *   window  the AFKLink window
+ *   tray    the tray icon's menu
+ *   hotkey  the emergency stop's keys
+ *   cli     the command line, a start with `--paused` included
+ */
+export const PAUSE_SOURCES = ["window", "tray", "hotkey", "cli"] as const;
+export type PauseSource = (typeof PAUSE_SOURCES)[number];
+
+/**
+ * Which line about a game the main view of the AFKLink window showed (`game_line.line`):
+ *
+ *   closed      the game was closed during the session (`app.homeGameWasClosed`)
+ *   failed      the game would not launch (`app.gameHelperGaveUp`)
+ *   offer       the offer to launch the game by itself (`app.homeOfferAutoLaunch`)
+ *   permission  the auto-launch needs a permission (`app.homeHelperPermission`)
+ */
+export const GAME_LINES = ["closed", "failed", "offer", "permission"] as const;
+export type GameLine = (typeof GAME_LINES)[number];
+
+/** What became of that line (`game_line.act`): it appeared, its button was pressed, its cross was. */
+export const GAME_LINE_ACTS = ["shown", "pressed", "dismissed"] as const;
+export type GameLineAct = (typeof GAME_LINE_ACTS)[number];
 
 /** How an update ended (`update_finished.outcome`). */
 export const UPDATE_OUTCOMES = ["confirmed", "rolled_back"] as const;
@@ -500,6 +615,35 @@ export type UpdateOutcome = (typeof UPDATE_OUTCOMES)[number];
 /** How the driver's installer ended (`driver_install_finished.outcome`): `cancelled` — UAC declined. */
 export const DRIVER_INSTALL_OUTCOMES = ["ok", "failed", "cancelled"] as const;
 export type DriverInstallOutcome = (typeof DRIVER_INSTALL_OUTCOMES)[number];
+
+/**
+ * What closed the PC window's pairing panel (`pairing_panel_closed.end`):
+ *
+ *   redeemed       someone entered the code
+ *   paired         the PC was paired
+ *   expired        the code reached its ceiling
+ *   closed         the panel's own close
+ *   window_closed  the main window was closed to the tray
+ *
+ * A panel still open when the program quits, crashes or updates is not counted.
+ */
+export const PAIRING_PANEL_ENDS = [
+  "redeemed",
+  "paired",
+  "expired",
+  "closed",
+  "window_closed",
+] as const;
+export type PairingPanelEnd = (typeof PAIRING_PANEL_ENDS)[number];
+
+/**
+ * Whether the panel withheld the code, its QR and its link (`pairing_panel_closed.code`), as it does
+ * while a session other than the owner's from a confirmed device runs: `visible` — never in this
+ * opening, whether or not a code came at all; `withheld` — a placeholder stood in their place for at least part of it. Never the code
+ * itself.
+ */
+export const PAIRING_PANEL_CODES = ["visible", "withheld"] as const;
+export type PairingPanelCode = (typeof PAIRING_PANEL_CODES)[number];
 
 /**
  * A short identifier the agent names a step, a reason or a code by (`driver_install_finished.step`,
@@ -542,14 +686,56 @@ export const VIEWER_CLIENT_ERROR_PATH = "/api/viewer/client-error";
 export const VIEWER_FOREIGN_HOST_PATH = "/api/viewer/foreign-host";
 
 /**
- * `POST` target of the website's download beacon: «Скачать для Windows» went, and the browser fetched
- * the exe (`download_sent`, `via` `site`; `DOWNLOAD_VIAS`). Signed in as every viewer route — the
- * session cookie with its Origin check, `fetch` with `keepalive` so leaving the page does not cancel
- * it. Body `ViewerDownloadRequest` (`metrics-wire.ts`): the release's version when the page knows it
- * (`latest.json`). `204` when taken; a version not of the agent's form is left out of the event, never a
- * reason to lose the download.
+ * `POST` target of the download beacon: «Скачать для Windows» was pressed, and the browser went for the
+ * exe (`download_sent`, `via` by the sign-in: `app` — the Mini App, `site` — the website;
+ * `DOWNLOAD_VIAS`). Signed in as every viewer route, `fetch` with `keepalive` so leaving the page does
+ * not cancel it. The body is not read. `204`.
  */
 export const VIEWER_DOWNLOAD_PATH = "/api/viewer/download";
+
+/**
+ * `POST` target of «Прислать файл в чат» (docs/design/get-program.md in the umbrella): the bot sends the
+ * exe to the signed-in person's own chat. Signed in as every viewer route; no body — one sent is not
+ * read, so nobody else can be named. Always `200` with `SendFileResponse` (`metrics-wire.ts`) once the
+ * sign-in passed; answered within `SEND_FILE_WAIT_MS`. Ask for the right to write first, send once and
+ * do not repeat it by itself.
+ */
+export const VIEWER_SEND_FILE_PATH = "/api/viewer/send-file";
+
+/** How long the server holds a `VIEWER_SEND_FILE_PATH` request before it answers `wait`. */
+export const SEND_FILE_WAIT_MS = 5_000;
+
+/**
+ * What came of a `VIEWER_SEND_FILE_PATH` request (`SendFileResponse.result`):
+ *
+ *   sent          Telegram took the file; or it came to this chat moments ago
+ *   wait          the file is still on its way (a slow upload, or another request a moment ago): the
+ *                 sending goes on, and if it fails the bot says so in the chat
+ *   cannot_write  the bot may not write to the person: blocked, or never allowed to
+ *   unavailable   there is no file to send, or no bot
+ *   failed        Telegram did not take it
+ */
+export const SEND_FILE_RESULTS = ["sent", "wait", "cannot_write", "unavailable", "failed"] as const;
+export type SendFileResult = (typeof SEND_FILE_RESULTS)[number];
+
+/**
+ * `POST` target of the count of the «get the program» block (`get_program`; body `GetProgram`,
+ * `metrics-wire.ts`), signed in as every viewer route, `fetch` with `keepalive`. `204` when taken;
+ * past the account's attempts budget, `429 rate_limited`. The page only logs the answer.
+ */
+export const VIEWER_GET_PROGRAM_PATH = "/api/viewer/get-program";
+
+/**
+ * What happened in the block (`get_program.action`): `shown` — once per opening; `send_file` — «Прислать
+ * файл в чат»; `copy` / `share` — the page's address; `code` — «Ввести код». «Скачать для Windows» is
+ * not here: it is `download_sent` (`VIEWER_DOWNLOAD_PATH`).
+ */
+export const GET_PROGRAM_ACTIONS = ["shown", "send_file", "copy", "share", "code"] as const;
+export type GetProgramAction = (typeof GET_PROGRAM_ACTIONS)[number];
+
+/** The device the page is on (`get_program.place`): `here` — Windows; `elsewhere` — any other, or unknown. */
+export const PROGRAM_PLACES = ["here", "elsewhere"] as const;
+export type ProgramPlace = (typeof PROGRAM_PLACES)[number];
 
 /**
  * Bounds every client keeps to. Past one, the whole frame is malformed and lost (`bad_message`), the
@@ -586,9 +772,10 @@ export const TELEMETRY_LIMITS = {
 
 /*
  * «Как прошёл сеанс?» in the viewer (the Mini App and the website): a one-tap
- * 👍/👎 when the person leaves a session themselves (`exit`) or on an ordinary end card (`end`). The
- * client alone decides whether to ask (`decideRating` in the Mini App, with `RATING_SKIP_PAUSE_MS`);
- * the server only bounds what it records (`RATING_LIMITS`). Each answer is a
+ * 👍/👎 when the person leaves a session themselves with the picture on screen (`exit`). The client
+ * alone decides whether to ask (`decideRating` in the Mini App, with the pauses below:
+ * `RATING_ANSWER_PAUSE_MS`, `RATING_SKIP_PAUSE_MS`, `RATING_STREAK_PAUSE_MS`); the server only bounds
+ * what it records (`RATING_LIMITS`). Each answer is a
  * `session_rated` product event — no table of its own. Codes and numbers only, never a person's words.
  */
 
@@ -605,7 +792,7 @@ export const VIEWER_RATING_PATH = "/api/viewer/rating";
 
 /**
  * The answer (`session_rated.answer`): 👍 `good`, 👎 `bad`, or `skipped` — the question was shown and
- * left (the end card closed, «К списку», the page hidden) without either.
+ * left («Пропустить», «Назад», the page hidden) without either.
  */
 export const RATING_ANSWERS = ["good", "bad", "skipped"] as const;
 export type RatingAnswer = (typeof RATING_ANSWERS)[number];
@@ -620,8 +807,9 @@ export type RatingReason = (typeof RATING_REASONS)[number];
 
 /**
  * Where the question was asked (`session_rated.place`): `exit` — the person left the session
- * themselves («Отключиться», «Назад»; the card over the last frame), `end` — the row «Оцени сеанс» on
- * an ordinary end card, for an end not of the person's making.
+ * themselves («Отключиться», «Назад»; the card over the last frame), the only place it is asked now.
+ * `end` — the row «Оцени сеанс» an ordinary end card had until December 2026: tabs opened before that
+ * still send it and stored events hold it, so it stays in the list.
  */
 export const RATING_PLACES = ["exit", "end"] as const;
 export type RatingPlace = (typeof RATING_PLACES)[number];
@@ -629,9 +817,9 @@ export type RatingPlace = (typeof RATING_PLACES)[number];
 /**
  * Bounds of the rating. The first two are the server's: a session takes at most `perSession` events
  * (👎, then its reason, then its report: three at most for a real one) and an account at most
- * `perAccountPerDay` a UTC day — only against a loop: the client asks after every session with a
- * picture, so an active player answers a few dozen a day at most; past either, `429`. The rest bound
- * the body (`sessionRatingSchema`).
+ * `perAccountPerDay` a UTC day — only against a loop: the client pauses for a day or more after each
+ * question, so a person's devices send a few a day at most; past either, `429`. The rest bound the
+ * body (`sessionRatingSchema`).
  */
 export const RATING_LIMITS = {
   /** `session_rated` events one session takes. */
@@ -642,17 +830,24 @@ export const RATING_LIMITS = {
   visitVisibleMsMax: TELEMETRY_LIMITS.sessionMs,
   /** Sessions in one visit (`visit_sessions`): a visit spans reconnects. */
   visitSessionsMax: 64,
-  /** This device's count of asks (`ask_n`): years of a question after every session. */
+  /** This device's count of asks (`ask_n`): far more than the pauses let a device reach. */
   askNMax: 100_000,
 } as const;
 
-/**
- * How often one device is asked (`decideRating`). The card on the person's own exit (`exit`) is asked after every visit with a
- * picture, of any length; once it is skipped, it is not asked for this long from that skip. An answer
- * (👍 or 👎) sets no pause. The row on an end card (`end`) is always offered: its skip sets no pause and
- * this pause does not hide it. The device keeps only the time of its last skipped `exit`.
+/*
+ * How often one device is asked (`decideRating`): on the person's own exit with
+ * the picture on screen, unless a pause since the last outcome still runs. A question shown counts as
+ * a skip from that moment, whatever closes it; the first 👍 or 👎 turns it into an answer.
  */
+
+/** Not asked for this long after a skip that is not the `RATING_SKIP_STREAK`th in a row. */
 export const RATING_SKIP_PAUSE_MS = 24 * 3_600_000;
+/** Not asked for this long after an answer (👍 or 👎), which also starts the count of skips anew. */
+export const RATING_ANSWER_PAUSE_MS = 3 * 24 * 3_600_000;
+/** This many skips in a row make the pause `RATING_STREAK_PAUSE_MS`; after it the count starts anew. */
+export const RATING_SKIP_STREAK = 3;
+/** Not asked for this long after the `RATING_SKIP_STREAK`th skip in a row. */
+export const RATING_STREAK_PAUSE_MS = 7 * 24 * 3_600_000;
 
 /* --- confirming this device ---------------------------------------------------------------- */
 
@@ -666,3 +861,57 @@ export const RATING_SKIP_PAUSE_MS = 24 * 3_600_000;
  * with `summary.key_verdict` `signed`.
  */
 export const VIEWER_KEY_CONFIRM_PATH = "/api/viewer/key-confirm";
+
+/* --- leaving a party ----------------------------------------------------------------------- */
+
+/**
+ * `POST` target of the party's exit sheet shown (`partyExitOpenedSchema`, `metrics-wire.ts`), signed in
+ * as every viewer route, `fetch` with `keepalive`. `204` when taken, every time it is shown; past the
+ * account's attempts budget, `429 rate_limited`. The party is the page's word, not checked: the person
+ * may have left it before this arrives. The page only logs the answer (a server older than the path
+ * answers `404`).
+ */
+export const VIEWER_PARTY_EXIT_PATH = "/api/viewer/party-exit";
+
+/**
+ * Where the sheet was opened from (`party_exit_opened.from`): the «⋯» of the party's section in the
+ * list, the «⋯» of the party's screen, the button under its people.
+ */
+export const PARTY_EXIT_FROMS = ["section", "menu", "button"] as const;
+export type PartyExitFrom = (typeof PARTY_EXIT_FROMS)[number];
+
+/**
+ * Whom the sheet was for, as the page saw the party (`party_exit_opened.as`):
+ *
+ *   member          not the leader, a named new leader included
+ *   leader          the leader, nobody else named: the sheet asks for a new one
+ *   leader_waiting  the leader, another named and not confirmed yet
+ *   last            alone in the party: leaving deletes it
+ */
+export const PARTY_EXIT_AS = ["member", "leader", "leader_waiting", "last"] as const;
+export type PartyExitAs = (typeof PARTY_EXIT_AS)[number];
+/* --- invites: «Ждём ответа», a link sent again --------------------------------------------- */
+
+/**
+ * `POST` target of what a viewer's page saw of invites (`inviteSeenSchema`, `metrics-wire.ts`), signed
+ * in and sent as `VIEWER_KEY_CONFIRM_PATH`: `waiting_shown` — «Ждём ответа» stood over the list, once a
+ * page load; `resent` — a kept invite's second share ended in Telegram (the website sends none). `204` when taken; past the account's
+ * attempts budget, `429 rate_limited`. The page only logs the answer (an older server: `404`).
+ */
+export const VIEWER_INVITE_SEEN_PATH = "/api/viewer/invite-seen";
+
+/** The most «Ждём ответа» rows one count says; the page says more as this. */
+export const INVITE_WAITING_COUNT_MAX = 20;
+
+/**
+ * How Telegram's share of an invite shared before, which had reached nobody, ended (`invite_resent`):
+ *
+ *   sent         it went
+ *   cancelled    the person closed the chooser again: it reached nobody
+ *   card_failed  Telegram itself answered that it refuses the bot's card this time (not the person's
+ *                cancel); its chooser with the link was tried in its place
+ *   unknown      anything else: no answer about the card (no such method, the call failed), or a newer
+ *                share was asked for before Telegram answered
+ */
+export const INVITE_RESENT_OUTCOMES = ["sent", "cancelled", "card_failed", "unknown"] as const;
+export type InviteResentOutcome = (typeof INVITE_RESENT_OUTCOMES)[number];

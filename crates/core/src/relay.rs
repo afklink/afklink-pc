@@ -153,8 +153,15 @@ pub(crate) fn class(msg: &AgentToServer) -> Class {
         // when the orchestrator hands it to a connection that takes it, and one that was due while
         // offline goes from there on the next connection if its episode still runs. Held here, it
         // could reach a newer connection whose server does not take it.
+        //
+        // An access reset is never held: delivered later, it would unbind whoever was paired since
+        // (`crate::agent::access_reset`).
+        //
+        // The PC's pause is kept by the server per connection, as the key mode: the current one goes
+        // on each connection that takes it (`Agent::send_pause_state`).
         AgentToServer::AgentEvent(_)
         | AgentToServer::SecureDesktopOngoing { .. }
+        | AgentToServer::PauseState { .. }
         | AgentToServer::SessionNonces { .. }
         | AgentToServer::KeyMode { .. }
         | AgentToServer::GrantToken { .. }
@@ -163,6 +170,7 @@ pub(crate) fn class(msg: &AgentToServer) -> Class {
         | AgentToServer::SessionStats { .. }
         | AgentToServer::Pong
         | AgentToServer::RequestPairing
+        | AgentToServer::AccessReset {}
         | AgentToServer::PairResponse { .. }
         | AgentToServer::DeviceName { .. }
         | AgentToServer::AgentHello { .. }
@@ -626,6 +634,7 @@ mod tests {
             session_id: session.into(),
             sdp_type: SdpType::Answer,
             sdp: "v=0".into(),
+            on_pause: None,
         }
     }
 
@@ -1109,6 +1118,11 @@ mod tests {
         assert_eq!(class(&AgentToServer::Pong), Class::Drop);
         assert_eq!(class(&AgentToServer::RequestPairing), Class::Drop);
         assert_eq!(class(&AgentToServer::PairingCancel), Class::Hold);
+        assert_eq!(
+            class(&AgentToServer::AccessReset {}),
+            Class::Drop,
+            "late, it would unbind a new owner"
+        );
         // A request to the owner and its withdrawal: a person pressed them.
         assert_eq!(
             class(&AgentToServer::OwnerRequest {

@@ -1012,6 +1012,30 @@ fn an_owner_keys_removal_and_a_reset_leave_the_parties() {
     assert!(dir.file().get("parties").is_none());
 }
 
+/// The access reset: the party is left, and its signed join does not bring the PC back — the signer is
+/// gone, and with the same key paired here again the join is over the token the reset replaced.
+#[test]
+fn a_join_signed_before_the_access_reset_is_refused_after_it() {
+    for strict in [true, false] {
+        let (owner, leader) = (Key::new(), Key::new());
+        let dir = Dir::new();
+        let before = GrantToken::fresh(GrantToken::default());
+        let mut pc = owner_pc(&dir, &owner, strict, &before.to_wire());
+        let old = join_of(&[2; 16], "Орлы", &leader, &before, &owner);
+        assert_eq!(pc.join(&old, 0), "ok");
+        let (reply, mut written) = tokio::sync::oneshot::channel();
+        pc.trusted.reset_access(reply);
+        pc.land();
+        assert_eq!(written.try_recv().unwrap(), Ok(1));
+        assert!(pc.store().saved_delegations().unwrap().is_empty());
+        assert_ne!(pc.token(), before);
+        assert_eq!(pc.join(&old, 0), "signer");
+        let again = Dir::new();
+        let mut paired = owner_pc(&again, &owner, strict, &pc.token().to_wire());
+        assert_eq!(paired.join(&old, 0), "stale");
+    }
+}
+
 /// A recovery of the owner key that signed a delegation: the delegation stays, its signer the
 /// replacing key; that key's «Удалить» is the leave then.
 #[test]

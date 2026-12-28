@@ -4,7 +4,9 @@
 //! orchestrator.
 
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
+use afklink_protocol::metrics::LayoutFollowCounts;
 use afklink_protocol::{GameWindowState, InputMessage};
 
 use crate::game::ScreenRect;
@@ -249,6 +251,19 @@ pub trait InputInjector: Send + Sync {
         }
     }
 
+    /// [`Self::inject_scoped`] for a session kept from AFKLink's own windows by `own`: an injector
+    /// that lets an event wait, or sends one again, asks it right before the event goes to the OS
+    /// ([`OwnWindows::may_land`]). The default hands the event over at once, as it was judged.
+    fn inject_guarded(
+        &self,
+        event: &InputMessage,
+        scope: &InputScope,
+        own: Option<Arc<dyn OwnWindows>>,
+    ) -> anyhow::Result<()> {
+        let _ = own;
+        self.inject_scoped(event, scope)
+    }
+
     /// Whether a press — a key-down or a button-down — handed to [`Self::inject_scoped`] with
     /// `scope` can leave anything held on the PC. A session's own ledger of what it holds
     /// (`crate::input_session`, the source of its own release) notes a press only when this says
@@ -281,9 +296,10 @@ pub trait InputInjector: Send + Sync {
     /// Whether the viewer's input reaches the window in front, and whether the input driver is
     /// there to make it ([`InputReach`]): read by each session's heartbeat once a second for its
     /// `no_driver` and `input_blocked`, and by the orchestrator at a session's start and end
-    /// (`crate::input_reach`). Cheap — a lock and a copy. The default, for an injector that cannot
-    /// tell (the bench's no-op, test doubles, `SendInput` off Windows): nothing known, nothing
-    /// blocked.
+    /// (`crate::input_reach`). Never waits for the driver: while it is busy, the last reading of it
+    /// stands (the heartbeat that asks also ends a session whose capture is stuck). The default, for
+    /// an injector that cannot tell (the bench's no-op, test doubles, `SendInput` off Windows):
+    /// nothing known, nothing blocked.
     fn input_reach(&self) -> InputReach {
         InputReach::default()
     }
@@ -312,6 +328,33 @@ pub trait InputInjector: Send + Sync {
     fn mouse_keys_on(&self) -> Option<bool> {
         None
     }
+}
+
+/// What keeps a session's input from AFKLink's own windows (`crate::own_windows`), asked by the
+/// injector at the instant an event goes to the OS: since it was let in, the event may have waited,
+/// the pointer moved, a window come forward, the viewer's role changed.
+pub trait OwnWindows: Send + Sync {
+    /// Whether anything is kept from the session now. If not, the injector need not make its input
+    /// wait until a move of ours shows, as a press judged where the cursor is must.
+    fn applies(&self) -> bool;
+
+    /// Whether `event` may land now; `windows` answers for this instant. False: it goes nowhere.
+    /// Releases always may.
+    ///
+    /// Called under the injector's own locks, so it takes only its own short ones, never over a
+    /// read of `windows`, and waits for nothing.
+    fn may_land(&self, event: &InputMessage, windows: &mut dyn LandingWindows) -> bool;
+}
+
+/// The windows an event would reach, read for [`OwnWindows::may_land`] by whoever is about to send
+/// it: like [`InputInjector::window_owner`], but callable under the injector's locks.
+pub trait LandingWindows {
+    /// The owners of the windows `target` may name now. For a pixel, the window under the cursor as
+    /// it shows; and a second, when the viewer just sent the pointer onto a pixel by name and it
+    /// does not show there.
+    fn owners(&mut self, target: WindowTarget) -> [Option<WindowOwner>; 2];
+    /// As [`InputInjector::mouse_keys_on`].
+    fn mouse_keys_on(&mut self) -> Option<bool>;
 }
 
 /// The window an input event would reach, as [`InputInjector::window_owner`] reads it.
@@ -394,6 +437,9 @@ pub struct InputReach {
     pub delivered: u64,
     /// How often `blocked` began.
     pub episodes: u64,
+    /// The PC's layout following what the viewer types as keys: counts since the first of the live
+    /// sessions began. `None`: nothing was typed as keys, or the injector does not follow.
+    pub layout: Option<LayoutFollowCounts>,
 }
 
 /// The most distinct keys one session may hold at once (KB-6). Ten fingers, and a driver that

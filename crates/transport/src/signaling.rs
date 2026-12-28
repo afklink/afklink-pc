@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use afklink_protocol::{
     agent_challenge_message, AgentToServer, BindingInfo, GoodbyeReason, ServerToAgent,
-    AGENT_CHALLENGE_NONCE_BYTES, PROTOCOL_VERSION,
+    AGENT_CHALLENGE_NONCE_BYTES, PROTOCOL_VERSION, WAY_RU,
 };
 
 /// How long a backend that pings at the fast cadence may say nothing at all before the connection
@@ -67,6 +67,12 @@ const CHALLENGE_REFUSED_REASON: &str = "challenge nonce must be 32 bytes";
 /// enough to lose them. A healthy connect takes well under a second even over a poor mobile link.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long one address of the name may take for TCP and TLS while another is left to try: a box
+/// that is down without refusing must not eat the whole attempt. The last address left (the only
+/// one, for a name with one) has all that remains of [`CONNECT_TIMEOUT`]. The upgrade is not in it:
+/// the gateway holds one for seconds on purpose while the server restarts.
+pub const ADDRESS_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// How long the handshake may hear nothing at all from the backend — no `challenge`, no
 /// `agent_ready`, not even its heartbeat ping — before the connection is given up as one that
 /// delivers nothing (seen behind a provider that let a socket to Cloudflare open and then froze
@@ -98,6 +104,8 @@ pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Limits {
     /// [`CONNECT_TIMEOUT`]: the name, TCP, TLS and the upgrade, together.
     pub connect: Duration,
+    /// [`ADDRESS_TIMEOUT`]: TCP and TLS to one address of the name, while another is left.
+    pub per_address: Duration,
     /// [`HANDSHAKE_SILENCE_LIMIT`]: from `agent_hello` on, between two frames of the handshake.
     pub handshake_silence: Duration,
     /// [`BACKEND_SILENCE_LIMIT`]: against a backend seen to ping at the fast cadence.
@@ -115,6 +123,7 @@ pub struct Limits {
 /// Production's limits.
 pub const LIMITS: Limits = Limits {
     connect: CONNECT_TIMEOUT,
+    per_address: ADDRESS_TIMEOUT,
     handshake_silence: HANDSHAKE_SILENCE_LIMIT,
     silence: BACKEND_SILENCE_LIMIT,
     legacy_silence: LEGACY_SILENCE_LIMIT,
@@ -226,6 +235,8 @@ pub struct HandshakeSilent {
     pub silent_for: Duration,
     /// Frames heard from the backend since the upgrade, its pings included.
     pub frames: u32,
+    /// The name has another address, which the next attempt tries first ([`LastFailed`]).
+    pub spare_address: bool,
 }
 
 impl std::fmt::Display for HandshakeSilent {
@@ -242,6 +253,39 @@ impl std::fmt::Display for HandshakeSilent {
 }
 
 impl std::error::Error for HandshakeSilent {}
+
+/// The network broke the connection between the upgrade and `agent_ready`: a reset, a stream that
+/// ended without a close frame, a write that failed or did not finish. In the `anyhow` chain
+/// [`connect`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakeBroken(pub String);
+
+impl std::fmt::Display for HandshakeBroken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the connection broke during the handshake: {}", self.0)
+    }
+}
+
+impl std::error::Error for HandshakeBroken {}
+
+/// A handshake's failure on `peer`: one of the network's puts the address last for the next
+/// attempt, and a silence learns whether the name has another (`spare_address`).
+fn handshake_failed(
+    mut error: anyhow::Error,
+    peer: std::net::SocketAddr,
+    spare_address: bool,
+    last_failed: &LastFailed,
+) -> anyhow::Error {
+    let silent = error.downcast_mut::<HandshakeSilent>();
+    let was_silent = silent.is_some();
+    if let Some(silent) = silent {
+        silent.spare_address = spare_address;
+    }
+    if was_silent || error.chain().any(|c| c.is::<HandshakeBroken>()) {
+        last_failed.note(peer);
+    }
+    error
+}
 
 /// Why a connection's pump ended ([`LinkEnd`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +339,38 @@ pub struct LinkEnd {
     pub frames: u64,
     /// From the end of the handshake to the end of the pump.
     pub lived: Duration,
+    /// The name has another address, which the next attempt tries first ([`LastFailed`]).
+    pub spare_address: bool,
+}
+
+/// The address of a name that failed last, by the network: the next attempt tries it after the
+/// name's others. One per name, shared by the attempts and checks of it. Its lock is held for one
+/// read or write, never across a wait.
+#[derive(Debug, Clone, Default)]
+pub struct LastFailed(Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>);
+
+impl LastFailed {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<std::net::SocketAddr>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `addr` failed: it goes last at the next attempt.
+    pub fn note(&self, addr: std::net::SocketAddr) {
+        tracing::debug!(%addr, "signaling: this address goes last at the next attempt");
+        *self.slot() = Some(addr);
+    }
+
+    /// `addrs` in the resolver's order from the one after the address that failed last, which so goes
+    /// to the end. Around the list and not that one alone put last: two that fail in turn would keep
+    /// a third from ever being tried.
+    fn order(&self, addrs: &mut [std::net::SocketAddr]) {
+        let last = *self.slot();
+        if let Some(at) = addrs.iter().position(|a| Some(*a) == last) {
+            addrs.rotate_left(at + 1);
+        }
+    }
 }
 
 /// Which silence limit fits the backend's heartbeat, learned from the gaps between its pings.
@@ -594,6 +670,8 @@ pub struct SignalingConfig {
     /// Contract v2's fields of `agent_hello`: the build, this process's boot id and how the
     /// previous one ended. Empty: the hello of every build before them.
     pub hello: HelloInfo,
+    /// Which address of a name with several goes last: the caller keeps it between attempts.
+    pub last_failed: LastFailed,
 }
 
 /// What `agent_hello` says beyond the device (contract v2): each optional, each left
@@ -605,7 +683,7 @@ pub struct HelloInfo {
     pub boot_id: Option<String>,
     pub last_exit: Option<afklink_protocol::AgentLastExit>,
     /// The invite-only beta: the PC's hardware fingerprint (`afklink_core::hw`), read once per
-    /// process. Its `Debug` hides the hash; the log names only its parts and the VM flag.
+    /// process. Its `Debug` hides every hash; the log names only its parts and the VM flag.
     pub hw: Option<afklink_protocol::AgentHw>,
 }
 
@@ -635,7 +713,7 @@ struct HealthInner {
 
 impl LinkHealth {
     /// A connection whose handshake just ended: heard from now, held to `limit`.
-    fn new(limit: Duration) -> Self {
+    pub(crate) fn new(limit: Duration) -> Self {
         Self {
             inner: Arc::new(HealthInner {
                 epoch: Instant::now(),
@@ -679,7 +757,7 @@ impl LinkHealth {
         self.inner.up.load(Ordering::Relaxed)
     }
 
-    fn heard(&self, at: Instant) {
+    pub(crate) fn heard(&self, at: Instant) {
         let ms = duration_ms(at.saturating_duration_since(self.inner.epoch));
         self.inner.heard_ms.fetch_max(ms, Ordering::Relaxed);
     }
@@ -731,6 +809,15 @@ pub struct Signaling {
     /// `agent_event` `secure_desktop_ended` (`afklink_core::secure_desktop`). `false` from a server
     /// older than them (the field absent).
     pub secure_desktop: bool,
+    /// `agent_ready.pause_state`: this connection takes the PC's `pause_state` and the `agent_event`
+    /// `pause_changed`. `false` from a server older than them (the field absent).
+    pub pause_state: bool,
+    /// `agent_ready.game_line`: this connection takes the `agent_event` `game_line`. `false` from a
+    /// server older than it (the field absent).
+    pub game_line: bool,
+    /// `agent_ready.way` is `ru`: the server sees this PC's address as Russian
+    /// (`afklink_core::entry`). `false` without the field, or with a word this build does not know.
+    pub way_ru: bool,
     /// Protocol window the backend reported. Kept so a mismatch is diagnosable
     /// from a log line rather than from a message that silently does nothing.
     pub server_protocol: (u32, u32),
@@ -756,11 +843,13 @@ pub async fn connect_with(
 ) -> Result<Signaling> {
     let started = std::time::Instant::now();
     let request = upgrade_request(&cfg)?;
-    let (mut ws, status, peer) = open(&cfg.url, request, limits).await?;
+    let (mut ws, status, reached) = open(&cfg.url, request, limits, &cfg.last_failed).await?;
+    let (peer, spare) = (reached.peer, reached.spare_address);
+    let failed = |e| handshake_failed(e, peer, spare, &cfg.last_failed);
     tracing::debug!(
         url = %cfg.url,
         status,
-        peer = %peer.map_or_else(|| "-".to_string(), |p| p.to_string()),
+        %peer,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "signaling websocket open; starting the handshake"
     );
@@ -778,10 +867,15 @@ pub async fn connect_with(
             boot_id: cfg.hello.boot_id.clone(),
             last_exit: cfg.hello.last_exit,
             hw: cfg.hello.hw.clone(),
+            // What this build's peer does with a list of STUN servers (`crate::webrtc`).
+            stun_all: Some(true),
+            // The same peer's `Tuning::pc_relay`.
+            pc_relay: Some(true),
         },
         limits.send,
     )
-    .await?;
+    .await
+    .map_err(failed)?;
     // The fingerprint by its parts and VM flag only: the hash never goes into a log.
     tracing::debug!(
         device_id = %cfg.device_id,
@@ -800,15 +894,17 @@ pub async fn connect_with(
     // Anything else is named by its wire type, never `{:?}`: whatever the server sent may carry a
     // pairing code or a TURN credential, and this error ends up in the log. A keep-alive `ping` is
     // not anything else: see `recv_handshake`.
-    let nonce_b64 =
-        match recv_handshake(&mut ws, "challenge", limits.handshake_silence, &mut heard).await? {
-            Some(ServerToAgent::Challenge { nonce }) => nonce,
-            Some(ServerToAgent::Error { code, message }) => {
-                return Err(refused(code, message, "challenge"));
-            }
-            Some(other) => bail!("expected challenge, got {}", other.kind()),
-            None => bail!("expected challenge, the backend closed the connection"),
-        };
+    let nonce_b64 = match recv_handshake(&mut ws, "challenge", limits.handshake_silence, &mut heard)
+        .await
+        .map_err(failed)?
+    {
+        Some(ServerToAgent::Challenge { nonce }) => nonce,
+        Some(ServerToAgent::Error { code, message }) => {
+            return Err(refused(code, message, "challenge"));
+        }
+        Some(other) => bail!("expected challenge, got {}", other.kind()),
+        None => bail!("expected challenge, the backend closed the connection"),
+    };
     let nonce = BASE64_STANDARD
         .decode(nonce_b64.as_bytes())
         .context("decode challenge nonce")?;
@@ -840,7 +936,8 @@ pub async fn connect_with(
         &AgentToServer::AgentAuth { signature: sig_b64 },
         limits.send,
     )
-    .await?;
+    .await
+    .map_err(failed)?;
     tracing::debug!(
         nonce_bytes = nonce.len(),
         message_bytes = message.len(),
@@ -848,93 +945,147 @@ pub async fn connect_with(
     );
 
     // Step 4: expect agent_ready.
-    let (initial_bindings, server_protocol, nonce_pool, grant_token, party, secure_desktop) =
-        match recv_handshake(&mut ws, "agent_ready", limits.handshake_silence, &mut heard).await? {
-            Some(ServerToAgent::AgentReady {
+    let (
+        initial_bindings,
+        server_protocol,
+        nonce_pool,
+        grant_token,
+        party,
+        secure_desktop,
+        pause_state,
+        game_line,
+        way_ru,
+    ) = match recv_handshake(&mut ws, "agent_ready", limits.handshake_silence, &mut heard)
+        .await
+        .map_err(failed)?
+    {
+        Some(ServerToAgent::AgentReady {
+            bindings,
+            protocol_version,
+            min_supported_protocol,
+            nonce_pool,
+            grant_token,
+            party,
+            secure_desktop,
+            pause_state,
+            game_line,
+            way,
+        }) => {
+            tracing::info!(
+                "backend speaks protocol {min_supported_protocol}..{protocol_version}, \
+                 this build speaks {PROTOCOL_VERSION}"
+            );
+            // Outside the window both sides still connect, and then disagree about messages; a
+            // warning here is the difference between a log that explains that and one that does not.
+            if !(min_supported_protocol..=protocol_version).contains(&PROTOCOL_VERSION) {
+                tracing::warn!(
+                    ours = PROTOCOL_VERSION,
+                    min_supported_protocol,
+                    protocol_version,
+                    "this build's protocol is outside the backend's window"
+                );
+            }
+            // Only the contract's literal `true` turns the pool on (spec §2.2).
+            let nonce_pool = nonce_pool == Some(true);
+            tracing::debug!(
+                nonce_pool,
+                "agent_ready: {}",
+                if nonce_pool {
+                    "the server keeps a nonce pool; session_nonces go on this connection"
+                } else {
+                    "no nonce pool (a server older than device keys); no session_nonces"
+                }
+            );
+            // The same for the grant token (spec §7 «Токен выдачи»): only a literal `true`.
+            let grant_token = grant_token == Some(true);
+            tracing::debug!(
+                grant_token,
+                "agent_ready: {}",
+                if grant_token {
+                    "the server takes the grant token; grant_token goes on this connection"
+                } else {
+                    "the server does not take the grant token (an older one); none sent"
+                }
+            );
+            // The same for the party messages (party spec §4.1): only a literal `true`.
+            let party = party == Some(true);
+            tracing::debug!(
+                party,
+                "agent_ready: {}",
+                if party {
+                    "the server takes the party messages; party_ack and party_state go on \
+                         this connection"
+                } else {
+                    "the server does not take the party messages (an older one); none sent"
+                }
+            );
+            // And the secure-desktop messages: only a literal `true`.
+            let secure_desktop = secure_desktop == Some(true);
+            tracing::debug!(
+                secure_desktop,
+                "agent_ready: {}",
+                if secure_desktop {
+                    "the server takes the secure-desktop messages; secure_desktop_ongoing and \
+                         the secure_desktop_ended events go on this connection"
+                } else {
+                    "the server does not take the secure-desktop messages (an older one); none \
+                         sent, and a finished episode's event is dropped rather than sent to it"
+                }
+            );
+            // And the pause: only a literal `true`.
+            let pause_state = pause_state == Some(true);
+            tracing::debug!(
+                pause_state,
+                "agent_ready: {}",
+                if pause_state {
+                    "the server takes the PC's pause; pause_state and pause_changed go on this \
+                         connection"
+                } else {
+                    "the server does not take the PC's pause (an older one); no pause_state, and \
+                         a pause_changed event is dropped rather than sent to it"
+                }
+            );
+            // And the main view's game line: only a literal `true`.
+            let game_line = game_line == Some(true);
+            tracing::debug!(
+                game_line,
+                "agent_ready: {}",
+                if game_line {
+                    "the server takes the game_line events; they go on this connection"
+                } else {
+                    "the server does not take the game_line events (an older one); they are \
+                         dropped rather than sent to it"
+                }
+            );
+            // Which entry this PC goes to first: only the contract's one word means anything.
+            let way_ru = way.as_deref() == Some(WAY_RU);
+            tracing::debug!(
+                way = way.as_deref().unwrap_or("-"),
+                "agent_ready: {}",
+                match (&way, way_ru) {
+                    (_, true) => "the server sees this PC in Russia: the RU entry goes first",
+                    (None, _) => "no word on the way (another country, or an older server)",
+                    (Some(_), _) => "a word on the way this build does not know: taken as none",
+                }
+            );
+            (
                 bindings,
-                protocol_version,
-                min_supported_protocol,
+                (min_supported_protocol, protocol_version),
                 nonce_pool,
                 grant_token,
                 party,
                 secure_desktop,
-            }) => {
-                tracing::info!(
-                    "backend speaks protocol {min_supported_protocol}..{protocol_version}, \
-                 this build speaks {PROTOCOL_VERSION}"
-                );
-                // Outside the window both sides still connect, and then disagree about messages; a
-                // warning here is the difference between a log that explains that and one that does not.
-                if !(min_supported_protocol..=protocol_version).contains(&PROTOCOL_VERSION) {
-                    tracing::warn!(
-                        ours = PROTOCOL_VERSION,
-                        min_supported_protocol,
-                        protocol_version,
-                        "this build's protocol is outside the backend's window"
-                    );
-                }
-                // Only the contract's literal `true` turns the pool on (spec §2.2).
-                let nonce_pool = nonce_pool == Some(true);
-                tracing::debug!(
-                    nonce_pool,
-                    "agent_ready: {}",
-                    if nonce_pool {
-                        "the server keeps a nonce pool; session_nonces go on this connection"
-                    } else {
-                        "no nonce pool (a server older than device keys); no session_nonces"
-                    }
-                );
-                // The same for the grant token (spec §7 «Токен выдачи»): only a literal `true`.
-                let grant_token = grant_token == Some(true);
-                tracing::debug!(
-                    grant_token,
-                    "agent_ready: {}",
-                    if grant_token {
-                        "the server takes the grant token; grant_token goes on this connection"
-                    } else {
-                        "the server does not take the grant token (an older one); none sent"
-                    }
-                );
-                // The same for the party messages (party spec §4.1): only a literal `true`.
-                let party = party == Some(true);
-                tracing::debug!(
-                    party,
-                    "agent_ready: {}",
-                    if party {
-                        "the server takes the party messages; party_ack and party_state go on \
-                         this connection"
-                    } else {
-                        "the server does not take the party messages (an older one); none sent"
-                    }
-                );
-                // And the secure-desktop messages: only a literal `true`.
-                let secure_desktop = secure_desktop == Some(true);
-                tracing::debug!(
-                    secure_desktop,
-                    "agent_ready: {}",
-                    if secure_desktop {
-                        "the server takes the secure-desktop messages; secure_desktop_ongoing and \
-                         the secure_desktop_ended events go on this connection"
-                    } else {
-                        "the server does not take the secure-desktop messages (an older one); none \
-                         sent, and a finished episode's event is dropped rather than sent to it"
-                    }
-                );
-                (
-                    bindings,
-                    (min_supported_protocol, protocol_version),
-                    nonce_pool,
-                    grant_token,
-                    party,
-                    secure_desktop,
-                )
-            }
-            Some(ServerToAgent::Error { code, message }) => {
-                return Err(refused(code, message, "agent_ready"));
-            }
-            Some(other) => bail!("expected agent_ready, got {}", other.kind()),
-            None => bail!("expected agent_ready, the backend closed the connection"),
-        };
+                pause_state,
+                game_line,
+                way_ru,
+            )
+        }
+        Some(ServerToAgent::Error { code, message }) => {
+            return Err(refused(code, message, "agent_ready"));
+        }
+        Some(other) => bail!("expected agent_ready, got {}", other.kind()),
+        None => bail!("expected agent_ready, the backend closed the connection"),
+    };
     tracing::debug!(
         bindings = initial_bindings.len(),
         frames = heard,
@@ -949,6 +1100,7 @@ pub async fn connect_with(
     let (goodbye_tx, mut goodbye_rx) = mpsc::unbounded_channel::<GoodbyeRequest>();
     let health = LinkHealth::new(PingCadence::new(limits).limit());
     let pump_health = health.clone();
+    let last_failed = cfg.last_failed.clone();
 
     tokio::spawn(async move {
         let health = pump_health;
@@ -1129,7 +1281,11 @@ pub async fn connect_with(
             received_bytes: bytes_in,
             frames: frames_in,
             lived: pump_started.elapsed(),
+            spare_address: spare,
         };
+        if cause == EndCause::Silence {
+            last_failed.note(peer);
+        }
         // Before `incoming` ends (below): whoever sees it end finds how it ended.
         health.set_end(end);
         health.ended();
@@ -1167,9 +1323,12 @@ pub async fn connect_with(
         grant_token,
         party,
         secure_desktop,
+        pause_state,
+        game_line,
+        way_ru,
         server_protocol,
         health,
-        peer,
+        peer: Some(peer),
     })
 }
 
@@ -1177,35 +1336,97 @@ pub async fn connect_with(
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// Open the WebSocket for `request` (to `url`, for the log): the name, TCP, TLS and the upgrade, one
-/// stage at a time, all within `limits.connect` from the start — so a failure says which stage it
-/// was and what went wrong there ([`ConnectFailed`]), and the TCP peer is known (which way the name
-/// led). The socket, the upgrade's status and the peer.
+/// A stream to the server, TLS done when the address asks for it.
+pub(crate) type Stream = tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>;
+
+/// Where the walk over a name's addresses ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reached {
+    /// The address that answered: which way the name led.
+    peer: std::net::SocketAddr,
+    /// The name has another one.
+    spare_address: bool,
+}
+
+/// Open the WebSocket for `request` (to `url`, for the log): the first of the name's addresses that
+/// takes TCP and TLS ([`Opening::dial`]), then the upgrade on it, once, in what is left of
+/// `limits.connect`. The socket, the upgrade's status and the address.
 async fn open(
     url: &str,
     request: tokio_tungstenite::tungstenite::handshake::client::Request,
     limits: Limits,
-) -> std::result::Result<(Socket, u16, Option<std::net::SocketAddr>), ConnectFailed> {
-    let started = Instant::now();
-    let deadline = tokio::time::Instant::now() + limits.connect;
-    let limit_ms = limits.connect.as_millis();
-    let fail = |stage: ConnectStage,
-                failure: ConnectFailure,
-                peer: Option<std::net::SocketAddr>,
-                detail: String| {
+    last_failed: &LastFailed,
+) -> std::result::Result<(Socket, u16, Reached), ConnectFailed> {
+    let opening = Opening::new(url, limits);
+    let (stream, reached) = opening.dial(request.uri(), last_failed).await?;
+    let upgrade = tokio_tungstenite::client_async(request, stream);
+    let (failure, detail) = match tokio::time::timeout_at(opening.deadline, upgrade).await {
+        Ok(Ok((ws, response))) => return Ok((ws, response.status().as_u16(), reached)),
+        Ok(Err(e)) => (ws_failure(&e), e.to_string()),
+        Err(_) => {
+            let limit_ms = limits.connect.as_millis();
+            let detail = format!("no answer within {limit_ms} ms (the upgrade); giving it up");
+            (ConnectFailure::Timeout, detail)
+        }
+    };
+    // Whatever the answer, a 4xx too: an address that always refuses must not stay ahead of one that
+    // failed once.
+    last_failed.note(reached.peer);
+    Err(opening.failed(ConnectStage::Upgrade, failure, Some(reached.peer), detail))
+}
+
+/// Whether the server's name answers: the lookup, TCP and TLS (the certificate verified as on any
+/// connection), and nothing more — no upgrade, no hello, so a connection this agent has elsewhere is
+/// not replaced. The address that answered.
+pub async fn reachable(
+    url: String,
+    limits: Limits,
+    last_failed: LastFailed,
+) -> std::result::Result<std::net::SocketAddr, ConnectFailed> {
+    let uri = url.parse().unwrap_or_default();
+    let (_stream, reached) = Opening::new(&url, limits).dial(&uri, &last_failed).await?;
+    Ok(reached.peer)
+}
+
+/// One attempt to open a connection.
+struct Opening<'a> {
+    url: &'a str,
+    started: Instant,
+    /// The end of the whole attempt.
+    deadline: tokio::time::Instant,
+    limits: Limits,
+}
+
+impl<'a> Opening<'a> {
+    fn new(url: &'a str, limits: Limits) -> Self {
+        Self {
+            url,
+            started: Instant::now(),
+            deadline: tokio::time::Instant::now() + limits.connect,
+            limits,
+        }
+    }
+
+    fn failed(
+        &self,
+        stage: ConnectStage,
+        failure: ConnectFailure,
+        peer: Option<std::net::SocketAddr>,
+        detail: String,
+    ) -> ConnectFailed {
         let failed = ConnectFailed {
-            url: url.to_string(),
+            url: self.url.to_string(),
             stage,
             failure,
-            elapsed: started.elapsed(),
+            elapsed: self.started.elapsed(),
             peer,
             detail,
         };
         // not-a-key-name: an HTTP status code
         tracing::debug!(
-            url,
+            url = self.url,
             stage = stage.as_str(),
-            failure = failed.failure.as_str(),
+            failure = failure.as_str(),
             status = match failure {
                 ConnectFailure::Status(code) => Some(code),
                 _ => None,
@@ -1216,104 +1437,190 @@ async fn open(
             "signaling: opening the connection failed"
         );
         failed
-    };
-    let (host, port) = match host_port(request.uri()) {
-        Some(hp) => hp,
-        None => {
-            return Err(fail(
-                ConnectStage::Dns,
+    }
+
+    /// Look up `uri`'s host and open a stream to it: TCP, and TLS for `wss`.
+    async fn dial(
+        &self,
+        uri: &tokio_tungstenite::tungstenite::http::Uri,
+        last_failed: &LastFailed,
+    ) -> std::result::Result<(Stream, Reached), ConnectFailed> {
+        let not_found = |failure, detail| self.failed(ConnectStage::Dns, failure, None, detail);
+        let tls = match uri.scheme_str() {
+            Some("wss") => true,
+            Some("ws") => false,
+            _ => {
+                let detail = "the address is not ws:// or wss://".into();
+                let (stage, failure) = (ConnectStage::Upgrade, ConnectFailure::Other);
+                return Err(self.failed(stage, failure, None, detail));
+            }
+        };
+        let Some((host, port)) = host_port(uri) else {
+            return Err(not_found(
                 ConnectFailure::Other,
-                None,
                 "the address has no host".into(),
-            ))
+            ));
+        };
+        let lookup = tokio::net::lookup_host((host.as_str(), port));
+        let mut addrs: Vec<std::net::SocketAddr> =
+            match tokio::time::timeout_at(self.deadline, lookup).await {
+                Ok(Ok(found)) => found.collect(),
+                Ok(Err(e)) => {
+                    return Err(not_found(
+                        ConnectFailure::NotResolved,
+                        format!("{host}: {e}"),
+                    ))
+                }
+                Err(_) => {
+                    let limit_ms = self.limits.connect.as_millis();
+                    let detail = format!("no answer within {limit_ms} ms (the name lookup)");
+                    return Err(not_found(ConnectFailure::Timeout, detail));
+                }
+            };
+        last_failed.order(&mut addrs);
+        tracing::debug!(
+            url = self.url,
+            %host,
+            addresses = %list(&addrs),
+            dns_ms = self.started.elapsed().as_millis() as u64,
+            "signaling: the name resolved; its addresses in turn, the one that failed last at the \
+             end"
+        );
+        self.walk(&addrs, tls.then_some(host.as_str()), last_failed)
+            .await
+    }
+
+    /// Try `addrs` in turn, each at most `limits.per_address` while another is left, until one takes
+    /// TCP and TLS (`tls` names the host the certificate is for). When none does, the failure that
+    /// says most: «no route» to one address (a PC without IPv6, say) never hides that another was
+    /// tried and dropped. The address of that failure goes last at the next attempt; before it, one
+    /// cut here at `limits.per_address`, which may only be slow and then has the rest of the time.
+    async fn walk(
+        &self,
+        addrs: &[std::net::SocketAddr],
+        tls: Option<&str>,
+        last_failed: &LastFailed,
+    ) -> std::result::Result<(Stream, Reached), ConnectFailed> {
+        let (mut told, mut cut) = (None, false);
+        for (i, &peer) in addrs.iter().enumerate() {
+            let last = i + 1 == addrs.len();
+            let left = self
+                .deadline
+                .saturating_duration_since(tokio::time::Instant::now());
+            let share = if last { left } else { self.limits.per_address };
+            let (stage, failure, detail) = match one_address(peer, tls, share.min(left)).await {
+                Ok(stream) => {
+                    tracing::debug!(
+                        url = self.url,
+                        %peer,
+                        elapsed_ms = self.started.elapsed().as_millis() as u64,
+                        "signaling: TCP and TLS are up"
+                    );
+                    let spare_address = addrs.len() > 1;
+                    return Ok((
+                        stream,
+                        Reached {
+                            peer,
+                            spare_address,
+                        },
+                    ));
+                }
+                Err(failure) => failure,
+            };
+            let no_route = failure == ConnectFailure::Unreachable;
+            let cut_here = failure == ConnectFailure::Timeout && !last;
+            if cut_here || !(cut || no_route) {
+                last_failed.note(peer);
+            }
+            cut |= cut_here;
+            let connected = (stage != ConnectStage::Tcp).then_some(peer);
+            let failed = self.failed(stage, failure, connected, detail);
+            if told.is_none() || !no_route {
+                told = Some(failed);
+            }
+        }
+        Err(told.unwrap_or_else(|| {
+            let (stage, failure) = (ConnectStage::Dns, ConnectFailure::NotResolved);
+            self.failed(stage, failure, None, "the name has no address".into())
+        }))
+    }
+}
+
+/// TCP and TLS to `addr` within `limit`; else the stage, what went wrong, and what the failing layer
+/// said.
+async fn one_address(
+    addr: std::net::SocketAddr,
+    tls: Option<&str>,
+    limit: Duration,
+) -> std::result::Result<Stream, (ConnectStage, ConnectFailure, String)> {
+    use ConnectStage::{Tcp, Upgrade};
+    let until = tokio::time::Instant::now() + limit;
+    let silent = |what| {
+        format!(
+            "no answer within {} ms ({what} to {addr})",
+            limit.as_millis()
+        )
+    };
+    let tcp = tokio::time::timeout_at(until, tokio::net::TcpStream::connect(addr))
+        .await
+        .map_err(|_| (Tcp, ConnectFailure::Timeout, silent("TCP")))?
+        .map_err(|e| (Tcp, io_failure(&e), format!("TCP to {addr}: {e}")))?;
+    let Some(host) = tls else {
+        return Ok(Stream::Plain(tcp));
+    };
+    tokio::time::timeout_at(until, shake_hands(host.to_string(), tcp))
+        .await
+        .map_err(|_| (Upgrade, ConnectFailure::Timeout, silent("TLS")))?
+        .map_err(|e| (Upgrade, ConnectFailure::Tls, format!("TLS to {addr}: {e}")))
+}
+
+/// TLS over `tcp` as the system does it, with its trusted roots and the certificate checked for
+/// `host`: the connector tokio-tungstenite would make for itself.
+async fn tls_to(
+    host: &str,
+    tcp: tokio::net::TcpStream,
+) -> std::result::Result<Stream, native_tls::Error> {
+    let connector = tokio_native_tls::TlsConnector::from(native_tls::TlsConnector::new()?);
+    connector.connect(host, tcp).await.map(Stream::NativeTls)
+}
+
+/// [`tls_to`], off the caller's thread: the system's handshake may block inside a poll, looking up a
+/// certificate chain. Dropping this future ends the handshake as soon as that poll returns, and the
+/// connection with it.
+pub(crate) async fn shake_hands(host: String, tcp: tokio::net::TcpStream) -> Result<Stream> {
+    let (_wanted, given_up) = tokio::sync::oneshot::channel::<()>();
+    let handshake = async move {
+        let shaking = async {
+            #[cfg(any(test, feature = "test-stall"))]
+            stall::here(&host);
+            tls_to(&host, tcp).await
+        };
+        tokio::select! {
+            done = shaking => Ok(done?),
+            _ = given_up => {
+                tracing::debug!("a TLS handshake given up");
+                anyhow::bail!("given up")
+            }
         }
     };
+    let runtime = tokio::runtime::Handle::current();
+    let handshake = tokio::task::spawn_blocking(move || runtime.block_on(handshake));
+    handshake.await.context("the TLS handshake's thread")?
+}
 
-    let addrs: Vec<std::net::SocketAddr> =
-        match tokio::time::timeout_at(deadline, tokio::net::lookup_host((host.as_str(), port)))
-            .await
-        {
-            Err(_) => {
-                return Err(fail(
-                    ConnectStage::Dns,
-                    ConnectFailure::Timeout,
-                    None,
-                    format!(
-                        "no answer within {limit_ms} ms (the name lookup); giving up this attempt"
-                    ),
-                ))
-            }
-            Ok(Err(e)) => {
-                return Err(fail(
-                    ConnectStage::Dns,
-                    ConnectFailure::NotResolved,
-                    None,
-                    format!("{host}: {e}"),
-                ))
-            }
-            Ok(Ok(found)) => found.collect(),
-        };
-    if addrs.is_empty() {
-        return Err(fail(
-            ConnectStage::Dns,
-            ConnectFailure::NotResolved,
-            None,
-            format!("{host}: no address"),
-        ));
-    }
-    let dns_ms = started.elapsed().as_millis() as u64;
+/// For tests, this crate's and the core's: a TLS handshake that blocks its thread inside a poll.
+#[cfg(any(test, feature = "test-stall"))]
+pub mod stall {
+    use std::time::Duration;
 
-    let tcp =
-        match tokio::time::timeout_at(deadline, tokio::net::TcpStream::connect(&addrs[..])).await {
-            Err(_) => {
-                return Err(fail(
-                    ConnectStage::Tcp,
-                    ConnectFailure::Timeout,
-                    None,
-                    format!(
-                        "no answer within {limit_ms} ms (TCP to {}); giving up this attempt",
-                        list(&addrs)
-                    ),
-                ))
-            }
-            Ok(Err(e)) => {
-                return Err(fail(
-                    ConnectStage::Tcp,
-                    io_failure(&e),
-                    None,
-                    format!("TCP to {}: {e}", list(&addrs)),
-                ))
-            }
-            Ok(Ok(tcp)) => tcp,
-        };
-    let peer = tcp.peer_addr().ok();
-    tracing::debug!(
-        url,
-        %host,
-        peer = %peer.map_or_else(|| "-".to_string(), |p| p.to_string()),
-        addresses = %list(&addrs),
-        dns_ms,
-        tcp_ms = started.elapsed().as_millis() as u64,
-        "signaling: TCP connected; TLS and the upgrade next"
-    );
+    /// The name whose handshake does: this machine's, so that it resolves.
+    pub const HOST: &str = "LOCALHOST";
+    pub const FOR: Duration = Duration::from_secs(2);
 
-    match tokio::time::timeout_at(deadline, tokio_tungstenite::client_async_tls(request, tcp)).await
-    {
-        Err(_) => Err(fail(
-            ConnectStage::Upgrade,
-            ConnectFailure::Timeout,
-            peer,
-            format!(
-                "no answer within {limit_ms} ms (TCP, TLS or the upgrade); giving up this attempt"
-            ),
-        )),
-        Ok(Err(e)) => Err(fail(
-            ConnectStage::Upgrade,
-            ws_failure(&e),
-            peer,
-            e.to_string(),
-        )),
-        Ok(Ok((ws, response))) => Ok((ws, response.status().as_u16(), peer)),
+    pub(super) fn here(host: &str) {
+        if host == HOST {
+            std::thread::sleep(FOR);
+        }
     }
 }
 
@@ -1743,7 +2050,7 @@ where
     <S as futures_util::Sink<Message>>::Error: std::fmt::Display,
 {
     match tokio::time::timeout(limit, send(ws, msg)).await {
-        Ok(written) => written,
+        Ok(written) => written.map_err(|e| HandshakeBroken(format!("{e:#}")).into()),
         Err(_) => {
             tracing::debug!(
                 kind = msg.kind(),
@@ -1751,11 +2058,11 @@ where
                 "signaling: a handshake write did not finish within the limit; the attempt is \
                  given up"
             );
-            bail!(
-                "{} not written within {} ms: the path takes nothing from this agent",
-                msg.kind(),
-                limit.as_millis()
-            )
+            let (kind, limit_ms) = (msg.kind(), limit.as_millis());
+            Err(HandshakeBroken(format!(
+                "{kind} not written within {limit_ms} ms: the path takes nothing from this agent"
+            ))
+            .into())
         }
     }
 }
@@ -1843,7 +2150,8 @@ where
     }
 }
 
-/// The next message of the handshake; `None` when the backend closed. Nothing at all — not a frame
+/// The next message of the handshake; `None` when the backend closed it with a close frame,
+/// [`HandshakeBroken`] when the network cut it. Nothing at all — not a frame
 /// of any kind — for `silence`: [`HandshakeSilent`].
 async fn recv<S>(
     ws: &mut S,
@@ -1856,8 +2164,19 @@ where
 {
     loop {
         let frame = match tokio::time::timeout(silence, ws.next()).await {
+            // Anything the socket itself failed with; a frame against the protocol is not that.
+            Ok(Some(Err(e)))
+                if matches!(e, tokio_tungstenite::tungstenite::Error::Io(_))
+                    || ws_failure(&e) != ConnectFailure::Other =>
+            {
+                return Err(HandshakeBroken(format!("waiting for {expected}: {e}")).into())
+            }
             Ok(Some(frame)) => frame,
-            Ok(None) => return Ok(None),
+            // After a close frame comes `Message::Close`; a stream that just ends was cut.
+            Ok(None) => {
+                let ended = format!("waiting for {expected}: the stream ended without a close");
+                return Err(HandshakeBroken(ended).into());
+            }
             Err(_) => {
                 tracing::debug!(
                     awaiting = expected,
@@ -1870,6 +2189,7 @@ where
                     awaiting: expected,
                     silent_for: silence,
                     frames: *heard,
+                    spare_address: false,
                 }
                 .into());
             }
@@ -2230,6 +2550,7 @@ mod tests {
             pubkey_b64: BASE64_STANDARD.encode([1u8; 32]),
             user_agent: None,
             hello: HelloInfo::default(),
+            last_failed: LastFailed::default(),
         }
     }
 
@@ -2245,6 +2566,7 @@ mod tests {
                 hash: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),
                 vm: true,
                 parts: 3,
+                part_hashes: None,
             }),
             build: Some(AgentBuildInfo {
                 version: "0.5.1".into(),
@@ -2468,6 +2790,7 @@ mod tests {
     fn fast_limits() -> Limits {
         Limits {
             connect: CONNECT_TIMEOUT,
+            per_address: ADDRESS_TIMEOUT,
             handshake_silence: HANDSHAKE_SILENCE_LIMIT,
             silence: Duration::from_millis(400),
             legacy_silence: Duration::from_secs(3),
@@ -3241,6 +3564,7 @@ mod tests {
                 awaiting: "challenge",
                 silent_for: Duration::from_millis(300),
                 frames: 0,
+                spare_address: false,
             }
         );
         let took = started.elapsed();
@@ -3418,5 +3742,483 @@ mod tests {
         );
         assert_eq!(hp("ws://[::1]:8787/ws/agent"), Some(("::1".into(), 8787)));
         assert_eq!(hp("/ws/agent"), None);
+    }
+
+    /* ── Several addresses, and the check without a sign-in ─────────────────────────────────── */
+
+    async fn listen() -> (tokio::net::TcpListener, std::net::SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        (listener, addr)
+    }
+
+    fn opening(connect_ms: u64, per_address_ms: u64) -> Opening<'static> {
+        let limits = Limits {
+            connect: Duration::from_millis(connect_ms),
+            per_address: Duration::from_millis(per_address_ms),
+            ..LIMITS
+        };
+        Opening::new("ws://test/ws/agent", limits)
+    }
+
+    /// The order the next attempt takes `addrs` in.
+    fn next_order(last_failed: &LastFailed, addrs: &[std::net::SocketAddr]) -> Vec<u16> {
+        let mut addrs = addrs.to_vec();
+        last_failed.order(&mut addrs);
+        addrs.iter().map(std::net::SocketAddr::port).collect()
+    }
+
+    /// Takes one connection and answers its TLS hello with something else.
+    fn not_tls(listener: tokio::net::TcpListener) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut tcp, _) = listener.accept().await.expect("tried");
+            let mut hello = [0u8; 512];
+            let _ = tcp.read(&mut hello).await;
+            let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        })
+    }
+
+    /// An address that accepts and then says nothing takes its share of the attempt, not all of it.
+    #[tokio::test]
+    async fn an_address_that_accepts_and_says_nothing_gives_way_to_the_next() {
+        assert_eq!(
+            (LIMITS.connect, LIMITS.per_address),
+            (Duration::from_secs(10), Duration::from_secs(3))
+        );
+        // The backlog takes the connection; nobody ever answers on it.
+        let (_silent, a) = listen().await;
+        let (second, b) = listen().await;
+        let tried = not_tls(second);
+        let last_failed = LastFailed::default();
+        let opening = opening(5_000, 200);
+        let failed = opening
+            .walk(&[a, b], Some("localhost"), &last_failed)
+            .await
+            .expect_err("no TLS on either");
+        assert_eq!(
+            (failed.stage, failed.failure, failed.peer),
+            (ConnectStage::Upgrade, ConnectFailure::Tls, Some(b)),
+            "{failed}"
+        );
+        assert!(
+            failed.elapsed >= Duration::from_millis(200) && failed.elapsed < Duration::from_secs(2),
+            "{failed}"
+        );
+        tried.await.expect("the second address was tried");
+        assert_eq!(next_order(&last_failed, &[a, b]), [b.port(), a.port()]);
+
+        // The only address, and the last one left, have what remains of the attempt.
+        let failed = self::opening(600, 100)
+            .walk(&[a], Some("localhost"), &last_failed)
+            .await
+            .expect_err("nobody answers");
+        assert_eq!(failed.failure, ConnectFailure::Timeout);
+        assert!(failed.elapsed >= Duration::from_millis(590), "{failed}");
+    }
+
+    /// TLS that fails goes on to the next address, and the one that answers is used; an address
+    /// without a route hides neither the error of the one that was slow nor that it goes last.
+    #[tokio::test]
+    async fn the_address_whose_error_is_told_goes_last() {
+        let (_silent, slow) = listen().await;
+        // Nothing can be connected to port 0: «no address», on Windows and macOS alike.
+        let no_route: std::net::SocketAddr = "127.0.0.1:0".parse().expect("addr");
+        for addrs in [[slow, no_route], [no_route, slow]] {
+            let last_failed = LastFailed::default();
+            let failed = opening(400, 200)
+                .walk(&addrs, Some("localhost"), &last_failed)
+                .await
+                .expect_err("neither opens");
+            assert_eq!(failed.failure, ConnectFailure::Timeout, "{failed}");
+            assert_eq!(next_order(&last_failed, &addrs), [0, slow.port()]);
+        }
+        let last_failed = LastFailed::default();
+        let two = [no_route, "127.0.0.2:0".parse().expect("addr")];
+        let failed = opening(400, 200).walk(&two, None, &last_failed).await;
+        assert_eq!(
+            failed.expect_err("no route").failure,
+            ConnectFailure::Unreachable
+        );
+        assert_eq!(*last_failed.slot(), None, "an address without a route");
+
+        let (_up, up) = listen().await;
+        let last_failed = LastFailed::default();
+        let (_stream, reached) = opening(5_000, 200)
+            .walk(&[no_route, up], None, &last_failed)
+            .await
+            .expect("the second address");
+        let spare_address = true;
+        assert_eq!(
+            reached,
+            Reached {
+                peer: up,
+                spare_address
+            }
+        );
+        assert_eq!(
+            next_order(&last_failed, &[no_route, up]),
+            [0, up.port()],
+            "an address without a route is not remembered"
+        );
+    }
+
+    /// An address slower than its share, before one that refuses: the next attempt gives it the rest.
+    #[tokio::test]
+    async fn a_slow_address_has_the_rest_of_the_next_attempt() {
+        let (listener, slow) = listen().await;
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut held = Vec::new();
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                // An answer, though not TLS: that it was waited for is what counts.
+                let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                held.push(tcp);
+            }
+        });
+        let (closed, refuses) = listen().await;
+        drop(closed);
+        let last_failed = LastFailed::default();
+        let mut addrs = [slow, refuses];
+        for told in [ConnectFailure::Refused, ConnectFailure::Tls] {
+            last_failed.order(&mut addrs);
+            let failed = opening(5_000, 200)
+                .walk(&addrs, Some("localhost"), &last_failed)
+                .await
+                .expect_err("neither speaks TLS");
+            assert_eq!(failed.failure, told, "{failed}");
+        }
+        assert_eq!(addrs, [refuses, slow]);
+    }
+
+    /// All but one address of a name open and then fail the upgrade: the one that works is reached
+    /// however many there are, whatever its place.
+    #[tokio::test]
+    async fn the_only_address_that_works_is_reached() {
+        let mut up = Vec::new();
+        for _ in 0..4 {
+            up.push(listen().await);
+        }
+        let all: Vec<_> = up.iter().map(|(_, addr)| *addr).collect();
+        for count in 2..=all.len() {
+            let resolved = &all[..count];
+            for works in resolved {
+                let last_failed = LastFailed::default();
+                let mut tried = Vec::new();
+                while tried.last() != Some(works) && tried.len() < count {
+                    let mut addrs = resolved.to_vec();
+                    last_failed.order(&mut addrs);
+                    let opened = opening(5_000, 200).walk(&addrs, None, &last_failed).await;
+                    let peer = opened.expect("it opens").1.peer;
+                    if peer != *works {
+                        // As `open` does after a failed upgrade.
+                        last_failed.note(peer);
+                    }
+                    tried.push(peer);
+                }
+                assert_eq!(tried.last(), Some(works), "{resolved:?}: {tried:?}");
+            }
+        }
+    }
+
+    /// An address that fails after TCP and TLS goes last at the next attempt: in the upgrade, whatever
+    /// it answered, by the network in the sign-in, and by silence after it. One whose server closed
+    /// the handshake does not.
+    #[tokio::test]
+    async fn an_address_that_fails_after_it_opened_goes_last() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Then {
+            NoUpgrade,
+            Answers(u16),
+            CutsAfterHello,
+            Closes,
+            SilentAfterHello,
+            SilentAfterSignIn,
+        }
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for then in [
+            Then::NoUpgrade,
+            Then::Answers(503),
+            Then::Answers(403),
+            Then::CutsAfterHello,
+            Then::Closes,
+            Then::SilentAfterHello,
+            Then::SilentAfterSignIn,
+        ] {
+            let (listener, addr) = listen().await;
+            let server = tokio::spawn(async move {
+                if then == Then::SilentAfterSignIn {
+                    let _ws = handshake(&listener).await;
+                    return std::future::pending::<()>().await;
+                }
+                let (mut tcp, _) = listener.accept().await.expect("accept");
+                if then == Then::NoUpgrade {
+                    return;
+                }
+                if let Then::Answers(code) = then {
+                    let _ = tcp.read(&mut [0u8; 4096]).await;
+                    let answer = format!("HTTP/1.1 {code} No\r\nContent-Length: 0\r\n\r\n");
+                    let _ = tcp.write_all(answer.as_bytes()).await;
+                    return;
+                }
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.expect("ws");
+                let _hello = ws.next().await;
+                match then {
+                    Then::Closes => ws.close(None).await.expect("close"),
+                    Then::SilentAfterHello => std::future::pending::<()>().await,
+                    _ => {}
+                }
+            });
+            let last_failed = LastFailed::default();
+            let config = SignalingConfig {
+                last_failed: last_failed.clone(),
+                ..test_config(addr)
+            };
+            let limits = Limits {
+                handshake_silence: Duration::from_millis(300),
+                legacy_silence: Duration::from_millis(300),
+                ..LIMITS
+            };
+            let connected = connect_with(config, Arc::new(|_: &[u8]| vec![0u8; 64]), limits).await;
+            let broken = match connected {
+                Ok(mut signaling) => {
+                    assert!(signaling.incoming.recv().await.is_none(), "{then:?}");
+                    let end = signaling.health.end().expect("ended");
+                    assert!(!end.spare_address, "the name's only address");
+                    false
+                }
+                Err(e) => e.chain().any(|c| c.is::<HandshakeBroken>()),
+            };
+            assert_eq!(broken, then == Then::CutsAfterHello, "{then:?}");
+            let noted = *last_failed.slot();
+            assert_eq!(noted, (then != Then::Closes).then_some(addr), "{then:?}");
+            server.abort();
+        }
+    }
+
+    /// `localhost` as a name with two addresses, 127.0.0.1 first; `None`, said on stderr, where this
+    /// machine has only one of them.
+    async fn two_addresses() -> Option<[(tokio::net::TcpListener, std::net::SocketAddr); 2]> {
+        let (first, v4) = listen().await;
+        let v6 = std::net::SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), v4.port());
+        let found = tokio::net::lookup_host(("localhost", v4.port())).await;
+        let found: Vec<_> = found.expect("localhost").collect();
+        match tokio::net::TcpListener::bind(v6).await {
+            Ok(second) if found.contains(&v4) && found.contains(&v6) => {
+                Some([(first, v4), (second, v6)])
+            }
+            _ => {
+                eprintln!("SKIPPED: localhost is not both 127.0.0.1 and ::1 on this machine");
+                None
+            }
+        }
+    }
+
+    /// One address answers 503 once, the other 403 always: the first is tried again, not left behind
+    /// the one that never works.
+    #[tokio::test]
+    async fn an_address_that_always_refuses_does_not_stay_ahead_of_one_that_failed_once() {
+        async fn answers(listener: &tokio::net::TcpListener, code: u16) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut tcp, _) = listener.accept().await.expect("accept");
+            let _ = tcp.read(&mut [0u8; 4096]).await;
+            let answer = format!("HTTP/1.1 {code} No\r\nContent-Length: 0\r\n\r\n");
+            let _ = tcp.write_all(answer.as_bytes()).await;
+        }
+        let Some([(once, a), (always, b)]) = two_addresses().await else {
+            return;
+        };
+        let once = tokio::spawn(async move {
+            answers(&once, 503).await;
+            handshake(&once).await
+        });
+        let always = tokio::spawn(async move {
+            loop {
+                answers(&always, 403).await;
+            }
+        });
+        let last_failed = LastFailed::default();
+        last_failed.note(b);
+        let config = SignalingConfig {
+            url: format!("ws://localhost:{}/ws/agent", a.port()),
+            last_failed,
+            ..test_config(a)
+        };
+        let sign = || Arc::new(|_: &[u8]| vec![0u8; 64]);
+        for (peer, code) in [(a, 503), (b, 403)] {
+            let error = connect(config.clone(), sign())
+                .await
+                .err()
+                .expect("refused");
+            let failed = error.downcast_ref::<ConnectFailed>().expect("typed");
+            let status = ConnectFailure::Status(code);
+            assert_eq!((failed.peer, failed.failure), (Some(peer), status));
+        }
+        let third = connect(config, sign()).await.expect("the first again");
+        assert_eq!(third.peer, Some(a));
+        once.await.expect("signed in");
+        always.abort();
+    }
+
+    /// A name with two addresses, through the real client: the one that opens and delivers nothing
+    /// says there is another, and the next attempt signs in there at once.
+    #[tokio::test]
+    async fn a_silent_box_leaves_the_next_attempt_to_the_names_other_address() {
+        let Some([(silent, v4), (good, v6)]) = two_addresses().await else {
+            return;
+        };
+        tokio::spawn(async move {
+            let (tcp, _) = silent.accept().await.expect("accept");
+            let _ws = tokio_tungstenite::accept_async(tcp).await.expect("ws");
+            std::future::pending::<()>().await
+        });
+        // Signs the agent in and then says nothing either.
+        let backend = tokio::spawn(async move {
+            let _ws = handshake(&good).await;
+            std::future::pending::<()>().await
+        });
+        let last_failed = LastFailed::default();
+        last_failed.note(v6);
+        let config = SignalingConfig {
+            url: format!("ws://localhost:{}/ws/agent", v4.port()),
+            last_failed: last_failed.clone(),
+            ..test_config(v4)
+        };
+        let limits = Limits {
+            handshake_silence: Duration::from_millis(300),
+            legacy_silence: Duration::from_millis(300),
+            ..LIMITS
+        };
+        let sign = || Arc::new(|_: &[u8]| vec![0u8; 64]);
+        let error = connect_with(config.clone(), sign(), limits).await.err();
+        let error = error.expect("the first address is silent");
+        let silent = error.downcast_ref::<HandshakeSilent>().expect("typed");
+        assert!(silent.spare_address);
+        let signaling = connect_with(config, sign(), limits).await;
+        let mut signaling = signaling.expect("the other address");
+        assert_eq!(signaling.peer, Some(v6));
+        assert!(signaling.incoming.recv().await.is_none());
+        assert!(signaling.health.end().expect("ended").spare_address);
+        backend.abort();
+    }
+
+    /// The check of an entry opens a connection and says nothing on it.
+    #[tokio::test]
+    async fn the_check_of_an_entry_sends_nothing() {
+        let (listener, addr) = listen().await;
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut tcp, _) = listener.accept().await.expect("accept");
+            let mut got = Vec::new();
+            tcp.read_to_end(&mut got).await.expect("a clean end");
+            got
+        });
+        let url = format!("ws://{addr}/ws/agent");
+        let peer = reachable(url, LIMITS, LastFailed::default()).await;
+        assert_eq!(peer, Ok(addr));
+        assert_eq!(server.await.expect("server"), Vec::<u8>::new());
+        for bad in ["https://127.0.0.1/", "not a url"] {
+            let failed = reachable(bad.into(), LIMITS, LastFailed::default()).await;
+            assert_eq!(failed.expect_err(bad).failure, ConnectFailure::Other);
+        }
+    }
+
+    /// A box that answers TLS with a certificate the system does not trust is not our entry. Not on
+    /// Windows: there the test's own server would have to put its key into the user's key store.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn the_check_of_an_entry_refuses_an_untrusted_certificate() {
+        let pem = |label: &str, der: &[u8]| {
+            let body = BASE64_STANDARD.encode(der);
+            format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+        };
+        let key =
+            rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048)
+                .expect("a key");
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .expect("params")
+            .self_signed(&key)
+            .expect("a certificate");
+        let identity = native_tls::Identity::from_pkcs8(
+            pem("CERTIFICATE", cert.der()).as_bytes(),
+            pem("PRIVATE KEY", &key.serialize_der()).as_bytes(),
+        )
+        .expect("an identity");
+        let acceptor = tokio_native_tls::TlsAcceptor::from(
+            native_tls::TlsAcceptor::new(identity).expect("an acceptor"),
+        );
+        let (listener, addr) = listen().await;
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let _ = acceptor.accept(tcp).await;
+            }
+        });
+        let url = format!("wss://localhost:{}/ws/agent", addr.port());
+        let failed = reachable(url, LIMITS, LastFailed::default())
+            .await
+            .expect_err("nobody vouches for it");
+        assert_eq!(failed.failure, ConnectFailure::Tls, "{failed}");
+        assert!(failed.detail.to_lowercase().contains("cert"), "{failed}");
+    }
+
+    /// What the real client says and reads of this part: `stun_all` in its hello, and of the words
+    /// on the way only the contract's.
+    #[tokio::test]
+    async fn the_hello_says_stun_all_and_an_unknown_way_is_none() {
+        for (more, way_ru) in [
+            ("", false),
+            (r#","way":"ru""#, true),
+            (r#","way":"mars""#, false),
+        ] {
+            let (listener, addr) = listen().await;
+            let backend = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.expect("accept");
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.expect("ws");
+                let hello = ws.next().await.expect("a frame").expect("the hello");
+                let nonce = BASE64_STANDARD.encode([7u8; 32]);
+                let challenge = format!(r#"{{"type":"challenge","nonce":"{nonce}"}}"#);
+                ws.send(Message::text(challenge)).await.expect("challenge");
+                let _auth = ws.next().await;
+                let v = PROTOCOL_VERSION;
+                let ready = format!(
+                    r#"{{"type":"agent_ready","protocol_version":{v},"min_supported_protocol":{v},"bindings":[]{more}}}"#
+                );
+                ws.send(Message::text(ready)).await.expect("agent_ready");
+                let hello = hello.into_text().expect("text");
+                serde_json::from_str::<serde_json::Value>(hello.as_str()).expect("json")
+            });
+            let signaling = connect(test_config(addr), Arc::new(|_: &[u8]| vec![0u8; 64])).await;
+            assert_eq!(signaling.expect("signed in").way_ru, way_ru, "{more}");
+            let hello = backend.await.expect("backend");
+            assert_eq!(
+                (&hello["stun_all"], &hello["pc_relay"]),
+                (&true.into(), &true.into())
+            );
+        }
+    }
+
+    /// The system's TLS blocks its thread: the address's limit runs out on time all the same.
+    #[tokio::test]
+    async fn the_limit_of_an_address_holds_while_tls_blocks() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = silent.local_addr().expect("addr");
+        let started = Instant::now();
+        let limit = Duration::from_millis(300);
+        let tried = one_address(addr, Some(stall::HOST), limit).await;
+        let (stage, failure, text) = tried.map(|_| ()).expect_err("no server answers");
+        assert_eq!(
+            (stage, failure),
+            (ConnectStage::Upgrade, ConnectFailure::Timeout)
+        );
+        assert!(
+            started.elapsed() < stall::FOR / 2,
+            "{text}: {:?}",
+            started.elapsed()
+        );
     }
 }

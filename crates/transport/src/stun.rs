@@ -22,6 +22,14 @@
 //! the peer loop with the same socket and ids, and a later mapping is added to the `Rtc` and
 //! trickled (`webrtc::PeerLoop::drive_srflx`).
 //!
+//! ## Every server's word counts
+//!
+//! The mappings can differ: a NAT may give each destination its own port, and a VPN that lets some
+//! addresses past the tunnel shows one server the tunnel's exit and another the home address. The
+//! one a viewer or its relay can reach may be any of them, so each distinct one is offered. The
+//! answer still waits only for the first; the servers yet to answer are asked on, on the same
+//! schedule and within the same life, and what they report is trickled.
+//!
 //! ## An ICE restart continues it
 //!
 //! The peer has one socket for its whole life, so the mapping a restart wants is the one the
@@ -37,7 +45,7 @@
 //! Hand-rolled for the same reason as `crate::mdns`: one request type, one attribute, on a socket
 //! we already own.
 
-use std::collections::hash_map::RandomState;
+use std::collections::{hash_map::RandomState, HashSet};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
 use std::io::ErrorKind;
@@ -242,6 +250,8 @@ pub(crate) struct Probe {
     round_started: Instant,
     /// A receive error that ended a wait early, for the log.
     recv_error: Option<String>,
+    /// A datagram came, whatever it was, but for a reply to us from an address not asked.
+    pub(crate) heard: bool,
 }
 
 struct Server {
@@ -269,6 +279,8 @@ struct Server {
 enum State {
     Resolving,
     Querying(SocketAddr),
+    /// Its mapping is taken: not asked again until [`Probe::renew`].
+    Answered(SocketAddr),
     Stopped(Stop),
 }
 
@@ -302,6 +314,7 @@ impl Probe {
             began: now,
             round_started: now,
             recv_error: None,
+            heard: false,
         }
     }
 
@@ -315,9 +328,13 @@ impl Probe {
     pub(crate) fn renew(&mut self, now: Instant) -> usize {
         let mut renewed = 0;
         for (i, s) in self.servers.iter_mut().enumerate() {
-            if !matches!(s.state, State::Querying(_)) || s.sent == 0 {
+            let (State::Querying(addr) | State::Answered(addr)) = s.state else {
+                continue;
+            };
+            if s.sent == 0 {
                 continue;
             }
+            s.state = State::Querying(addr);
             if s.txids.len() >= MAX_ROUNDS {
                 s.txids.remove(0);
                 // A reply to the forgotten id is passed on as not ours; str0m drops it as a
@@ -356,31 +373,30 @@ impl Probe {
         // another URL already covers, is otherwise visible only in the final summary, and only if
         // the whole transaction failed.
         let name = self.servers[idx].name.as_str();
-        let state = match res {
-            Err(e) => {
-                tracing::debug!(server = name, "STUN server lookup failed: {e}");
-                State::Stopped(Stop::Dns(e))
-            }
-            Ok(addr) => match self
-                .servers
-                .iter()
-                .find(|o| matches!(o.state, State::Querying(a) if a == addr))
-            {
-                Some(other) => {
-                    tracing::debug!(
-                        server = name,
-                        %addr,
-                        same_as = %other.name,
-                        "STUN server resolves to one already queried; not asked twice"
-                    );
-                    State::Stopped(Stop::Duplicate(other.name.clone()))
+        let state =
+            match res {
+                Err(e) => {
+                    tracing::debug!(server = name, "STUN server lookup failed: {e}");
+                    State::Stopped(Stop::Dns(e))
                 }
-                None => {
-                    tracing::debug!(server = name, %addr, "STUN server resolved");
-                    State::Querying(addr)
-                }
-            },
-        };
+                Ok(addr) => match self.servers.iter().find(
+                    |o| matches!(o.state, State::Querying(a) | State::Answered(a) if a == addr),
+                ) {
+                    Some(other) => {
+                        tracing::debug!(
+                            server = name,
+                            %addr,
+                            same_as = %other.name,
+                            "STUN server resolves to one already queried; not asked twice"
+                        );
+                        State::Stopped(Stop::Duplicate(other.name.clone()))
+                    }
+                    None => {
+                        tracing::debug!(server = name, %addr, "STUN server resolved");
+                        State::Querying(addr)
+                    }
+                },
+            };
         self.servers[idx].state = state;
     }
 
@@ -464,13 +480,40 @@ impl Probe {
             .any(|s| matches!(s.state, State::Resolving))
     }
 
-    /// Nothing left to wait for: out of time, or every server has stopped.
+    /// The mapping server `idx` reported is taken: it is asked no more in this round.
+    pub(crate) fn answered(&mut self, idx: usize) {
+        if let Some(s) = self.servers.get_mut(idx) {
+            if let State::Querying(addr) = s.state {
+                s.state = State::Answered(addr);
+            }
+        }
+    }
+
+    /// Whether some server has reported a mapping in the current round.
+    pub(crate) fn has_answer(&self) -> bool {
+        self.servers
+            .iter()
+            .any(|s| matches!(s.state, State::Answered(_)))
+    }
+
+    /// How many servers, by their IPs, have been asked five times or more, about four seconds, and
+    /// are silent.
+    pub(crate) fn silent(&self) -> usize {
+        let silent = |s: &Server| match s.state {
+            State::Querying(at) if s.sent_total >= 5 => Some(at.ip()),
+            _ => None,
+        };
+        let ips: HashSet<_> = self.servers.iter().filter_map(silent).collect();
+        ips.len()
+    }
+
+    /// Nothing left to wait for: out of time, or every server has answered or stopped.
     pub(crate) fn is_finished(&self, now: Instant) -> bool {
         now >= self.give_up_at()
             || self
                 .servers
                 .iter()
-                .all(|s| matches!(s.state, State::Stopped(_)))
+                .all(|s| matches!(s.state, State::Answered(_) | State::Stopped(_)))
     }
 
     /// Match a datagram against the transaction.
@@ -479,6 +522,7 @@ impl Probe {
     /// to, is ours. str0m's connectivity checks are Binding responses too — with str0m's ids — so
     /// matching on the message type alone would swallow ICE.
     pub(crate) fn handle_input(&mut self, from: SocketAddr, msg: &[u8]) -> Input {
+        let heard = std::mem::replace(&mut self.heard, true);
         if msg.len() < 20 || msg[4..8] != MAGIC.to_be_bytes() {
             return Input::NotOurs;
         }
@@ -498,7 +542,10 @@ impl Probe {
         // Which round the reply answers: the current one, or one an ICE restart renewed.
         let reply_round = server.round - (server.txids.len() - 1 - id_at) as u32;
         let State::Querying(addr) = server.state else {
-            tracing::trace!(server = %server.name, "STUN reply for a server already stopped");
+            tracing::trace!(
+                server = %server.name,
+                "STUN reply for a server that has answered already, or stopped"
+            );
             return Input::Consumed;
         };
         if from != addr {
@@ -510,6 +557,7 @@ impl Probe {
                 %from,
                 "STUN reply from an unexpected source; ignored"
             );
+            self.heard = heard;
             return Input::Consumed;
         }
         if kind == BINDING_ERROR {
@@ -565,8 +613,8 @@ impl Probe {
         self.give_up_at().saturating_duration_since(now).as_millis() as u64
     }
 
-    /// One word for why no mapping arrived: `dns`, `recv_error`, `send_error`, `bad_response` or
-    /// `timeout`. [`Self::describe`] has the detail.
+    /// One word for why the servers that reported no mapping did not: `dns`, `recv_error`,
+    /// `send_error`, `bad_response` or `timeout`. [`Self::describe`] has the detail.
     pub(crate) fn cause(&self) -> &'static str {
         let queried: Vec<&Server> = self
             .servers
@@ -610,6 +658,7 @@ impl Probe {
                     s.sent_total, s.round
                 ),
                 State::Querying(addr) => write!(out, "{addr}: {} sent, no reply", s.sent_total),
+                State::Answered(addr) => write!(out, "{addr}: answered"),
                 State::Stopped(Stop::Dns(e)) => write!(out, "dns failed: {e}"),
                 State::Stopped(Stop::Duplicate(other)) => write!(out, "same address as {other}"),
                 State::Stopped(Stop::ErrorResponse(code)) => write!(out, "error response {code}"),
@@ -634,7 +683,7 @@ impl Probe {
     }
 }
 
-/// Drive `probe` on `socket` until it finds a mapping, runs out of things to try, or `deadline`.
+/// Drive `probe` on `socket` until it finds the first mapping, runs out of things to try, or `deadline`.
 ///
 /// For the phase before the answer, while nothing else reads the socket. Anything that is not a
 /// reply to us is dropped here, which is safe for the same reason: the viewer cannot send
@@ -673,6 +722,7 @@ pub(crate) async fn run_until(
             res = socket.recv_from(&mut buf) => match res {
                 Ok((n, from)) => {
                     if let Input::Mapped { addr, server } = probe.handle_input(from, &buf[..n]) {
+                        probe.answered(server);
                         return Some(Found { addr, server: probe.server_name(server).to_string() });
                     }
                 }
@@ -704,7 +754,7 @@ fn binding_request(txid: &[u8; 12]) -> [u8; 20] {
 /// The id is what stops anyone off-path from answering for the STUN server and planting an address
 /// of their choosing in our candidates, so it wants real randomness — `RandomState` is seeded from
 /// the OS per process and re-keyed per instance, which is enough without adding a crate.
-fn random_txid(salt: usize) -> [u8; 12] {
+pub(crate) fn random_txid(salt: usize) -> [u8; 12] {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -903,6 +953,28 @@ mod tests {
         }
         let (_tx, rx) = mpsc::unbounded_channel();
         (socket, probe, rx)
+    }
+
+    /// Silent is asked five times, by the schedule 3.75 s in, and not answered.
+    #[test]
+    fn a_server_is_silent_after_five_requests_and_not_before() {
+        let t0 = Instant::now();
+        let mut p = Probe::new(["a:1", "b:1", "b:2", "c:1"].map(String::from).into(), t0);
+        let at = ["192.0.2.1:1", "192.0.2.2:1", "192.0.2.2:2"];
+        for (i, at) in at.into_iter().enumerate() {
+            p.resolved(i, Ok(at.parse().expect("addr")));
+        }
+        let ask = |p: &mut Probe, k| while p.poll_transmit(t0 + send_offset(k)).is_some() {};
+        (0..4).for_each(|k| ask(&mut p, k));
+        assert_eq!(p.silent(), 0);
+        ask(&mut p, 4);
+        assert_eq!(
+            p.silent(),
+            2,
+            "two ports are one server, and the last is not resolved"
+        );
+        p.answered(0);
+        assert_eq!(p.silent(), 1);
     }
 
     #[test]
@@ -1331,6 +1403,49 @@ mod tests {
         .await
         .expect("the live server answers the first round");
         assert_eq!(found.server, alive.to_string());
+    }
+
+    /// One server's mapping does not end the transaction: the others are asked on, the one that
+    /// answered is not, until an ICE restart asks everybody again.
+    #[test]
+    fn every_server_is_asked_until_it_has_answered() {
+        let t0 = Instant::now();
+        let a: SocketAddr = "192.0.2.1:3478".parse().expect("addr");
+        let b: SocketAddr = "192.0.2.2:3478".parse().expect("addr");
+        let mut probe = Probe::new(vec![a.to_string(), b.to_string()], t0);
+        probe.resolved(0, Ok(a));
+        probe.resolved(1, Ok(b));
+        let first = probe.poll_transmit(t0).expect("a is asked");
+        assert_eq!(probe.poll_transmit(t0).expect("b is asked").to, b);
+        let reply = test_server::success(&first.bytes[8..20], mapped());
+        assert!(matches!(
+            probe.handle_input(a, &reply),
+            Input::Mapped { server: 0, .. }
+        ));
+        probe.answered(0);
+        assert!(probe.has_answer() && !probe.is_finished(t0));
+        assert_eq!(
+            probe.handle_input(a, &reply),
+            Input::Consumed,
+            "a duplicate"
+        );
+        let later = t0 + RTO;
+        assert_eq!(probe.poll_transmit(later).expect("b again").to, b);
+        assert!(probe.poll_transmit(later).is_none(), "a no more");
+        assert!(
+            probe.describe().contains("answered") && probe.describe().contains("no reply"),
+            "{}",
+            probe.describe()
+        );
+        // The restart: both, and nothing is answered yet in this round.
+        assert_eq!(probe.renew(later), 2);
+        assert!(!probe.has_answer());
+        let asked = [probe.poll_transmit(later), probe.poll_transmit(later)];
+        assert_eq!(asked.map(|t| t.expect("asked").to), [a, b]);
+        probe.answered(0);
+        probe.answered(1);
+        assert!(probe.is_finished(later), "nobody is left to ask");
+        assert!(probe.poll_transmit(later + RTO).is_none());
     }
 
     #[tokio::test]

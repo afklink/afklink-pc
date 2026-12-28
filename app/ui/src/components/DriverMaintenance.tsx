@@ -195,6 +195,21 @@ export interface Run {
 }
 
 /**
+ * What «Повторить» runs once `run` of `action` is over: the same again after a failure, null after any
+ * other end. A reinstall whose first step is done has removed the driver, and reinstalling needs one
+ * installed (`fakerinput_setup::maintain`): it goes on as an install.
+ */
+export function retryOf(action: FakerInputAction, run: Run): FakerInputAction | null {
+  if (run.outcome !== "failed") return null;
+  return action === "reinstall" && run.steps[0] === "done" ? "install" : action;
+}
+
+/** The look of the buttons that run `action`, «Повторить» too: red where it removes the driver. */
+function actionVariant(action: FakerInputAction): "primary" | "destructive" {
+  return action === "remove" ? "destructive" : "primary";
+}
+
+/**
  * The final picture when Rust sent none — the command rejected: the operation was refused before it
  * started, or the IPC itself failed. The running step(s) are where it stopped; if none was running,
  * the first not reached.
@@ -221,6 +236,8 @@ export interface DriverMaintenance {
   open: (action: FakerInputAction) => void;
   close: () => void;
   confirm: () => void;
+  /** «Повторить»: runs `action` at once, in the same dialog, which becomes that operation's. */
+  retry: (action: FakerInputAction) => void;
 }
 
 /**
@@ -242,10 +259,10 @@ export function useDriverMaintenance(reread: () => Promise<void>): DriverMainten
     setRun(null);
   }, []);
 
-  const confirm = async () => {
-    if (!dialog || run || starting.current) return;
+  const start = async (chosen: FakerInputAction) => {
+    if (starting.current) return;
     starting.current = true;
-    const chosen = dialog;
+    setDialog(chosen);
     setRun({ steps: NOT_STARTED, outcome: null });
     // Listening before the command starts, so no step is missed. Without it the steps stay as they
     // are and the final picture still comes with the answer.
@@ -273,7 +290,21 @@ export function useDriverMaintenance(reread: () => Promise<void>): DriverMainten
     starting.current = false;
   };
 
-  return { dialog, run, busy, open: setDialog, close, confirm: () => void confirm() };
+  return {
+    dialog,
+    run,
+    busy,
+    open: setDialog,
+    close,
+    confirm: () => {
+      if (dialog !== null && run === null) void start(dialog);
+    },
+    retry: (action) => {
+      // biome-ignore lint/suspicious/noConsole: the owner's press, once per press
+      console.info(`[driver] «Повторить» after a failed ${dialog ?? "-"}: ${action}`);
+      void start(action);
+    },
+  };
 }
 
 /**
@@ -282,9 +313,11 @@ export function useDriverMaintenance(reread: () => Promise<void>): DriverMainten
  * language — or what to expect; after it, the same steps show where the operation is, moved by
  * Rust's real events (the UAC prompt answered, msiexec done, the device found or gone) — never by
  * a timer. While it runs nothing closes it and its buttons are off. At the end, the last line says
- * how it ended and the step where it stopped is marked; a success says itself in the title and
- * closes after `DONE_SHOWN_MS`, anything else waits for «Закрыть». The row or section behind has
- * re-read the driver by then, so the dialog is the one place an outcome is told.
+ * how it ended, the step where it stopped is marked and the ones not reached go neutral; a success
+ * says itself in the title and closes after `DONE_SHOWN_MS`, anything else waits for «Закрыть» —
+ * beside it, after a failure, «Повторить», which runs it again at once (`retryOf`). The
+ * row or section behind has re-read the driver by then, so the dialog is the one place an outcome is
+ * told.
  */
 export function MaintenanceDialog({
   maintenance,
@@ -296,7 +329,7 @@ export function MaintenanceDialog({
 }) {
   const t = useT();
   const closeRef = useRef<HTMLButtonElement>(null);
-  const { dialog: action, run, close: onClose, confirm: onConfirm } = maintenance;
+  const { dialog: action, run, close: onClose, confirm: onConfirm, retry: onRetry } = maintenance;
   const outcome = run?.outcome ?? null;
   const running = run !== null && outcome === null;
 
@@ -310,6 +343,7 @@ export function MaintenanceDialog({
   }, [outcome, onClose]);
 
   if (!action) return null;
+  const retry = run === null ? null : retryOf(action, run);
   const stepTexts: readonly StepText[] = DRIVER_ACTIONS[action].steps;
   const steps = run?.steps ?? NOT_STARTED;
   const words = windowsWords(windows);
@@ -333,14 +367,30 @@ export function MaintenanceDialog({
             <Button className="flex-1" disabled={running} onClick={onClose}>
               {t("common.cancel")}
             </Button>
-            <Button variant="primary" className="flex-1" disabled={running} onClick={onConfirm}>
+            <Button
+              variant={actionVariant(action)}
+              className="flex-1"
+              disabled={running}
+              onClick={onConfirm}
+            >
               {t(DRIVER_ACTIONS[action].button)}
             </Button>
           </>
         ) : (
-          <Button ref={closeRef} className="flex-1" onClick={onClose}>
-            {t("common.close")}
-          </Button>
+          <>
+            <Button ref={closeRef} className="flex-1" onClick={onClose}>
+              {t("common.close")}
+            </Button>
+            {retry === null ? null : (
+              <Button
+                variant={actionVariant(retry)}
+                className="flex-1"
+                onClick={() => onRetry(retry)}
+              >
+                {t("common.retry")}
+              </Button>
+            )}
+          </>
         )}
       </div>
     </Dialog>

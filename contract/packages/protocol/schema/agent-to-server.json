@@ -102,6 +102,23 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 3
+            },
+            "part_hashes": {
+              "type": "object",
+              "properties": {
+                "machine_guid": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{43}$"
+                },
+                "smbios_uuid": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{43}$"
+                },
+                "disk_serial": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{43}$"
+                }
+              }
             }
           },
           "required": [
@@ -109,6 +126,14 @@
             "vm",
             "parts"
           ]
+        },
+        "stun_all": {
+          "type": "boolean",
+          "const": true
+        },
+        "pc_relay": {
+          "type": "boolean",
+          "const": true
         }
       },
       "required": [
@@ -292,6 +317,30 @@
       "properties": {
         "type": {
           "type": "string",
+          "const": "pause_state"
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "pass": {
+          "maxItems": 256,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "paused"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
           "const": "party_ack"
         },
         "party_id": {
@@ -445,6 +494,10 @@
         "sdp": {
           "type": "string",
           "maxLength": 49152
+        },
+        "on_pause": {
+          "type": "boolean",
+          "const": true
         }
       },
       "required": [
@@ -810,6 +863,43 @@
                   "minimum": 0,
                   "maximum": 9007199254740991
                 },
+                "layout_follow": {
+                  "type": "object",
+                  "properties": {
+                    "by_request": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "by_hotkey": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "no_layout": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "not_switched": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "dropped": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "by_request",
+                    "by_hotkey",
+                    "no_layout",
+                    "not_switched",
+                    "dropped"
+                  ]
+                },
                 "capture_mode": {
                   "type": "string",
                   "enum": [
@@ -840,6 +930,14 @@
                   "minimum": 0,
                   "maximum": 9007199254740991
                 },
+                "pc_relay": {
+                  "type": "string",
+                  "enum": [
+                    "udp",
+                    "tcp",
+                    "tls"
+                  ]
+                },
                 "quality_profile": {
                   "type": "string",
                   "maxLength": 48
@@ -869,6 +967,19 @@
                     "observe",
                     "strict"
                   ]
+                },
+                "display_off_at_connect": {
+                  "type": "boolean"
+                },
+                "display_wake_ms": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 2592000000
+                },
+                "dark_s": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 2592000
                 }
               }
             }
@@ -1212,11 +1323,14 @@
               "enum": [
                 "game_only",
                 "game_only_for_guests",
+                "whole_screen_guests",
                 "game_helper",
                 "game_launcher",
                 "autostart",
                 "auto_update",
-                "log_level"
+                "log_level",
+                "dark_screen",
+                "keep_awake"
               ]
             },
             "value": {
@@ -1284,6 +1398,127 @@
             "desktop",
             "duration_ms"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "agent_event"
+            },
+            "at": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4102444800000
+            },
+            "kind": {
+              "type": "string",
+              "const": "pause_changed"
+            },
+            "paused": {
+              "type": "boolean"
+            },
+            "source": {
+              "type": "string",
+              "enum": [
+                "window",
+                "tray",
+                "hotkey",
+                "cli"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "at",
+            "kind",
+            "paused",
+            "source"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "agent_event"
+            },
+            "at": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4102444800000
+            },
+            "kind": {
+              "type": "string",
+              "const": "pairing_panel_closed"
+            },
+            "end": {
+              "type": "string",
+              "enum": [
+                "redeemed",
+                "paired",
+                "expired",
+                "closed",
+                "window_closed"
+              ]
+            },
+            "code": {
+              "type": "string",
+              "enum": [
+                "visible",
+                "withheld"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "at",
+            "kind",
+            "end",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "agent_event"
+            },
+            "at": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4102444800000
+            },
+            "kind": {
+              "type": "string",
+              "const": "game_line"
+            },
+            "line": {
+              "type": "string",
+              "enum": [
+                "closed",
+                "failed",
+                "offer",
+                "permission"
+              ]
+            },
+            "act": {
+              "type": "string",
+              "enum": [
+                "shown",
+                "pressed",
+                "dismissed"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "at",
+            "kind",
+            "line",
+            "act"
+          ]
         }
       ]
     },
@@ -1318,6 +1553,18 @@
         "session_id",
         "desktop",
         "at"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "access_reset"
+        }
+      },
+      "required": [
+        "type"
       ]
     }
   ]

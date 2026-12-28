@@ -79,6 +79,16 @@ impl Game {
     }
 }
 
+impl Game {
+    /// Every file the setup looks for before it installs anything.
+    pub(crate) fn files(&self) -> impl Iterator<Item = &String> {
+        let launcher = self.launcher.iter();
+        std::iter::once(&self.window_exe)
+            .chain(&self.launch)
+            .chain(launcher.flat_map(|l| [&l.program, &l.window_exe]))
+    }
+}
+
 impl From<&GameEntry> for Game {
     /// A game as an installed record has it: what «Обновить» installs again.
     fn from(entry: &GameEntry) -> Self {

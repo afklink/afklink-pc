@@ -259,8 +259,9 @@ numbers (`button after an absolute move: the cursor did not show the move in tim
 or a tap on the trackpad, sends the down and the up back to back, and a game that polls once a frame
 never saw it. The release waits at the head of the typing queue (below), so everything that comes
 after it — keys, buttons, text, and moves and the wheel too — waits behind it: the next key cannot
-overtake it, and a move cannot drag with the button still down. Each deferral is a `trace` line with a
-running count, and each burst's total is in its `debug` line; `ra` drops a waiting release together
+overtake it, and a move cannot drag with the button still down. Each deferral of a button or of the
+viewer's own keys is a `trace` line with a running count, and each burst's total is in its `debug`
+line; a tap of the viewer's keyboard is only counted (below). `ra` drops a waiting release together
 with everything it releases.
 
 **Game text on HID** (`src/fakerinput/typing.rs`, `src/fakerinput/layouts.rs`).
@@ -347,6 +348,41 @@ with everything it releases.
   and button releases, never text: `tap_keys` names the viewer's own keys, `k.src`, and
   `tap_keys_other` counts the rest, with `tap_buttons` and `tap_shortest_ms`). `trace`: per message
   and per queued event, never per character.
+
+**The PC's layout follows the viewer's keys** (`src/fakerinput/follow.rs`). A letter that comes as a
+key (`k`) is chosen by the PC's layout, and the viewer's own may be another. So before a fresh press of
+a printable key, on either path, one decision (`Follow::before_press`): does this physical key, with
+Shift as it is held, make the viewer's character (`k.key`, letter case ignored) on the front window's
+layout? If not, and an installed layout makes it on the same key (the most recently used first), the
+window is asked for that layout and the key goes at once, since Windows hands over the request first.
+
+- *Not judged*: keys with Ctrl, Alt or Win, the keypad, the viewer's own keys (`k.src`), a repeat, a
+  `key` that is absent or not one character, a window whose layout cannot be read (a console).
+- *The request refused* (the game, an administrator's window) or not taken within `REQUEST_SETTLE`
+  (300 ms): the language hotkey through the driver, pressed and confirmed as for game text, with the
+  key and all that follows waiting in the typing queue. Moves pass meanwhile unless a click or a wheel
+  waits; what waited is replayed without its gaps, but for 30 ms after a language chord of the
+  viewer's own. The viewer's Shift is lifted for the hotkey and put back; with any other key or button
+  held there is no hotkey and the key goes as it is, as it does with no driver.
+- *Another window* takes the front while keys wait, the queue overflows or a write fails: they are
+  dropped and everything held is released.
+- *Left alone* until the window loses the front: a switch that did not take, or the layout we set left
+  twice within `LEFT_WITHIN` (10 s); a change right after the viewer pressed Shift with Ctrl, Alt or Win
+  does not count. A layout the hotkey cannot choose (another of the same language) stops only itself.
+- *Put back* at the last session's end by one request, if the window shows the layout we set last,
+  or the one before it (our last switch did not land), and nobody was at the PC since our first change
+  (`person_at_pc`, asked before our share of its watch is let go). A switch still on its way at that moment is not put back, nor is anything with a window of
+  AFKLink's own in front.
+- *AFKLink's own windows*: the core holds input back from them and drops the queue when one comes
+  forward (`own_windows`, `release_all`), keys that wait for a layout included. A key that waited in the
+  queue and meets one before that drop asks it for no layout; the owner's keys, let through there, are
+  followed as anywhere.
+- *Logs*: one line for a window when it loses the front (its first switch, counts by reason) and one
+  for the session; the server gets five of the counts (`layout_follow` in the session's summary).
+  The language hotkey's setting is said once, at the first session's start; it is read again for each
+  switch, silently. Nothing at the moment of a switch or a key, at any level: where a line switches
+  shows where a password has its symbols. For the same reason a short tap of the viewer's own keyboard
+  has no line of its own, only a count there.
 
 **The wheel on HID** (`src/wheel.rs`, `State::wheel_scaled`). The delta is read in notches exactly as
 on the SendInput path — pixels at `HID_PIXELS_PER_NOTCH` for the game wheel (100, the same as

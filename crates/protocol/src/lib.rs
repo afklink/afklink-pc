@@ -80,14 +80,15 @@ pub mod viewer_keys;
 
 pub use agent_ws::{
     agent_challenge_message, AgentSessionStats, AgentToServer, GoodbyeReason, ServerToAgent,
-    AGENT_CHALLENGE_MESSAGE_BYTES, AGENT_CHALLENGE_NONCE_BYTES, AGENT_CHALLENGE_PREFIX,
+    AGENT_CHALLENGE_MESSAGE_BYTES, AGENT_CHALLENGE_NONCE_BYTES, AGENT_CHALLENGE_PREFIX, WAY_RU,
 };
 pub use clipboard::{
     ClipboardAck, ClipboardChunk, ClipboardPc, ClipboardRefusal, ClipboardState,
     CLIPBOARD_MAX_BYTES,
 };
 pub use common::{
-    format_pairing_code, BindingInfo, IceCandidate, PairDeclineReason, SdpType, TurnCreds,
+    format_pairing_code, BindingInfo, IceCandidate, PairDeclineReason, PcRelay, PcRelayWire,
+    SdpType, TurnCreds,
 };
 pub use cursor::CursorPos;
 pub use device_name::{
@@ -97,7 +98,7 @@ pub use errors::{error_severity, is_fatal, ErrorSeverity, ERROR_CODES};
 pub use heartbeat::{
     AgentDataMessage, GameHeartbeat, GameWindowState, Heartbeat, PipelineCause, PipelineState,
 };
-pub use hw::{AgentHw, AGENT_HW_PARTS};
+pub use hw::{AgentHw, AgentHwPartHashes, AGENT_HW_PARTS};
 pub use input::{
     InputChannel, InputMessage, KeySource, Mods, MouseButton, ViewerEngine, ViewerVideo, WheelMode,
     CHANNEL_CURSOR, CHANNEL_INPUT, KEY_FIELD_MAX_UNITS, VIS_WHY_MAX_CHARS,
@@ -109,7 +110,7 @@ pub use metrics::{
 };
 pub use party::{PartyAckOp, PartyAckResult, PartyDelegation};
 pub use places::{
-    is_place_id, is_place_text, GamePlace, GameRule, MonitorPlace, Place, PlaceGame,
+    is_place_id, is_place_text, GamePlace, GameRule, MonitorPlace, Place, PlaceGame, PlaceGaveUp,
     PlaceInputHold, PlaceList, PlaceRefusal, PlaceState, PlaceStates, Still, WindowList,
     WindowListEntry, WindowListRefusal, WindowPlace, APP_MAX, MAX_PLACES, MONITORS_MAX,
     MONITOR_NUMBER_MAX, MONITOR_PIXELS_MAX, NAME_MAX, ORIGIN_MAX, PLACES_MESSAGE_BYTES,

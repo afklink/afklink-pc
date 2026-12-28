@@ -11,12 +11,16 @@
 //! session's reports. Never reset.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+use afklink_protocol::metrics::PcRelayWay;
 
 /// The peer's socket totals. Shared: the peer loop counts, the session's summary reads.
 #[derive(Debug, Default)]
 pub struct SocketBytes {
     total: AtomicU64,
     relay: AtomicU64,
+    pc_relay: OnceLock<PcRelayWay>,
 }
 
 impl SocketBytes {
@@ -27,6 +31,16 @@ impl SocketBytes {
         if relay {
             self.relay.fetch_add(len, Ordering::Relaxed);
         }
+    }
+
+    /// A packet of the picture left by the PC's own relay, reached this way.
+    pub fn picture_by_pc_relay(&self, way: PcRelayWay) {
+        self.pc_relay.get_or_init(|| way);
+    }
+
+    /// How the PC reached its own relay, if the picture went by it.
+    pub fn pc_relay(&self) -> Option<PcRelayWay> {
+        self.pc_relay.get().copied()
     }
 
     /// Every byte the socket took.
@@ -53,5 +67,8 @@ mod tests {
         b.note(0, true);
         assert_eq!(b.total(), 1500);
         assert_eq!(b.relay(), 300);
+        assert_eq!(b.pc_relay(), None);
+        b.picture_by_pc_relay(PcRelayWay::Tls);
+        assert_eq!(b.pc_relay(), Some(PcRelayWay::Tls));
     }
 }

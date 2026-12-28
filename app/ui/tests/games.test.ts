@@ -11,8 +11,9 @@ import { join } from "node:path";
 import { translator } from "@afklink/i18n/pc";
 import { createElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Screen } from "../src/App";
+import { readGamePage, Screen } from "../src/App";
 import { GamePage, NameInput, PLACE_NAME_MAX, RuleRow } from "../src/components/GamePage";
+import { isGameExe, launcherWindows, WindowPicker } from "../src/components/GamePicker";
 import {
   addGameCap,
   addWindowCap,
@@ -25,12 +26,14 @@ import {
   gameOnlySection,
   settle,
 } from "../src/components/GamesSettings";
-import { GamesMore } from "../src/components/HomeCard";
+import { firstShowing, GameNoteLine, GamesMore } from "../src/components/HomeCard";
 import { I18nProvider } from "../src/i18n";
+import { turns } from "../src/lib/turns";
 import type {
   GameEntryDto,
   GameHelperDto,
   GameLauncherDto,
+  GameNote,
   GameOnlyDto,
   GameWindowDto,
   HomeDto,
@@ -47,6 +50,8 @@ const en = translator("en");
 const calls: { cmd: string; args: unknown }[] = [];
 /** What the stand-in answers every command with. */
 let state: GameOnlyDto;
+/** The command it refuses, and with what code. */
+let refuse: { cmd: string; code: string } | null = null;
 const scope = globalThis as { window?: unknown };
 const hadWindow = "window" in scope;
 beforeAll(() => {
@@ -55,6 +60,7 @@ beforeAll(() => {
       core: {
         invoke: (cmd: string, args?: unknown) => {
           calls.push({ cmd, args });
+          if (refuse?.cmd === cmd) return Promise.reject(refuse.code);
           return Promise.resolve(state);
         },
       },
@@ -66,6 +72,7 @@ afterAll(() => {
 });
 beforeEach(() => {
   calls.length = 0;
+  refuse = null;
   state = dto();
 });
 
@@ -129,7 +136,7 @@ describe("the gate: `HomeDto.places`", () => {
   } as unknown as HomeDto;
 
   test("absent: today's single-game section, none of the list", () => {
-    const out = html(gameOnlySection(home, noop));
+    const out = html(gameOnlySection({ home, bindings: [], bindings_known: true }, noop, noop));
     expect(out).toContain(en("app.gameOnlyToggle"));
     expect(out).toContain(en("app.gameHelperToggle"));
     expect(out).not.toContain(en("app.gamesTitle"));
@@ -137,7 +144,13 @@ describe("the gate: `HomeDto.places`", () => {
   });
 
   test("present: the list's section, none of today's rows", () => {
-    const out = html(gameOnlySection({ ...home, places: { more_games: 0 } }, noop));
+    const out = html(
+      gameOnlySection(
+        { home: { ...home, places: { more_games: 0 } }, bindings: [], bindings_known: true },
+        noop,
+        noop,
+      ),
+    );
     expect(out).toContain(en("app.gameOnlyTitle"));
     expect(out).not.toContain(en("app.gameOnlyToggle"));
     expect(out).not.toContain(en("app.gameOnlyNone"));
@@ -251,12 +264,14 @@ describe("the loaded games list", () => {
     const opened: unknown[] = [];
     let tree: ReactElement | null = null;
     function Holder() {
-      tree = GamesList({ dto: d, onOpenGame: (open) => opened.push(open) });
+      const list = GamesList({ dto: d, onOpenGame: (open) => opened.push(open) });
+      const row = (list as ReactElement<{ children: [unknown, ReactElement[]] }>).props
+        .children[1][1];
+      tree = (row.type as (props: unknown) => ReactElement)(row.props);
       return null;
     }
     html(createElement(Holder));
-    const rows = (tree! as ReactElement<{ children: [unknown, ReactElement[]] }>).props.children[1];
-    const button = find(rows[1], "button");
+    const button = find(tree, "button");
     expect(button).not.toBeNull();
     expect(button!.props.onKeyDown).toBeUndefined();
     (button!.props.onClick as () => void)();
@@ -349,11 +364,12 @@ const page = (d: GameOnlyDto, at = 0) =>
   html(createElement(GamePage, { open: { at, dto: d }, onOpen: noop, onClose: noop }));
 
 describe("a game's page (`GamePage`)", () => {
-  test("the only window: its remove disabled; the only game: removable", () => {
+  test("the only window: no remove; the only game: removable", () => {
     const out = page(dto());
-    expect(
-      buttonWith(out, en("app.gameWindowRemove", { name: en("app.gameWindowDefault", { n: 1 }) })),
-    ).toContain('disabled=""');
+    expect(out).toContain(`placeholder="${en("app.gameWindowDefault", { n: 1 })}"`);
+    expect(out).not.toContain(
+      en("app.gameWindowRemove", { name: en("app.gameWindowDefault", { n: 1 }) }),
+    );
     expect(buttonWith(out, en("app.gameRemove"))).not.toContain('disabled=""');
   });
 
@@ -392,6 +408,27 @@ describe("a game's page (`GamePage`)", () => {
     expect(calls).toEqual([{ cmd: "edit_game", args: { game: "g1", edit: { kind: "remove" } } }]);
     expect(closed).toBe(0);
     expect(opened).toEqual([{ at: 0, dto: dto() }]);
+  });
+
+  test("a removal refused: the page stays open, the list read again", async () => {
+    for (const code of ["remove_declined", "remove_failed"]) {
+      calls.length = 0;
+      let closed = 0;
+      const opened: GamePageOpen[] = [];
+      const tree = pageTree(dto([game(1), game(2)]), 0, {
+        onOpen: (o) => opened.push(o),
+        onClose: () => closed++,
+      });
+      const remove = findWhere(tree, (el) => el.props.children === en("app.gameRemove"));
+      if (!remove) throw new Error("no «Убрать игру»");
+      state = dto([game(1), game(2)]);
+      refuse = { cmd: "edit_game", code };
+      (remove.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(calls.map((c) => c.cmd)).toEqual(["edit_game", "get_game_only"]);
+      expect(closed).toBe(0);
+      expect(opened).toEqual([{ at: 0, dto: state }]);
+    }
   });
 
   test("a removal waits for Windows as a helper change: «Ждём Windows…», the buttons wait", () => {
@@ -496,6 +533,28 @@ describe("a game's page (`GamePage`)", () => {
     expect(out).toContain(`placeholder="${en("app.gameNameDefault", { n: 1 })}"`);
   });
 
+  test("a change in flight: two windows keep their removes, disabled; one still has none", () => {
+    const removes = (n: number) => {
+      const tree = pageTreeAfter(
+        dto([game(1, { windows: windows(n), launch_exe: "D:\\g.exe" })]),
+        (first) => {
+          const r = find(first, RuleRow)?.props as unknown as RuleRowProps;
+          r.onChange("launch");
+        },
+      );
+      expect(find(tree, RuleRow)?.props.busy).toBe(true);
+      const out = html(tree);
+      return windows(n)
+        .map((_, i) =>
+          en("app.gameWindowRemove", { name: en("app.gameWindowDefault", { n: i + 1 }) }),
+        )
+        .filter((label) => out.includes(label))
+        .map((label) => buttonWith(out, label).includes('disabled=""'));
+    };
+    expect(removes(2)).toEqual([true, true]);
+    expect(removes(1)).toEqual([]);
+  });
+
   test("at the windows' cap: «Добавить окно» disabled with its line", () => {
     const out = page(dto([game(1, { windows: windows(12) }), game(2)]));
     expect(buttonWith(out, en("app.gameWindowAdd"))).toContain('disabled=""');
@@ -509,10 +568,16 @@ describe("a game's page (`GamePage`)", () => {
     expect(page(after, 1)).toContain("Games\\9\\game9.exe");
   });
 
-  test("its rule's line is the list's words, not the single game's", () => {
-    const out = page(dto());
-    expect(out).toContain(en("app.gameRuleAbout"));
-    expect(out).not.toContain(en("app.gameHelperAbout"));
+  test("when its rule acts: «Запускать игру» has its own words", () => {
+    for (const rule of ["none", "launch", "launcher"] as const) {
+      const out = page(dto([game(1, { rule })]));
+      const [shown, other] =
+        rule === "launch"
+          ? (["app.gameHelperAbout", "app.gameRuleAbout"] as const)
+          : (["app.gameRuleAbout", "app.gameHelperAbout"] as const);
+      expect(out).toContain(en(shown));
+      expect(out).not.toContain(en(other));
+    }
   });
 });
 
@@ -703,6 +768,60 @@ describe("the page's rule commands (`RuleRow`, «Если окно закрыт�
   });
 });
 
+describe("the windows offered as a launcher (`launcherWindows`)", () => {
+  const GAME = "D:\\Games\\Äon\\Game.exe";
+  const w = (exe_path: string, title = "A window"): GameWindowDto => ({
+    hwnd: 1,
+    pid: 1,
+    exe_path,
+    exe_name: exe_path.slice(exe_path.lastIndexOf("\\") + 1),
+    window_class: "W",
+    title,
+    needs_driver: false,
+  });
+
+  test("the game's exe as Rust compares it: case, either slash, spaces around", () => {
+    for (const same of [GAME, "d:/games/äON/GAME.EXE", ` ${GAME}\t`, `\u0085${GAME}`]) {
+      expect(isGameExe(GAME, same)).toBe(true);
+    }
+    for (const other of [
+      "D:\\Games\\Äon\\Launcher.exe",
+      // The same file name elsewhere is another program.
+      "D:\\Games\\Other\\Game.exe",
+      "D:\\Games\\Äon\\\\Game.exe",
+      // Rust's `trim` keeps a byte order mark, JS's drops it.
+      `\uFEFF${GAME}`,
+      "",
+    ]) {
+      expect(isGameExe(GAME, other)).toBe(false);
+    }
+  });
+
+  test("neither the game's windows nor untitled ones; the rest in their order", () => {
+    const launcher = w("D:\\Games\\Äon\\Launcher.exe");
+    const twin = w("D:\\Games\\Other\\Game.exe");
+    const all = [w(GAME), launcher, w(GAME.toUpperCase(), "Second"), w("C:\\a.exe", " "), twin];
+    expect(launcherWindows(all, GAME)).toEqual([launcher, twin]);
+    expect(launcherWindows([w(GAME)], GAME)).toEqual([]);
+  });
+
+  test("the page gives the launcher's picker its game's exe, the game's picker none", () => {
+    const d = dto([game(1)]);
+    const launcher = pageTreeAfter(d, (first) => {
+      const r = find(first, RuleRow)?.props as unknown as RuleRowProps;
+      r.onChange("launcher");
+    });
+    expect(find(launcher, WindowPicker)?.props.launcherOf).toBe(game(1).exe_path);
+    const program = pageTreeAfter(d, (first) => {
+      const choose = findWhere(first, (el) => el.props.children === en("app.gameOnlyChoose"));
+      (choose?.props.onClick as (() => void) | undefined)?.();
+    });
+    const picker = find(program, WindowPicker);
+    expect(picker).not.toBeNull();
+    expect(picker?.props.launcherOf).toBeUndefined();
+  });
+});
+
 describe("the launcher's caption in the list", () => {
   test("«Открывается лаунчер», amber while the helper waits for the owner", () => {
     const steam = game(1, { rule: "launcher", launcher: STEAM });
@@ -714,6 +833,102 @@ describe("the launcher's caption in the list", () => {
       text: ru("app.gameHelperConfirmNeeded"),
       tone: "text-attention",
     });
+  });
+});
+
+interface NoteLineProps {
+  text: string;
+  tone: string;
+  button: { label: string; onClick: () => void } | null;
+  onDismiss?: () => void;
+}
+
+describe("the main view's line about launching the game (`GameNoteLine`)", () => {
+  /** The line as drawn for `note`, and the ids of the games whose page it opened. */
+  function line(note: GameNote): { props: NoteLineProps; opened: (string | null)[] } {
+    const opened: (string | null)[] = [];
+    let props: NoteLineProps | null = null;
+    function Holder() {
+      const outer = GameNoteLine({
+        note,
+        onChanged: noop,
+        onOpenGame: (id) => {
+          opened.push(id);
+          return Promise.resolve();
+        },
+      }) as ReactElement;
+      const inner = (outer.type as (p: unknown) => ReactElement)(outer.props);
+      props = inner.props as NoteLineProps;
+      return inner;
+    }
+    html(createElement(Holder));
+    return { props: props!, opened };
+  }
+  const answered = () => new Promise((r) => setTimeout(r, 0));
+
+  test("«Разрешить» is the helper's setup as the settings want it", async () => {
+    line({ kind: "permission" }).props.button?.onClick();
+    await answered();
+    expect(calls).toEqual([
+      { cmd: "game_line", args: { line: "permission", act: "pressed", game: null } },
+      { cmd: "update_game_helper", args: undefined },
+    ]);
+  });
+
+  test("a showing is counted once, with the card in sight, and again after the line went", () => {
+    expect(firstShowing("closed:g1", false)).toBe(false);
+    expect(firstShowing("closed:g1", true)).toBe(true);
+    // The pairing steps, Settings and back: the same line.
+    expect(firstShowing("closed:g1", false)).toBe(false);
+    expect(firstShowing("closed:g1", true)).toBe(false);
+    expect(firstShowing("offer:g1", true)).toBe(true);
+    expect(firstShowing(null, true)).toBe(false);
+    expect(firstShowing("offer:g1", true)).toBe(true);
+  });
+
+  test("«Автозапуск» opens the game's page, the cross only hides; one press at a time", async () => {
+    const press = line({ kind: "offer", game: "g2" });
+    press.props.button?.onClick();
+    press.props.button?.onClick();
+    press.props.onDismiss?.();
+    await answered();
+    expect(calls).toEqual([
+      { cmd: "game_line", args: { line: "offer", act: "pressed", game: "g2" } },
+    ]);
+    expect(press.opened).toEqual(["g2"]);
+
+    calls.length = 0;
+    const hide = line({ kind: "closed", game: "g1" });
+    hide.props.onDismiss?.();
+    await answered();
+    expect(calls).toEqual([
+      { cmd: "game_line", args: { line: "closed", act: "dismissed", game: "g1" } },
+    ]);
+    expect(hide.opened).toEqual([null]);
+  });
+
+  test("a page read too late opens nothing: the owner moved on, or pressed another line", async () => {
+    state = dto([game(1), game(2)]);
+    const navigation = turns();
+    const first = readGamePage("g1", navigation.next());
+    const second = readGamePage("g2", navigation.next());
+    expect(await first).toBeNull();
+    expect(await second).toEqual({ at: 1, dto: state });
+    const left = readGamePage("g1", navigation.next());
+    navigation.next();
+    expect(await left).toBeNull();
+    // Still wanted: the list without the game, or not read.
+    expect(await readGamePage("g9", navigation.next())).toBe("gone");
+    refuse = { cmd: "get_game_only", code: "x" };
+    expect(await readGamePage("g1", navigation.next())).toBe("gone");
+  });
+
+  test("the page opens though Rust did not take the press", async () => {
+    refuse = { cmd: "game_line", code: "x" };
+    const press = line({ kind: "failed", game: "g1" });
+    press.props.button?.onClick();
+    await answered();
+    expect(press.opened).toEqual(["g1"]);
   });
 });
 

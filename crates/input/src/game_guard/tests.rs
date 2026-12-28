@@ -14,7 +14,7 @@ use afklink_protocol::{GameWindowState, InputMessage, KeySource, Mods};
 
 use super::{
     activation_pixel, sendinput_reaches, Activation, Admission, GameGuard, GuardHost, GuiThread,
-    Reach, WindowAt, ACTIVATION_EVERY, FOCUS_ATTEMPT_EVERY,
+    Reach, WindowAt, ACTIVATION_EVERY, FOCUS_ATTEMPT_EVERY, RETURN_SETTLES,
 };
 use crate::cursor_sync::{Elevation, ForegroundInfo};
 
@@ -1075,15 +1075,17 @@ fn the_covered_mark_goes_when_the_look_changes() {
     r.at(200);
     assert_eq!(r.watch(&game()), (GameFocus::Focused, false));
 
-    // Covered again; the game's window goes (not shown), then comes back.
+    // Covered again, once the return has settled; the game's window goes (not shown), then comes
+    // back.
+    r.at(600);
     assert!(!r.passes(InputMessage::Down { b: 0 }));
     assert_eq!(r.watch(&game()), (GameFocus::Unfocused, false));
-    r.at(300);
+    r.at(700);
     assert_eq!(
         r.watch(&not_shown(GameWindowState::Minimized)),
         (GameFocus::NotShown, true)
     );
-    r.at(400);
+    r.at(800);
     assert_eq!(r.watch(&game()), (GameFocus::Focused, false));
 
     // Covered again; the game relaunched: a new window of its in front.
@@ -1099,12 +1101,60 @@ fn the_covered_mark_goes_when_the_look_changes() {
         }),
     });
     r.pc.foreground = GAME_DIALOG;
-    r.at(500);
+    r.at(900);
     assert_eq!(
         r.watch(&relaunched),
         (GameFocus::Focused, true),
         "another window in front for the place: everything held is released"
     );
+}
+
+/// The viewer's move brings the game back, and its press comes before Windows has put the game above
+/// the other window: the press is dropped, but the game is not taken as covered. Once
+/// [`RETURN_SETTLES`] has passed the same press marks it, and each return starts the time afresh.
+/// (A game that had the front all along is marked at once: the tests above.)
+#[test]
+fn a_press_right_behind_the_games_return_is_dropped_but_marks_nothing() {
+    let settles = RETURN_SETTLES.as_millis() as u64;
+    let log = logged(tracing::Level::DEBUG, || {
+        let mut r = Rig::new();
+        r.pc.overlay = Some((3000, 47, 3588, 400));
+        r.pc.target = Some((3200, 200));
+        r.pc.grants = true;
+        // The second return comes long after the first has settled.
+        for start in [0, 10_000] {
+            r.pc.foreground = NOTEPAD;
+            r.at(start);
+            assert_eq!(r.watch(&game()).0, GameFocus::Unfocused);
+            assert!(!r.passes(m(0.95, 0.05)), "the move only asks for the game");
+            assert_eq!(r.pc.foreground, GAME, "and Windows gives it the front");
+
+            for ms in [0, 1, settles - 1] {
+                r.at(start + ms);
+                assert!(!r.passes(InputMessage::Down { b: 0 }), "dropped at {ms} ms");
+                assert!(r.passes(InputMessage::Up { b: 0 }));
+                assert_eq!(
+                    r.watch(&game()),
+                    (GameFocus::Focused, false),
+                    "not covered at {ms} ms"
+                );
+            }
+            r.at(start + settles);
+            assert!(!r.passes(InputMessage::Down { b: 0 }));
+            assert_eq!(
+                r.watch(&game()),
+                (GameFocus::Unfocused, false),
+                "a cover that stayed"
+            );
+        }
+        r.guard.reset("test", r.now);
+        assert_eq!(r.guard.returned_at, None);
+    });
+    let line = log
+        .lines()
+        .find(|l| l.contains("only just come back to the front"))
+        .unwrap_or_else(|| panic!("no line for the press that marks nothing: {log}"));
+    assert!(line.contains("since_return_us=0"), "{line}");
 }
 
 /// The mark's setting names the window over the game (its exe), and its clearing says why; a flood
@@ -1222,12 +1272,14 @@ fn every_decision_is_said_once_and_the_drops_are_aggregated() {
         r.admit(key("MetaLeft", false), &game());
         r.admit(key("AltLeft", true), &game());
         r.admit(key("Tab", true), &game());
+        // Past the game's return: the window over it is a cover.
+        r.at(3_000 + RETURN_SETTLES.as_millis() as u64);
         r.pc.target = Some((3200, 200));
         r.admit(InputMessage::Down { b: 0 }, &game());
         // A text no log word contains ("gg" is in `src="untagged"`).
         r.admit(text("qz9"), &game());
         r.admit(text("qz9"), &game());
-        r.at(4_100);
+        r.at(4_400);
         r.admit(m(0.5, 0.5), &game());
     });
     let lines = log.lines().count();

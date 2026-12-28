@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Mutex;
 
+use afklink_core::person_at_pc;
 use afklink_core::sync::lock;
 use anyhow::{ensure, Context, Result};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -465,6 +466,8 @@ fn note_probe(survey: &Survey, control: bool, api: bool, result: &Result<Option<
 
 impl Driver for Device {
     fn write(&mut self, report: &Report) -> Result<()> {
+        let (kind, held) = super::own_input(report);
+        let _ours = person_at_pc::sending(kind, held);
         let mut written = 0;
         // SAFETY: this owned event is used by only one write at a time under the state mutex.
         unsafe { ResetEvent(self.write_event.0) }?;
@@ -770,6 +773,20 @@ pub(crate) fn cursor_pos() -> Result<(i32, i32), String> {
         .map_err(|error| format!("GetCursorPos: {error}"))
 }
 
+/// The mouse buttons down now, by Windows' async key state, as HID bits ([`button_probe`]).
+pub(crate) fn buttons_down() -> u8 {
+    let down = |vk: VIRTUAL_KEY| {
+        // SAFETY: plain call.
+        let state = unsafe { GetAsyncKeyState(i32::from(vk.0)) };
+        // The high bit: down now.
+        state < 0
+    };
+    [(VK_LBUTTON, 1), (VK_RBUTTON, 2), (VK_MBUTTON, 4)]
+        .into_iter()
+        .filter(|(vk, _)| down(*vk))
+        .fold(0, |buttons, (_, bit)| buttons | bit)
+}
+
 /// What Windows says of the mouse around a button change, for the button watch's line
 /// (`super::button_watch`): the three mouse buttons as its async key state has them — the physical
 /// buttons, the driver's and the PC's own mouse alike — and with `detail` who has the mouse: the
@@ -783,18 +800,7 @@ pub(crate) fn cursor_pos() -> Result<(i32, i32), String> {
 /// for a window that is not the game's process (opened for limited information), the game's process
 /// never.
 pub(crate) fn button_probe(game: usize, detail: bool) -> ButtonProbe {
-    let down = |vk: VIRTUAL_KEY| {
-        // SAFETY: plain call.
-        let state = unsafe { GetAsyncKeyState(i32::from(vk.0)) };
-        // The high bit: down now.
-        state < 0
-    };
-    let mut windows = 0u8;
-    for (vk, bit) in [(VK_LBUTTON, 1), (VK_RBUTTON, 2), (VK_MBUTTON, 4)] {
-        if down(vk) {
-            windows |= bit;
-        }
-    }
+    let windows = buttons_down();
     if !detail {
         return ButtonProbe {
             windows,

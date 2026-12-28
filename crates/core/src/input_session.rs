@@ -14,7 +14,7 @@ use crate::own_windows::{Admit, OwnWindowGuard};
 use crate::owner_hotkeys::HotkeyGuard;
 use crate::places::InputTarget;
 use crate::pointer_precision::PrecisionGuard;
-use crate::traits::{GameScope, InputInjector, InputScope};
+use crate::traits::{GameScope, InputInjector, InputScope, OwnWindows};
 
 /// Transfer a potentially blocking driver operation off a Tokio worker, including gate waits.
 /// Synchronous callers and current-thread mock runtimes execute directly.
@@ -340,7 +340,8 @@ impl InputSession {
                         }),
                 );
             for up in ups {
-                if let Err(e) = self.injector.inject_scoped(&up, &scope) {
+                let own = self.own.clone().map(|guard| guard as Arc<dyn OwnWindows>);
+                if let Err(e) = self.injector.inject_guarded(&up, &scope, own) {
                     failed += 1;
                     tracing::debug!(why, "own release: a release not injected: {e:#}");
                 }
@@ -470,7 +471,8 @@ impl InputSession {
             }
             // An injector can partially apply an event before returning an error.
             state.needs_release = true;
-            let injected = self.injector.inject_scoped(event, &scope);
+            let own = self.own.clone().map(|guard| guard as Arc<dyn OwnWindows>);
+            let injected = self.injector.inject_guarded(event, &scope, own);
             state.pressed.note(event, injected.is_ok(), may_hold);
             injected?;
             // ReleaseAll also returns Ok from injectors whose void release_all logged a failure.
@@ -1489,7 +1491,7 @@ mod tests {
     /// An injector that confines input to the game (as the HID backend does): in game scope its
     /// guard may drop a press — here every one — and yet says the press may hold, since it cannot
     /// tell the session which it dropped. Such a press is noted, and the own release sends its
-    /// key-up and button-up (each a harmless release of what may not be down).
+    /// key-up and button-up (the backend sends no button-up for what it does not hold).
     #[test]
     fn in_game_scope_a_press_a_confining_injector_drops_is_still_noted_and_released() {
         use crate::game::{CaptureMode, CaptureModeCell, GameBinding, GameStatus};

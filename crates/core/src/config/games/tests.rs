@@ -1335,3 +1335,135 @@ fn another_program_forgets_the_launcher_and_migration_never_yields_it() {
         assert_eq!(list(&cfg)[0].launcher_binding(), None);
     }
 }
+
+/* ── The main view's line about a game: the mark and the offer ───────────────────────────────── */
+
+fn id_of(cfg: &Config, at: usize) -> String {
+    list(cfg)[at].id().to_string()
+}
+
+/// The mark: one, the latest, kept across a restart; gone with a rule's change or by itself being
+/// taken off — and never on a game not listed.
+#[test]
+fn the_mark_is_one_and_goes_with_its_games_rule() {
+    let (tmp, mut cfg) = two_games();
+    let (a, b) = (id_of(&cfg, 0), id_of(&cfg, 1));
+    cfg.save().unwrap();
+    assert!(!tmp.text().contains("game_mark"), "nothing written without");
+    assert!(!cfg.mark_game("nope", GameMarkKind::Closed, 7));
+    assert!(cfg.mark_game(&a, GameMarkKind::Failed, 7));
+    assert!(
+        !cfg.mark_game(&a, GameMarkKind::Failed, 7),
+        "the same again"
+    );
+    assert!(cfg.mark_game(&b, GameMarkKind::Failed, 7), "the latest");
+    cfg.save().unwrap();
+    let (mut again, writes) = tmp.load();
+    assert_eq!(writes, 0);
+    assert_eq!(
+        again.game_mark(),
+        Some(&GameMark {
+            game: b.clone(),
+            kind: GameMarkKind::Failed,
+            at: 7
+        })
+    );
+    assert!(!again.clear_game_mark(&a), "another game's");
+    assert!(again.clear_game_mark(&b));
+    assert_eq!(again.game_mark(), None);
+
+    again.mark_game(&b, GameMarkKind::Closed, 7);
+    again
+        .edit_game(&a, GameEdit::Rule(GameRule::Launch))
+        .unwrap();
+    assert!(again.game_mark().is_some(), "another game's rule");
+    again
+        .edit_game(&b, GameEdit::Rule(GameRule::Launch))
+        .unwrap();
+    assert_eq!(again.game_mark(), None);
+}
+
+/// A rule change that did not happen: the rule, the offer and the mark as before it; a mark
+/// written since stays. And a game with a rule is never marked closed.
+#[test]
+fn a_rule_undone_brings_its_mark_and_offer_back() {
+    let tmp = TempConfig::with(&old_file(json!({ "game": game_key() })));
+    let (mut cfg, _) = tmp.load();
+    let id = cfg.add_game(GameBinding::new(r"C:\B\b.exe", "B")).unwrap();
+    for since in [None, Some((GameMarkKind::Failed, 9))] {
+        cfg.mark_game(&id, GameMarkKind::Closed, 7);
+        let before = cfg.rule_before(&id).unwrap();
+        cfg.edit_game(&id, GameEdit::Rule(GameRule::Launch))
+            .unwrap();
+        assert!(!cfg.mark_game(&id, GameMarkKind::Closed, 8));
+        assert_eq!(cfg.game_mark(), None);
+        if let Some((kind, at)) = since {
+            assert!(cfg.mark_game(&id, kind, at));
+        }
+        cfg.undo_rule(&id, before).unwrap();
+        assert_eq!(list(&cfg)[1].rule(), GameRule::None);
+        assert!(list(&cfg)[1].offers_launch());
+        let mark = cfg.game_mark().map(|m| (m.kind, m.at));
+        assert_eq!(mark, since.or(Some((GameMarkKind::Closed, 7))));
+    }
+}
+
+/// A mark this build cannot read is none; the config loads.
+#[test]
+fn a_mark_that_does_not_read_is_none() {
+    for mark in [
+        json!("closed"),
+        json!({ "game": "x", "kind": "later", "at": 1 }),
+        json!({ "game": "x", "kind": "closed" }),
+        json!(null),
+    ] {
+        let tmp = TempConfig::with(&old_file(json!({ "game": game_key(), "game_mark": mark })));
+        let (cfg, _) = tmp.load();
+        assert_eq!(cfg.game_mark(), None);
+        assert_eq!(list(&cfg).len(), 1);
+    }
+}
+
+/// The launch is offered for a game the owner chooses, once: not for one already in the list, nor
+/// again after an answer or a rule.
+#[test]
+fn the_launch_is_offered_once_for_a_game_just_chosen() {
+    let tmp = TempConfig::with(&old_file(json!({ "game": game_key() })));
+    let (mut cfg, _) = tmp.load();
+    assert!(!list(&cfg)[0].offers_launch(), "there before");
+    cfg.set_game(Some(binding()));
+    assert!(!list(&cfg)[0].offers_launch(), "the same game");
+    let b = cfg.add_game(GameBinding::new(r"C:\B\b.exe", "B")).unwrap();
+    assert!(list(&cfg)[1].offers_launch());
+    cfg.save().unwrap();
+    let (mut cfg, _) = tmp.load();
+    assert!(list(&cfg)[1].offers_launch(), "kept across a restart");
+    assert_eq!(cfg.games_loaded(), None, "a key this build knows");
+    assert!(cfg.settle_launch_offer(&b));
+    assert!(!cfg.settle_launch_offer(&b));
+    assert!(!cfg.settle_launch_offer("nope"));
+    assert!(!list(&cfg)[1].offers_launch());
+
+    let c = cfg.add_game(GameBinding::new(r"C:\C\c.exe", "C")).unwrap();
+    cfg.edit_game(&c, GameEdit::Rule(GameRule::Launch)).unwrap();
+    cfg.edit_game(&c, GameEdit::Rule(GameRule::None)).unwrap();
+    assert!(!list(&cfg)[2].offers_launch(), "a rule was chosen");
+
+    let empty = TempConfig::with(&old_file(json!({})));
+    let (mut cfg, _) = empty.load();
+    cfg.set_game(Some(binding()));
+    assert!(list(&cfg)[0].offers_launch(), "the main view's choice");
+}
+
+/// «No game» is said for a list that is read and empty, never for one that cannot be read.
+#[test]
+fn an_unreadable_list_is_not_no_game() {
+    let no_game = |games: Value| {
+        let tmp = with_games(games);
+        crate::game_access::GamePolicy::from_config(&tmp.load().0).no_game
+    };
+    assert!(no_game(json!([])));
+    assert!(!no_game(json!("broken")));
+    let (_tmp, cfg) = two_games();
+    assert!(!crate::game_access::GamePolicy::from_config(&cfg).no_game);
+}
