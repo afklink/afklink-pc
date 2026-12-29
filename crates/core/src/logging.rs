@@ -320,9 +320,6 @@ pub struct LevelMoved {
     pub from: String,
     /// What it holds now.
     pub to: LogLevel,
-    /// Why the rewrite did not reach the disk, when it did not. In effect for this run either way;
-    /// the next start reads the old value and rewrites it again.
-    pub not_saved: Option<String>,
 }
 
 /// The filter a binary starts with, and where it came from.
@@ -433,24 +430,14 @@ impl StartupFilter {
             ),
         }
         if let Some(moved) = &self.moved {
-            match &moved.not_saved {
-                None => tracing::info!(
-                    from = %moved.from,
-                    to = %moved.to,
-                    "config.json: log level {:?} is now {} — the window's three levels (off, info, \
-                     debug; error and warn read as info); written back",
-                    moved.from,
-                    moved.to
-                ),
-                Some(e) => tracing::warn!(
-                    from = %moved.from,
-                    to = %moved.to,
-                    "config.json: log level {:?} is read as {} (the window's three levels), but \
-                     not written back: {e}; the next start reads it so again",
-                    moved.from,
-                    moved.to
-                ),
-            }
+            tracing::info!(
+                from = %moved.from,
+                to = %moved.to,
+                "config.json: log level {:?} is now {} — the window's three levels (off, info, \
+                 debug; error and warn read as info)",
+                moved.from,
+                moved.to
+            );
         }
         for warning in &self.warnings {
             tracing::warn!("{warning}");

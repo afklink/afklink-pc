@@ -28,9 +28,7 @@ fn tell<R: Runtime>(app: &AppHandle<R>) {
             return;
         }
         config.closed_to_tray_told = true;
-        if let Err(e) = config.save() {
-            tracing::warn!("tray toast: not saved, the next run may show it again: {e:#}");
-        }
+        config.save();
     }
     let lines = NativeText::NotifyClosedToTray.toast(*app.state::<Locale>(), &[]);
     match crate::toast::show(app, &lines) {

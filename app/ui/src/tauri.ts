@@ -326,6 +326,13 @@ export interface StatusDto {
   /** Goes with the next session that connects or the next link to the server; null otherwise. */
   way_hint?: WayHint | null;
   /**
+   * A changed setting has been in memory only for a few seconds: it is in effect, and a restart would
+   * lose it. The agent keeps writing, and takes this back once the setting is on the disk.
+   */
+  settings_unsaved?: boolean;
+  /** With it: the drive that has no room for the settings («C:»), when that is why; null otherwise. */
+  settings_full_drive?: string | null;
+  /**
    * After «Приостановить доступ»: new connections are refused until Resume — a restart or an update
    * does not end it — but for the owner's devices the pause lets in, so `sessions` may not be empty.
    */
@@ -1060,7 +1067,7 @@ export interface KeyComboDto {
 export type HotkeyState = "ok" | "in_use" | "off";
 
 export interface HotkeyDto {
-  /** Display text built by Rust, "Ctrl+Shift+F3"; null — off («Не задано»). */
+  /** Display text built by Rust, "Ctrl+Alt+Backspace"; null — off («Не задано»). */
   label: string | null;
   /** The binding is the default one: no «По умолчанию» then. */
   is_default: boolean;
@@ -1090,7 +1097,7 @@ export const getHotkeys = () => invoke<HotkeysDto>("get_hotkeys");
 export const setHotkey = (action: HotkeyAction, combo: KeyComboDto | null) =>
   invoke<HotkeysDto>("set_hotkey", { action, combo });
 
-/** «По умолчанию»: Ctrl+F3 / Ctrl+Shift+F3 back. */
+/** «По умолчанию»: Ctrl+Alt+Backspace / Ctrl+Alt+P back. */
 export const resetHotkey = (action: HotkeyAction) => invoke<HotkeysDto>("reset_hotkey", { action });
 
 /**

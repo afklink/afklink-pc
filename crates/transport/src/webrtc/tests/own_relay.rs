@@ -10,7 +10,7 @@ mod way_hint;
 
 use super::*;
 use crate::paths::Kind;
-use crate::relay::tests::stand::{seen_as, Stand};
+use crate::relay::tests::stand::{seen_as, Fails, Stand};
 use crate::shaper::{LinkProfile, LinkShaper};
 use crate::signaling::stall;
 use crate::socket::PeerSocket;
@@ -236,6 +236,19 @@ impl Scene {
     fn opened_after(&self) -> Option<Duration> {
         let at = self.stand.happened().accepted?;
         Some(at.saturating_duration_since(self.started))
+    }
+
+    /// The relay fails its first tries so, one each.
+    fn relay_fails(&self, how: impl IntoIterator<Item = Fails>) {
+        let mut happened = self.stand.happened.lock().expect("happened");
+        happened.fails.extend(how);
+    }
+
+    /// The lines of the log with `needle`.
+    fn lines(&self, needle: &str) -> Vec<String> {
+        let text = self.log.text();
+        let with = text.lines().filter(|l| l.contains(needle));
+        with.map(str::to_string).collect()
     }
 
     /// Whether the peer still holds its UDP port.
@@ -558,6 +571,151 @@ async fn a_relay_open_after_the_connection_is_closed_and_not_offered() {
     s.peer.closer.close();
 }
 
+/// Silent for its whole time, the relay is tried once more nine seconds after the first answer, and
+/// what opens then is a relay like any other.
+#[tokio::test]
+async fn a_relay_that_was_silent_is_tried_once_more_and_connects() {
+    let mut s = Scene::new(Setup::default()).await;
+    s.relay_fails([Fails::Silent]);
+    s.stand.grant();
+    s.first_answer(false);
+    s.connects(S(12)).await;
+    let opened = s.opened_after().expect("opened");
+    assert!(near(opened, S(9)), "{opened:?}");
+    s.logs(S(1), "own relay: won").await;
+    s.works().await;
+    assert_eq!(s.peer.socket_bytes.pc_relay(), Some(PcRelayWay::Tcp));
+    assert_eq!((s.stand.happened().openings, s.candidates()), (2, 1));
+    let opening = s.lines("own relay: opening");
+    assert_eq!(opening.len(), 2, "{opening:?}");
+    assert_fields(&opening[0], &["attempt=1".into(), "why=\"no_ice\"".into()]);
+    assert_fields(
+        &opening[1],
+        &["attempt=2".into(), "why=\"second_try\"".into()],
+    );
+    let failed = s.line("own relay: not opened");
+    assert_fields(&failed, &["attempt=1".into()]);
+    assert_fields(
+        &s.line("own relay: open and offered"),
+        &["attempt=2".into()],
+    );
+    s.peer.closer.close();
+}
+
+/// The direct way is as good after both as if there had been no relay.
+#[tokio::test]
+async fn two_failed_tries_leave_the_direct_way() {
+    let mut s = Scene::new(Setup::default()).await;
+    s.relay_fails([Fails::HangsUp, Fails::HangsUp]);
+    s.stand.grant();
+    s.first_answer(false);
+    s.until(S(11), "both failed", |s| {
+        s.lines("own relay: not opened").len() == 2
+    })
+    .await;
+    assert_eq!(s.ended(), None);
+    s.open_direct();
+    s.connects(S(4)).await;
+    s.works().await;
+    assert_eq!((s.stand.happened().openings, s.candidates()), (2, 0));
+    s.peer.closer.close();
+}
+
+/// By the deadline after ICE the tries begin sooner, so that the time of a third one is seen to pass.
+#[tokio::test]
+async fn there_is_no_third_try() {
+    let mut s = Scene::new(Setup::default()).await;
+    s.relay_fails([Fails::HangsUp, Fails::HangsUp]);
+    s.stand.grant();
+    s.viewer.lost = Some(Box::new(|_, kind| kind != Kind::Stun));
+    s.first_answer(true);
+    s.logs(S(3), "own relay: opening").await;
+    let first = ms_in(&s.line("own relay: opening"), "elapsed_ms");
+    s.run_to(first + S(10) + MS(500)).await;
+    let opening = s.lines("own relay: opening");
+    assert_eq!(opening.len(), 2, "{opening:?}");
+    let second = ms_in(&opening[1], "elapsed_ms");
+    assert!(near(second, first + S(5)), "{first:?} then {second:?}");
+    assert_eq!(s.stand.happened().openings, 2);
+    let failed = s.lines("own relay: not opened");
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    assert_eq!(s.ended(), None);
+    s.peer.closer.close();
+}
+
+/// A connection while the first try is silent, whose end is the second one's time; or the viewer's DTLS
+/// alone between the two.
+async fn the_direct_way_cancels_the_second_try(connected: bool) {
+    let mut s = Scene::new(Setup::default()).await;
+    s.relay_fails([if connected {
+        Fails::Silent
+    } else {
+        Fails::HangsUp
+    }]);
+    s.stand.grant();
+    s.first_answer(false);
+    s.run_to(S(5)).await;
+    assert_eq!(s.stand.happened().openings, 1);
+    // The viewer's DTLS comes and ours is lost, unless they are to connect.
+    s.viewer.drop_in_over = (!connected).then_some(400);
+    s.open_direct();
+    s.run_to(S(10)).await;
+    let is = s.said(|e| matches!(e, PeerEvent::Connected)).is_some();
+    assert_eq!(is, connected);
+    s.line("own relay: not opened");
+    s.line("own relay: not needed, DTLS came directly");
+    assert_eq!(s.stand.happened().openings, 1, "{}", s.log.text());
+    if connected {
+        s.works().await;
+    }
+    s.peer.closer.close();
+}
+
+#[tokio::test]
+async fn direct_dtls_between_the_tries_cancels_the_second() {
+    the_direct_way_cancels_the_second_try(false).await;
+}
+
+#[tokio::test]
+async fn a_connection_during_the_first_try_cancels_the_second() {
+    the_direct_way_cancels_the_second_try(true).await;
+}
+
+fn alive_tasks() -> usize {
+    let runtime = tokio::runtime::Handle::current();
+    runtime.metrics().num_alive_tasks()
+}
+
+#[tokio::test]
+async fn a_peer_that_ends_between_the_tries_leaves_nothing() {
+    let mut s = Scene::new(Setup::default()).await;
+    s.relay_fails([Fails::HangsUp]);
+    s.stand.grant();
+    s.first_answer(false);
+    s.logs(S(5), "own relay: not opened").await;
+    s.run(MS(100)).await;
+    let tasks = alive_tasks();
+    s.peer.closer.close();
+    s.logs(S(1), "own relay: the session ended").await;
+    s.run(MS(300)).await;
+    assert!(!s.direct_socket_open());
+    // The peer's loop is gone, and with it whatever would open the relay. The stand waits on.
+    assert_eq!(alive_tasks() + 1, tasks, "{}", s.log.text());
+    assert_eq!(s.stand.happened().openings, 1);
+}
+
+#[tokio::test]
+async fn a_peer_closed_during_the_second_try_leaves_nothing() {
+    let mut s = Scene::new(Setup::default()).await;
+    s.relay_fails([Fails::HangsUp]);
+    s.first_answer(false);
+    s.until(S(11), "the second try", |s| {
+        s.stand.happened().openings == 2
+    })
+    .await;
+    ends_while_the_relay_opens(s, false).await;
+}
+
 /// Unbind, block and the kill switch all end a peer by its closer; the orchestrator's end drops it.
 #[tokio::test]
 async fn a_peer_that_ends_while_the_relay_opens_leaves_nothing() {
@@ -569,32 +727,32 @@ async fn a_peer_that_ends_while_the_relay_opens_leaves_nothing() {
             s.stand.happened().accepted.is_some()
         })
         .await;
-        // The opening waits for its answer.
-        s.run(MS(100)).await;
-        let tasks = tokio::runtime::Handle::current()
-            .metrics()
-            .num_alive_tasks();
-        let ended = Instant::now();
-        if dropped {
-            let (closer, _) = super::super::PeerCloser::new();
-            drop(std::mem::replace(&mut s.peer.closer, closer));
-        } else {
-            s.peer.closer.close();
-        }
-        s.logs(S(1), "own relay: the session ended").await;
-        s.until(S(1), "closed", |s| s.stand.happened().closed.is_some())
-            .await;
-        assert!(ended.elapsed() < MS(300), "{:?}", ended.elapsed());
-        s.stand.grant();
-        s.run(MS(300)).await;
-        assert_eq!(s.candidates(), 0);
-        assert!(!s.direct_socket_open());
-        // The peer's loop, the relay's own task and the stand's are gone.
-        let left = tokio::runtime::Handle::current()
-            .metrics()
-            .num_alive_tasks();
-        assert_eq!(left + 3, tasks, "dropped: {dropped}\n{}", s.log.text());
+        ends_while_the_relay_opens(s, dropped).await;
     }
+}
+
+async fn ends_while_the_relay_opens(mut s: Scene, dropped: bool) {
+    // The opening waits for its answer.
+    s.run(MS(100)).await;
+    let tasks = alive_tasks();
+    let ended = Instant::now();
+    if dropped {
+        let (closer, _) = super::super::PeerCloser::new();
+        drop(std::mem::replace(&mut s.peer.closer, closer));
+    } else {
+        s.peer.closer.close();
+    }
+    s.logs(S(1), "own relay: the session ended").await;
+    s.until(S(1), "closed", |s| s.stand.happened().closed.is_some())
+        .await;
+    assert!(ended.elapsed() < MS(300), "{:?}", ended.elapsed());
+    s.stand.grant();
+    s.run(MS(300)).await;
+    assert_eq!(s.candidates(), 0);
+    assert!(!s.direct_socket_open());
+    // The peer's loop, the relay's own task and the stand's are gone.
+    let left = alive_tasks();
+    assert_eq!(left + 3, tasks, "dropped: {dropped}\n{}", s.log.text());
 }
 
 /// A relay-only viewer restarts while no STUN server answers: its answer is held, goes out when the
@@ -799,35 +957,44 @@ async fn a_relay_that_dies_under_a_hidden_page_leaves_the_session_to_it() {
 }
 
 /// It dies before it carried anything: the direct way goes on as if there had been none.
-#[tokio::test]
-async fn a_relay_that_dies_or_refuses_before_the_connection_changes_nothing() {
-    for offered in [true, false] {
-        let mut s = Scene::new(Setup::default()).await;
-        if offered {
-            s.stand.grant();
-            s.stand.deaf.store(true, SeqCst);
-        }
-        s.first_answer(false);
-        s.logs(S(5), "own relay: opening").await;
-        s.run(MS(300)).await;
-        s.stand.die();
-        let line = if offered {
-            "own relay: ended, this way is lost"
-        } else {
-            "own relay: not opened"
-        };
-        s.logs(S(1), line).await;
-        if offered {
-            assert!(s.line(line).contains("last=false"));
-        }
-        s.run(MS(500)).await;
-        assert_eq!(s.ended(), None, "the UDP socket is still a way");
-        assert!(s.direct_socket_open());
-        s.open_direct();
-        s.connects(S(4)).await;
-        s.works().await;
-        s.peer.closer.close();
+async fn a_relay_that_is_lost_before_the_connection(offered: bool) {
+    let mut s = Scene::new(Setup::default()).await;
+    if offered {
+        s.stand.grant();
+        s.stand.deaf.store(true, SeqCst);
     }
+    s.first_answer(false);
+    s.logs(S(5), "own relay: opening").await;
+    s.run(MS(300)).await;
+    s.stand.die();
+    let line = if offered {
+        "own relay: ended, this way is lost"
+    } else {
+        "own relay: not opened"
+    };
+    s.logs(S(1), line).await;
+    if offered {
+        assert!(s.line(line).contains("last=false"));
+    }
+    // Past the time of a second try, which is only for a relay that did not open.
+    s.run(if offered { S(5) } else { MS(500) }).await;
+    assert_eq!(s.lines("own relay: opening").len(), 1);
+    assert_eq!(s.ended(), None, "the UDP socket is still a way");
+    assert!(s.direct_socket_open());
+    s.open_direct();
+    s.connects(S(4)).await;
+    s.works().await;
+    s.peer.closer.close();
+}
+
+#[tokio::test]
+async fn a_relay_that_dies_before_the_connection_changes_nothing_and_gets_no_second_try() {
+    a_relay_that_is_lost_before_the_connection(true).await;
+}
+
+#[tokio::test]
+async fn a_relay_that_refuses_before_the_connection_changes_nothing() {
+    a_relay_that_is_lost_before_the_connection(false).await;
 }
 
 /// What the relay does not take is counted by its client and told to nobody: the peer's other

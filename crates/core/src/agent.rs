@@ -629,8 +629,15 @@ impl AgentCommand {
 /// waits up to 1.5 s for STUN): the exit does not wait for it, and those sessions end at the
 /// backend's grace window as before. With the goodbye's own 500 ms (`GOODBYE_BUDGET`) an exit is
 /// held 0.8 s at worst — under the second a person notices after «Выход», and far inside the five
-/// seconds Windows gives `WM_QUERYENDSESSION`.
+/// seconds Windows gives `WM_QUERYENDSESSION`. Settings that cannot be written make it 1.3 s
+/// ([`SETTINGS_BUDGET`]), and the desktop app hands them over once more before, at the request to
+/// exit: up to a second for each hand-over.
 pub const EXIT_END_BUDGET: Duration = Duration::from_millis(300);
+
+/// How long a leaving process waits for its settings to be where the next start finds them
+/// ([`AgentControl::leave_blocking`]), beside the goodbye. A file that takes them needs
+/// milliseconds; the rest is for a program that holds it, or a disk that hangs.
+const SETTINGS_BUDGET: Duration = Duration::from_secs(1);
 
 /// How long the orchestrator waits for the relay's barrier at an exit (inside [`EXIT_END_BUDGET`]).
 const EXIT_BARRIER_WAIT: Duration = Duration::from_millis(150);
@@ -891,9 +898,9 @@ fn pairing_tick() -> tokio::time::Interval {
 pub enum PauseKept {
     /// Not paused: nothing to keep.
     NotPaused,
-    /// Paused, and config.json says so now.
+    /// Paused, and the next start will be: written, or in the copy it takes.
     Saved,
-    /// Paused, but config.json could not be written (why).
+    /// Paused, but only in this process (why).
     NotSaved(String),
 }
 
@@ -910,6 +917,10 @@ pub struct AgentControl {
     /// The agent's config, shared with the orchestrator (the window reads the device name, server
     /// and autostart from it).
     pub config: Arc<Mutex<Config>>,
+    /// The writer of config.json, to ask without the config's lock.
+    settings: Arc<crate::config::Keeper>,
+    /// The agent's lock of the pause's writes ([`persist_pause`]).
+    pause_writes: Arc<Mutex<()>>,
     /// Lifecycle events; see [`AgentEvent`] and [`Self::subscribe`].
     pub events: broadcast::Sender<AgentEvent>,
     /// What each session captures — the monitor, or the bound game's window only — decided per
@@ -932,6 +943,32 @@ pub struct AgentControl {
     /// For the access reset's question only (`access_reset`).
     injector: Arc<dyn InputInjector>,
     trust_windows: Arc<crate::own_windows::TrustWindows>,
+}
+
+/// The settings on their way to the disk before the process goes ([`AgentControl::hand_over`]).
+struct HandOver {
+    answer: std::sync::mpsc::Receiver<(crate::config::Saved, String)>,
+    started: Instant,
+    why: &'static str,
+}
+
+impl HandOver {
+    /// How it went; `None` past [`SETTINGS_BUDGET`] from its start.
+    fn wait(self) -> Option<(crate::config::Saved, String)> {
+        let left = SETTINGS_BUDGET.saturating_sub(self.started.elapsed());
+        match self.answer.recv_timeout(left) {
+            Ok(result) => Some(result),
+            Err(e) => {
+                tracing::warn!(
+                    why = self.why,
+                    budget_ms = SETTINGS_BUDGET.as_millis() as u64,
+                    "settings: not handed over in time ({e}); going on without waiting: the last \
+                     change may be lost"
+                );
+                None
+            }
+        }
+    }
 }
 
 /// The keys live sessions are signed with (full `key_id`s), and a generation that moves with each
@@ -1005,6 +1042,12 @@ impl AgentControl {
         self.goodbyes.lift(why)
     }
 
+    /// What AFKLink's own windows hold: the main window's handle, the pairing panel, the access
+    /// reset's question.
+    pub fn trust_windows(&self) -> &crate::own_windows::TrustWindows {
+        &self.trust_windows
+    }
+
     /// AFKLink's trust windows by their `HWND` (0: unknown): the pairing request window, and the
     /// main window (a trust window while the pairing panel is open). Remote input reaches them only
     /// from a session signed by a confirmed owner key (`crate::own_windows`, spec §3.4).
@@ -1025,42 +1068,80 @@ impl AgentControl {
         told
     }
 
-    /// The pause («Прервать все сеансы», [`AgentState::paused`]) and whom it lets in, written to
-    /// config.json now, on this thread, when the state has it — for a process about to go without its orchestrator (the
+    /// The pause («Прервать все сеансы», [`AgentState::paused`]) and whom it lets in, kept for the
+    /// next start when the state has it — for a process about to go without its orchestrator (the
     /// desktop app's `supervise`): the orchestrator saves it from the blocking pool, and that save
-    /// may still be pending, or may have failed, when the process relaunches. Written whatever the
-    /// config in memory says, since a failed save leaves the memory saying paused and the file not.
-    /// Takes the state's lock, lets it go, then the config's for the write: never both. Blocking (a
-    /// file write): a thread of its own, never an async task's. Logs what it did.
-    pub fn keep_pause_blocking(&self, why: &str) -> PauseKept {
-        let (paused, pass) = lock(&self.state).pause();
-        if !paused {
+    /// may still be pending when the process relaunches. The rest of the settings goes with it
+    /// ([`hand_over_settings`]). Blocks for at most [`SETTINGS_BUDGET`]: a thread of its own, never
+    /// an async task's. Logs what it did.
+    pub fn keep_pause_blocking(&self, why: &'static str) -> PauseKept {
+        if !lock(&self.state).pause().0 {
             tracing::debug!(why, "the pause: not paused; nothing to keep");
             return PauseKept::NotPaused;
         }
-        let mut config = lock(&self.config);
-        config.set_pause(true, pass);
-        let kept = match config.save_even_in_place() {
-            Ok(crate::config::Saved::Whole | crate::config::Saved::InPlace) => PauseKept::Saved,
-            Ok(crate::config::Saved::NoFile) => {
-                PauseKept::NotSaved("this config has no file".to_string())
-            }
-            Err(e) => PauseKept::NotSaved(format!("{e:#}")),
+        let kept = match self.hand_over(why).wait() {
+            Some((saved, _)) if saved.durable() => PauseKept::Saved,
+            Some((_, errors)) => PauseKept::NotSaved(errors),
+            None => PauseKept::NotSaved("not done in time".to_string()),
         };
-        drop(config);
         match &kept {
-            PauseKept::Saved => tracing::info!(
-                why,
-                "the pause written to config.json: the next start is paused too"
-            ),
             PauseKept::NotSaved(e) => tracing::warn!(
                 why,
-                "the pause NOT written to config.json ({e}): the next start would not be paused \
-                 unless told so"
+                "the pause NOT kept for the next start ({e}): it would not be paused unless told so"
             ),
-            PauseKept::NotPaused => {}
+            _ => tracing::info!(why, "the pause kept: the next start is paused too"),
         }
         kept
+    }
+
+    /// A changed setting that has been only in memory long enough to say so
+    /// ([`crate::config::UNSAVED_SHOWN_AFTER`]). Never waits for a write.
+    pub fn settings_unsaved(&self) -> Option<crate::config::InMemory> {
+        self.settings
+            .only_in_memory()
+            .filter(|m| m.since.elapsed() >= crate::config::UNSAVED_SHOWN_AFTER)
+    }
+
+    /// The settings to the disk as the process is about to go, before anything of the exit
+    /// ([`hand_over_settings`]); [`Self::leave_blocking`] does it again. Blocks for at most
+    /// [`SETTINGS_BUDGET`].
+    pub fn hand_over_settings_blocking(&self, why: &'static str) {
+        self.hand_over(why).wait();
+    }
+
+    /// Start [`hand_over_settings`] on a thread of its own, since the disk may hang.
+    fn hand_over(&self, why: &'static str) -> HandOver {
+        let started = Instant::now();
+        let (done, answer) = std::sync::mpsc::sync_channel(1);
+        let control = self.clone();
+        let job = move || {
+            let result = hand_over_settings(
+                &control.config,
+                &control.state,
+                &control.pause_writes,
+                &control.game_access,
+                // The answer is to arrive within the wait.
+                started + SETTINGS_BUDGET - EXIT_REPLY_MARGIN,
+                why,
+            );
+            if done.try_send(result).is_err() {
+                tracing::debug!(why, "settings: handed over after the wait for it ended");
+            }
+        };
+        let spawned = std::thread::Builder::new()
+            .name("afklink-settings-exit".into())
+            .spawn(job);
+        if let Err(e) = spawned {
+            tracing::warn!(
+                why,
+                "settings: not handed over, no thread to do it on ({e})"
+            );
+        }
+        HandOver {
+            answer,
+            started,
+            why,
+        }
     }
 
     /// The process is leaving (`why`): end every live session properly first — its final report and
@@ -1128,8 +1209,9 @@ impl AgentControl {
 
     /// Leave the backend for `reason`: on a way out (`quit`, `update`, `shutdown`) every live
     /// session is ended first ([`Self::end_sessions_for_exit_blocking`], at most
-    /// [`EXIT_END_BUDGET`]), then the goodbye ([`Self::goodbye_blocking`], at most `budget`). A
-    /// sleep only says goodbye: the process carries on after it. Blocks, as both do.
+    /// [`EXIT_END_BUDGET`]), then the goodbye ([`Self::goodbye_blocking`], at most `budget`) and,
+    /// beside it, the settings that are not on the disk yet ([`hand_over_settings`], at most
+    /// [`SETTINGS_BUDGET`]). A sleep only says goodbye: the process carries on after it. Blocks.
     ///
     /// Only for an exit that is certain — the app's own exit, an update's, `WM_ENDSESSION` TRUE.
     /// Where the exit may yet be called off (`WM_QUERYENDSESSION`, which another application can
@@ -1146,6 +1228,10 @@ impl AgentControl {
             );
         } else {
             self.end_sessions_for_exit_blocking(reason, EXIT_END_BUDGET);
+            let settings = self.hand_over("exit");
+            let outcome = self.goodbye_blocking(reason, budget);
+            settings.wait();
+            return outcome;
         }
         self.goodbye_blocking(reason, budget)
     }
@@ -1196,10 +1282,10 @@ impl AgentControl {
     /// Turn «only the game window» on or off: in force for live sessions at once, and saved.
     ///
     /// Only the desktop app on this PC calls this — there is no command for it from the backend or
-    /// the viewer. A failed save leaves the change in force for this run and says so.
-    pub fn set_game_only(&self, enabled: bool) -> Result<()> {
+    /// the viewer.
+    pub fn set_game_only(&self, enabled: bool) {
         let mut changed = false;
-        let saved = self.change_game(|c| {
+        self.change_game(|c| {
             if c.game_only == enabled {
                 return None;
             }
@@ -1211,14 +1297,12 @@ impl AgentControl {
                 "the owner turned game-only off"
             })
         });
-        // In force whether or not the disk took it: the change happened.
         if changed {
             crate::agent_events::setting_changed(
                 afklink_protocol::metrics::PcSettingKey::GameOnly,
                 afklink_protocol::metrics::PcSettingValue::Flag(enabled),
             );
         }
-        saved
     }
 
     /// «Только для гостей» as config.json has it (`Config::game_only_for_guests`).
@@ -1229,9 +1313,9 @@ impl AgentControl {
     /// Turn «Только для гостей» on or off: the owner sees the whole screen, or the game only —
     /// every live session decided again at once (`crate::game_access`), and saved. Only the desktop
     /// app on this PC calls this, as [`Self::set_game_only`].
-    pub fn set_game_only_for_guests(&self, enabled: bool) -> Result<()> {
+    pub fn set_game_only_for_guests(&self, enabled: bool) {
         let mut changed = false;
-        let saved = self.change_game(|c| {
+        self.change_game(|c| {
             if c.game_only_for_guests == enabled {
                 return None;
             }
@@ -1249,7 +1333,6 @@ impl AgentControl {
                 afklink_protocol::metrics::PcSettingValue::Flag(enabled),
             );
         }
-        saved
     }
 
     /// The accounts that see the whole screen under game-only (`Config::whole_screen_guests`).
@@ -1267,14 +1350,13 @@ impl AgentControl {
         on: bool,
     ) -> std::result::Result<(), crate::config::Refused> {
         if self.game_access.listed_role(telegram_user_id).is_owner() {
-            // A failed save is logged there, and here below.
-            let _ = self.set_game_only_for_guests(on);
+            self.set_game_only_for_guests(on);
             if on {
                 return Ok(());
             }
         }
         let (mut refused, mut has_someone) = (false, None);
-        let _ = self.change_game(|c| {
+        self.change_game(|c| {
             let had = !c.whole_screen_guests.is_empty();
             // Removals that found the config held (`Agent::drop_whole_screen`): before this change,
             // or a late one would take away a choice made after it.
@@ -1338,7 +1420,7 @@ impl AgentControl {
     /// Clearing it with the mode on leaves black frames only — never the desktop. Another game's
     /// window exe forgets the launch exe the owner chose for the last one (`Config::game_launch_exe`)
     /// and the one learned from its parent process (`Config::game_launch_learned`).
-    pub fn set_game_binding(&self, binding: Option<crate::game::GameBinding>) -> Result<()> {
+    pub fn set_game_binding(&self, binding: Option<crate::game::GameBinding>) {
         self.change_game(|c| {
             let why = if binding.is_some() {
                 "the owner bound a game"
@@ -1347,7 +1429,7 @@ impl AgentControl {
             };
             // The first game of the list (`Config::set_game`), the single-game keys with it.
             c.set_game(binding).then_some(why)
-        })
+        });
     }
 
     /// Add a game to the list (`Config::add_game`), in force and saved as [`Self::set_game_binding`];
@@ -1380,8 +1462,7 @@ impl AgentControl {
 
     /// `change` of the game list, made on a copy and judged by `accept`, through
     /// [`Self::change_game`] when `changed` says it changed anything; a refusal said at debug, and
-    /// nothing in force or saved. A failed save is logged there: the change is in force for this
-    /// run.
+    /// nothing in force or saved.
     fn change_list<T>(
         &self,
         what: &'static str,
@@ -1390,7 +1471,7 @@ impl AgentControl {
         accept: ListCheck<'_>,
     ) -> std::result::Result<T, crate::config::Refused> {
         let mut out = Err(crate::config::Refused::Other("not tried"));
-        let _ = self.change_game(|c| {
+        self.change_game(|c| {
             let mut next = c.clone();
             out = change(&mut next).and_then(|t| accept(c, &next).map(|()| t));
             let made = out.as_ref().is_ok_and(changed);
@@ -1407,7 +1488,7 @@ impl AgentControl {
 
     /// Apply `change` to config.json's game fields, decide every live session again with the result
     /// (`crate::game_access`), then save.
-    fn change_game(&self, change: impl FnOnce(&mut Config) -> Option<&'static str>) -> Result<()> {
+    fn change_game(&self, change: impl FnOnce(&mut Config) -> Option<&'static str>) {
         let mut c = lock(&self.config);
         let Some(why) = change(&mut c) else {
             tracing::debug!(
@@ -1417,7 +1498,7 @@ impl AgentControl {
                 game = %c.game().map_or("-", crate::game::GameBinding::shown_name),
                 "game-only setting unchanged"
             );
-            return Ok(());
+            return;
         };
         tracing::info!(
             game_only = c.game_only,
@@ -1430,11 +1511,7 @@ impl AgentControl {
         );
         // Before the save: what the owner asked for is in force whether or not the disk takes it.
         self.take_game_policy(&c, why);
-        c.save().inspect_err(|e| {
-            tracing::warn!(
-                "game-only setting not saved to config.json: {e:#}; in force until exit"
-            );
-        })
+        c.save();
     }
 
     /// Put `config`'s game settings in force for the sessions (`crate::game_access::GameAccess::
@@ -1754,6 +1831,9 @@ struct StatsSource {
     finished: Arc<Mutex<bool>>,
     /// The session's summary (`crate::summary`): in every report, the final one included.
     summary: Arc<crate::summary::SessionSummary>,
+    /// The process's counts of the forgotten main window as the session began
+    /// (`TrustWindows::put_away`).
+    put_away_before: (u32, u32),
 }
 
 /// What [`StatsSource::report`] did.
@@ -1799,6 +1879,7 @@ impl StatsSource {
             bg,
             finished: Arc::new(Mutex::new(false)),
             summary,
+            put_away_before: crate::own_windows::TrustWindows::global().put_away(),
         }
     }
 
@@ -1833,7 +1914,10 @@ impl StatsSource {
         }
         let stats = self.snapshot();
         if is_final {
-            log_final_summary(session_id, &stats);
+            let (yielded, minimised) = crate::own_windows::TrustWindows::global().put_away();
+            let before = self.put_away_before;
+            let put_away = (yielded - before.0, minimised - before.1);
+            log_final_summary(session_id, &stats, put_away);
         }
         let msg = AgentToServer::SessionStats {
             session_id: session_id.to_string(),
@@ -1851,11 +1935,19 @@ impl StatsSource {
 }
 
 /// The session's summary as its final report carries it, once, at debug: what the server is told,
-/// beside the log lines it was made from.
-fn log_final_summary(session_id: &str, stats: &afklink_transport::AgentSessionStats) {
+/// beside the log lines it was made from. `yielded`, `minimised`: how often
+/// the app's forgotten main window left the front while the session lasted, by which way; here only,
+/// the server is not told.
+fn log_final_summary(
+    session_id: &str,
+    stats: &afklink_transport::AgentSessionStats,
+    (yielded, minimised): (u32, u32),
+) {
     let Some(s) = &stats.summary else {
         tracing::debug!(
             session = session_id,
+            window_yielded = yielded,
+            window_minimised = minimised,
             "session summary: none in the final report"
         );
         return;
@@ -1904,12 +1996,15 @@ fn log_final_summary(session_id: &str, stats: &afklink_transport::AgentSessionSt
         input_path = s.input_path.map_or("-", |p| p.as_str()),
         input_blocked_n = ?s.input_blocked_n,
         layout_follow = ?s.layout_follow,
+        input_queue_max_ms = ?s.input_queue_max_ms,
         capture_mode = s.capture_mode.map_or("-", |m| m.as_str()),
         driver = s.driver.map_or("-", |d| d.as_str()),
         dropped_rate = ?s.dropped_rate,
         bytes_socket = ?s.bytes_socket,
         bytes_relay = ?s.bytes_relay,
         pc_relay = ?s.pc_relay,
+        window_yielded = yielded,
+        window_minimised = minimised,
         "session summary (final report)"
     );
 }
@@ -2117,24 +2212,14 @@ fn role_of(
         .and_then(|b| b.role)
 }
 
-/// How the last write of the pause went ([`persist_pause`]); its lock lets one write at a time.
-#[derive(Debug, Default)]
-struct LastPauseWrite {
-    failed: bool,
-}
-
 /// Save the whole screen's list after people were taken off it (`emptied`: nobody was left), and
 /// count its emptying — unless the owner has chosen somebody since. Blocking: a file write.
 fn save_whole_screen(config: &Mutex<Config>, emptied: bool) {
-    let (saved, empty) = {
+    let empty = {
         let c = lock(config);
-        (c.save(), c.whole_screen_guests.is_empty())
+        c.save();
+        c.whole_screen_guests.is_empty()
     };
-    if let Err(e) = saved {
-        tracing::warn!(
-            "the whole screen's list not saved to config.json: {e:#}; in force until exit"
-        );
-    }
     if emptied && empty {
         crate::agent_events::setting_changed(
             afklink_protocol::metrics::PcSettingKey::WholeScreenGuests,
@@ -2159,81 +2244,59 @@ fn settle_whole_screen(config: &Mutex<Config>, access: &crate::game_access::Game
 }
 
 /// Write the pause and whom it lets in as `state` has them now into config.json, as one pair
-/// (`Config::set_pause`; `why`: what changed it),
-/// one write at a time (`one_at_a_time`). On the blocking pool ([`Agent::save_pause`]): the config's
-/// lock is held for the write, as for every other save, and the file is replaced whole — or, when
-/// another program holds it past the replace's retries, written over in place
-/// (`Config::save_even_in_place`), since a pause that is not on disk ends at the next start. Never
-/// both locks at once. Every outcome is logged; a failure leaves the pause in force for this run.
-///
-/// The config in memory has the pair from here on, whatever the file took: an unrelated save carries
-/// it. So after a write that failed, being equal to it says nothing of the file, and the next press
-/// writes again.
+/// (`Config::set_pause`; `why`: what changed it), one write at a time: under `one_at_a_time`, so
+/// that reading the state and handing it to the config is one step, and the last one done says what
+/// the state says. Locks, in this order: that one, the state's (let go), the config's for the save.
 fn persist_pause(
     config: &Mutex<Config>,
     state: &Mutex<AgentState>,
-    one_at_a_time: &Mutex<LastPauseWrite>,
+    one_at_a_time: &Mutex<()>,
     why: &str,
 ) {
-    let mut last = lock(one_at_a_time);
+    let _one = lock(one_at_a_time);
     let (paused, pass) = lock(state).pause();
     let mut c = lock(config);
-    if c.paused == paused && c.pause_pass == pass && !last.failed {
+    // Without a pause the list means nothing, whatever a file edited by hand has there. A value the
+    // file refuses is the keeper's to retry.
+    if c.paused == paused && (!paused || c.pause_pass == pass) {
         tracing::debug!(
             paused,
             why,
-            "the pause in config.json is already so; not written again"
+            "the pause is handed over already; not written again"
         );
         return;
     }
+    let lets_in = pass.len();
+    c.set_pause(paused, pass);
+    let saved = c.save();
     tracing::debug!(
         paused,
-        pass = pass.len(),
+        pass = lets_in,
         why,
-        after_a_failure = last.failed,
+        ?saved,
         "the pause and whom it lets in go to config.json together"
     );
-    c.set_pause(paused, pass);
-    let path = c
-        .path()
-        .map_or_else(|| "-".to_string(), |p| p.display().to_string());
-    let lasting = if paused {
-        "it holds across a restart and an update"
-    } else {
-        "the next start accepts sessions"
+}
+
+/// What a process about to go must leave for the next start: the pause as the state has it, the
+/// people whose removal found the config held, and whatever else changed since the last save. Waits
+/// for the locks a write under way holds, so on a thread of its own ([`AgentControl::hand_over`]).
+fn hand_over_settings(
+    config: &Mutex<Config>,
+    state: &Mutex<AgentState>,
+    pause_writes: &Mutex<()>,
+    access: &crate::game_access::GameAccess,
+    deadline: Instant,
+    why: &str,
+) -> (crate::config::Saved, String) {
+    persist_pause(config, state, pause_writes, why);
+    let keeper = {
+        let mut c = lock(config);
+        access.settle(&mut c.whole_screen_guests);
+        c.save_if_changed();
+        c.keeper()
     };
-    let lost = if paused {
-        "a restart or an update would end it"
-    } else {
-        "the next start would be paused again until «Возобновить»"
-    };
-    let saved = c.save_even_in_place();
-    last.failed = saved.is_err();
-    match saved {
-        Ok(crate::config::Saved::Whole) => tracing::debug!(
-            paused,
-            why,
-            %path,
-            "the pause saved to config.json: {lasting}"
-        ),
-        Ok(crate::config::Saved::InPlace) => tracing::debug!(
-            paused,
-            why,
-            %path,
-            "the pause saved to config.json, written over in place (see the warning): {lasting}"
-        ),
-        Ok(crate::config::Saved::NoFile) => tracing::warn!(
-            paused,
-            why,
-            "the pause not saved: this config has no file; in force for this run, but {lost}"
-        ),
-        Err(e) => tracing::warn!(
-            paused,
-            why,
-            %path,
-            "the pause not saved to config.json: {e:#}; in force for this run, but {lost}"
-        ),
-    }
+    keeper.flush(deadline, why)
 }
 
 /// The keys of the sessions a press at the PC ends ([`Agent::keys_being_cut`]): what leaves the
@@ -2766,9 +2829,6 @@ pub struct Agent {
     /// The connection journal (`crate::journal`): the desktop app's. `None` for the CLI, which
     /// keeps none.
     journal: Option<Arc<crate::journal::Journal>>,
-    /// The owner's hotkeys, held back from every session's input (`crate::owner_hotkeys`): the
-    /// desktop app's. `None` for the CLI, which binds none.
-    owner_hotkeys: Option<Arc<crate::owner_hotkeys::HotkeyGuard>>,
     /// Who the journal has a «Отклонено: ПК на паузе» for in the current pause: one entry per
     /// person per pause, however often their viewer retries. Emptied when a pause starts and when
     /// it ends.
@@ -2826,7 +2886,7 @@ pub struct Agent {
     /// kept; taken by the first handshake.
     last_known_bindings: Option<Vec<BindingInfo>>,
     /// One pause write to config.json at a time ([`Agent::save_pause`]).
-    pause_writes: Arc<Mutex<LastPauseWrite>>,
+    pause_writes: Arc<Mutex<()>>,
     /// The last pause write handed to the blocking pool, for the tests to wait for.
     pause_save: Option<tokio::task::JoinHandle<()>>,
     /// Session teardowns running on their own threads (`crate::offload::detach`), for the exit to
@@ -3113,7 +3173,11 @@ impl Agent {
                 }
             }));
 
+        let pause_writes: Arc<Mutex<()>> = Arc::default();
+        let settings = lock(&config).keeper();
         let control = AgentControl {
+            settings,
+            pause_writes: pause_writes.clone(),
             state: state.clone(),
             commands: cmd_tx,
             config: config.clone(),
@@ -3159,7 +3223,6 @@ impl Agent {
             game_access,
             helper_launch,
             journal: None,
-            owner_hotkeys: None,
             paused_journaled: std::collections::HashSet::new(),
             reach,
             user_agent: None,
@@ -3178,7 +3241,7 @@ impl Agent {
             jitter: reconnect::Jitter::from_os(),
             approved_here: HashMap::new(),
             last_known_bindings: None,
-            pause_writes: Arc::default(),
+            pause_writes,
             pause_save: None,
             teardowns: Teardowns::default(),
             setup_limit: crate::offload::START_LIMIT,
@@ -5651,15 +5714,6 @@ impl Agent {
         self
     }
 
-    /// Hold the owner's hotkeys back from every session's input through `guard`
-    /// (`crate::owner_hotkeys`): the desktop app, which registers them with Windows.
-    #[must_use]
-    pub fn with_owner_hotkeys(mut self, guard: Arc<crate::owner_hotkeys::HotkeyGuard>) -> Self {
-        tracing::debug!("owner hotkeys: viewers' presses of them are held back from every session");
-        self.owner_hotkeys = Some(guard);
-        self
-    }
-
     /// A session's end for the journal, with `reason`, the agent's own: what every `SessionEnded`
     /// carries.
     fn journal_end(&self, session_id: &str, reason: &str) {
@@ -8073,12 +8127,7 @@ impl Agent {
                 if first_pairing {
                     let mut c = lock(&self.config);
                     if c.offer_autostart_after_first_pairing() {
-                        if let Err(e) = c.save() {
-                            tracing::warn!(
-                                "autostart card's offer not saved to config.json: {e:#}; shown \
-                                 until the app exits"
-                            );
-                        }
+                        c.save();
                     }
                 } else {
                     tracing::trace!("not the first pairing: the autostart card is not offered");
@@ -9815,11 +9864,7 @@ impl Agent {
                 "device name changed; sending it to the backend, the Mini App follows"
             );
             c.name = name.clone();
-            // Not fatal — the name is in use until the next start either way — but a name that
-            // silently reverts on restart is a bug report nobody can explain.
-            if let Err(e) = c.save() {
-                tracing::warn!("device name not saved to config.json: {e:#}");
-            }
+            c.save();
         }
         send_to_backend(outgoing, AgentToServer::DeviceName { name });
     }
@@ -10847,11 +10892,10 @@ impl Agent {
         // (and on the first session probes and opens the driver), and the reach read takes it too —
         // a lock a session still ending, or a stuck focus watch, may hold. Then the reach baseline,
         // after `begin_session` (the driver probed): what the session's end diffs against.
-        let (injector, scope, guard, hotkeys, reach) = (
+        let (injector, scope, guard, reach) = (
             self.backends.injector.clone(),
             input_scope.clone(),
             own_windows.clone(),
-            self.owner_hotkeys.clone(),
             self.reach.clone(),
         );
         let late_sid = session_id.clone();
@@ -10861,9 +10905,7 @@ impl Agent {
             left(),
             move || {
                 let t0 = Instant::now();
-                let input = InputSession::with_scope(injector, scope)
-                    .with_own_window_guard(guard)
-                    .with_hotkey_guard(hotkeys);
+                let input = InputSession::with_scope(injector, scope).with_own_window_guard(guard);
                 let open_ms = t0.elapsed().as_millis() as u64;
                 let t1 = Instant::now();
                 let reach_start = reach.read();
@@ -12985,8 +13027,7 @@ fn own_window_guard(
 enum Delivered {
     /// Injected, and counted.
     Injected,
-    /// A guest's press, key or text that would reach an AFKLink window, or a viewer's press of the
-    /// owner's hotkey: not injected.
+    /// A guest's press, key or text that would reach an AFKLink window: not injected.
     HeldBack,
     /// The session's gate closed under it: the event task ends.
     SessionEnded,
@@ -12995,8 +13036,7 @@ enum Delivered {
 }
 
 /// The event task's last step for one viewer input event: held back from AFKLink's own windows
-/// (the guard says each stretch; counted here as `held_back`), or a press of the owner's hotkey
-/// held back (said by the session's input, not counted here), else injected and counted in the
+/// (the guard says each stretch; counted here as `held_back`), else injected and counted in the
 /// input line, the session's counters and the relative-move ack, else counted as failed.
 fn deliver_input(
     input: &InputSession,
@@ -13013,9 +13053,6 @@ fn deliver_input(
             rel_ack.note(*s);
         }
         tally.held_back();
-        return Delivered::HeldBack;
-    }
-    if input.hotkey_held_back(ie) {
         return Delivered::HeldBack;
     }
     match input.inject_to(ie, admitted) {
@@ -15971,6 +16008,30 @@ mod tests {
     /// An agent with no platform behind it, its config.json as `edit` leaves it (saved, so a reload
     /// reads the same).
     fn test_agent_with(edit: impl FnOnce(&mut Config)) -> (Agent, AgentControl) {
+        test_agent_on(Arc::new(crate::config::keeper::ThisPc), edit)
+    }
+
+    /// [`test_agent_with`], its config.json on `disk`.
+    fn test_agent_on(
+        disk: Arc<dyn crate::config::keeper::Disk>,
+        edit: impl FnOnce(&mut Config),
+    ) -> (Agent, AgentControl) {
+        test_agent_made(disk, None, edit)
+    }
+
+    /// An agent started from a config.json that holds `text`, on `disk`.
+    fn test_agent_from(
+        disk: Arc<dyn crate::config::keeper::Disk>,
+        text: &str,
+    ) -> (Agent, AgentControl) {
+        test_agent_made(disk, Some(text), |_| {})
+    }
+
+    fn test_agent_made(
+        disk: Arc<dyn crate::config::keeper::Disk>,
+        text: Option<&str>,
+        edit: impl FnOnce(&mut Config),
+    ) -> (Agent, AgentControl) {
         // `Config::defaults` / `Identity::generate` are private to their
         // modules, so go through the public `*_at` constructors in a scratch
         // dir — no production visibility changes for the sake of tests.
@@ -15978,9 +16039,16 @@ mod tests {
         // later process with the same id started from its config.json: paused, renamed).
         let base = std::env::temp_dir().join(format!("afklink-core-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&base).expect("a fresh test dir");
-        let mut config = Config::load_or_create_at(base.join("config.json")).expect("test config");
+        let path = base.join("config.json");
+        match text {
+            Some(text) => std::fs::write(&path, text).expect("test config written"),
+            None => drop(Config::load_or_create_at(path.clone()).expect("test config")),
+        }
+        let mut config = Config::load_or_create_on(path, disk).expect("test config");
         edit(&mut config);
-        config.save().expect("test config saved");
+        if text.is_none() {
+            config.save();
+        }
         let identity =
             Identity::load_or_create_at(base.join("identity.json")).expect("test identity");
         let backends = Backends {
@@ -16021,7 +16089,7 @@ mod tests {
                 let mut config =
                     Config::load_or_create_at(dir.join("config.json")).expect("planted config");
                 config.paused = true;
-                config.save().expect("planted config saved");
+                config.save();
             }
             Self(made)
         }
@@ -19237,6 +19305,7 @@ mod tests {
             delivered: 0,
             episodes: 1,
             layout: None,
+            queue_max_ms: None,
         };
         let blocked = next_heartbeat(&mut control, Duration::from_millis(1_500)).await;
         assert!(blocked.no_driver && blocked.input_blocked);
@@ -19271,7 +19340,7 @@ mod tests {
         {
             let mut c = lock(&control.config);
             c.input_not_reaching = true;
-            c.save().expect("save");
+            c.save();
         }
         let path = lock(&control.config).path().expect("a file").to_path_buf();
         // The scratch outlives this agent for the next run's, which takes it.
@@ -19504,14 +19573,14 @@ mod tests {
         assert_eq!(session.current().0, crate::game::CaptureMode::Monitor);
         let generation = session.generation();
 
-        control.set_game_only(true).expect("saved");
+        control.set_game_only(true);
         assert_eq!(
             session.current().0,
             crate::game::CaptureMode::GameWindow { binding: None },
             "on with no game: black frames only"
         );
         let game = crate::game::fakes::binding();
-        control.set_game_binding(Some(game.clone())).expect("saved");
+        control.set_game_binding(Some(game.clone()));
         assert_eq!(
             session.current().0,
             crate::game::CaptureMode::GameWindow {
@@ -19521,7 +19590,7 @@ mod tests {
         assert_eq!(session.generation(), generation + 2);
         assert_eq!(control.game_only_sessions(), ["s"]);
         // The same again changes nothing.
-        control.set_game_only(true).expect("nothing to save");
+        control.set_game_only(true);
         assert_eq!(session.generation(), generation + 2);
 
         // On disk too.
@@ -19530,7 +19599,7 @@ mod tests {
         assert!(saved.game_only);
         assert_eq!(saved.game(), Some(&game));
 
-        control.set_game_only(false).expect("saved");
+        control.set_game_only(false);
         assert_eq!(session.current().0, crate::game::CaptureMode::Monitor);
         assert!(control.game_only_sessions().is_empty());
         assert_eq!(
@@ -19538,7 +19607,7 @@ mod tests {
             (false, Some(game)),
             "the game stays bound"
         );
-        control.set_game_binding(None).expect("saved");
+        control.set_game_binding(None);
         assert_eq!(control.game_only(), (false, None));
     }
 
@@ -19552,8 +19621,8 @@ mod tests {
         let (mut agent, control) = test_agent(None);
         let (tx, _rx) = mpsc::unbounded_channel();
         let game = crate::game::fakes::binding();
-        control.set_game_binding(Some(game.clone())).expect("saved");
-        control.set_game_only(true).expect("saved");
+        control.set_game_binding(Some(game.clone()));
+        control.set_game_only(true);
         assert!(!control.game_only_for_guests(), "off by default");
         let in_game = CaptureMode::GameWindow {
             binding: Some(game),
@@ -19574,7 +19643,7 @@ mod tests {
         assert_eq!(guest.current().0, in_game);
         assert_eq!(control.game_only_sessions(), ["s-guest", "s-owner"]);
 
-        control.set_game_only_for_guests(true).expect("saved");
+        control.set_game_only_for_guests(true);
         assert!(control.game_only_for_guests());
         assert_eq!(
             owner.current().0,
@@ -19630,7 +19699,7 @@ mod tests {
         assert_eq!(guest.current().0, in_game);
 
         // Off again: game-only for everyone, as before the switch existed.
-        control.set_game_only_for_guests(false).expect("saved");
+        control.set_game_only_for_guests(false);
         assert_eq!(owner.current().0, in_game);
         assert_eq!(guest.current().0, in_game);
         assert!(
@@ -19644,7 +19713,7 @@ mod tests {
     /// session of guest 2.
     fn whole_screen_agent() -> (Agent, AgentControl, Arc<crate::game::CaptureModeCell>) {
         let (agent, control) = test_agent(None);
-        control.set_game_only(true).expect("saved");
+        control.set_game_only(true);
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut agent = agent;
         let _ = agent.take_agent_ready(&whole_screen_people(), &tx);
@@ -19865,17 +19934,17 @@ mod tests {
     fn the_chosen_launch_exe_goes_with_its_game() {
         let (_agent, control) = test_agent(None);
         let game = crate::game::fakes::binding();
-        control.set_game_binding(Some(game.clone())).expect("saved");
+        control.set_game_binding(Some(game.clone()));
         lock(&control.config).set_game_launch_exe(Some(r"D:\Games\Launcher.exe".into()));
         // The same exe, another of its windows' classes: the same game.
         let other_class = crate::game::GameBinding::new(&game.exe_path, "AnotherClass");
-        control.set_game_binding(Some(other_class)).expect("saved");
+        control.set_game_binding(Some(other_class));
         assert!(lock(&control.config).game_launch_exe().is_some());
         let other = crate::game::GameBinding::new(r"C:\Other\game.exe", "Window");
-        control.set_game_binding(Some(other)).expect("saved");
+        control.set_game_binding(Some(other));
         assert_eq!(lock(&control.config).game_launch_exe(), None);
         lock(&control.config).set_game_launch_exe(Some(r"C:\Other\run.exe".into()));
-        control.set_game_binding(None).expect("saved");
+        control.set_game_binding(None);
         assert_eq!(lock(&control.config).game_launch_exe(), None);
     }
 
@@ -19885,23 +19954,23 @@ mod tests {
     fn the_learned_launch_exe_goes_with_its_game() {
         let (_agent, control) = test_agent(None);
         let game = crate::game::fakes::binding();
-        control.set_game_binding(Some(game.clone())).expect("saved");
+        control.set_game_binding(Some(game.clone()));
         lock(&control.config).set_game_launch_learned(Some(r"D:\Games\Launcher.exe".into()));
         let other_class = crate::game::GameBinding::new(&game.exe_path, "AnotherClass");
-        control.set_game_binding(Some(other_class)).expect("saved");
+        control.set_game_binding(Some(other_class));
         assert_eq!(
             lock(&control.config).game_launch_learned(),
             Some(r"D:\Games\Launcher.exe")
         );
         let other = crate::game::GameBinding::new(r"C:\Other\game.exe", "Window");
-        control.set_game_binding(Some(other)).expect("saved");
+        control.set_game_binding(Some(other));
         assert_eq!(lock(&control.config).game_launch_learned(), None);
         {
             let mut config = lock(&control.config);
             config.set_game_launch_learned(Some(r"C:\Other\launcher.exe".into()));
             config.set_game_launch_exe(Some(r"C:\Other\run.exe".into()));
         }
-        control.set_game_binding(None).expect("saved");
+        control.set_game_binding(None);
         let config = lock(&control.config);
         assert_eq!(
             (config.game_launch_learned(), config.game_launch_exe()),
@@ -22998,6 +23067,28 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nothing after the final");
     }
 
+    /// The forgotten main window's steps count in the log line of the sessions they fell into.
+    #[test]
+    fn the_summary_line_says_how_the_forgotten_window_left_the_front() {
+        let windows = crate::own_windows::TrustWindows::global();
+        windows.note_yielded();
+        let stats = StatsSource::new(
+            Arc::new(SessionCounters::default()),
+            Arc::new(crate::quality::QualityTarget::default()),
+            no_hold(),
+        );
+        windows.note_yielded();
+        windows.note_minimised();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let log = crate::places::tests::logged(|| {
+            assert_eq!(stats.report(&tx, "s1", true), Reported::Sent);
+        });
+        assert!(
+            log.contains("window_yielded=1 window_minimised=1"),
+            "not the one before the session: {log}"
+        );
+    }
+
     /// One final per session, and no report after it — the server drops a side's reports after its
     /// final, and a report that crossed it would only be noise.
     #[test]
@@ -23494,12 +23585,8 @@ mod tests {
         };
 
         let guests = control.game_only_for_guests();
-        control
-            .set_game_only_for_guests(!guests)
-            .expect("set and saved");
-        control
-            .set_game_only_for_guests(!guests)
-            .expect("unchanged, nothing to save");
+        control.set_game_only_for_guests(!guests);
+        control.set_game_only_for_guests(!guests);
         assert_eq!(
             settings(),
             [(
@@ -23510,10 +23597,8 @@ mod tests {
         );
 
         let (game_only, _) = control.game_only();
-        control.set_game_only(!game_only).expect("set and saved");
-        control
-            .set_game_only(!game_only)
-            .expect("unchanged, nothing to save");
+        control.set_game_only(!game_only);
+        control.set_game_only(!game_only);
         assert_eq!(
             settings(),
             [
@@ -25933,47 +26018,6 @@ mod tests {
         nothing_injected_after_the_end(Ending::EndSessions).await;
     }
 
-    /// Negative, end to end: with the owner's Ctrl down, a viewer's F3 (the owner's hotkey to end
-    /// every session) and its repeat come through the data channel and the event task's
-    /// `deliver_input`, on a session built by an agent given the hotkey guard: neither key-down
-    /// reaches the injector, and the viewer's next key does.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_viewers_owner_hotkey_never_reaches_the_injector() {
-        use crate::owner_hotkeys::tests::{guard_with, FakeKeyboard};
-        let slot = Arc::new(DriverSlot::default());
-        let script = Arc::new(CaptureScript::default());
-        let (agent, _control) = stuck_rig(&slot, &script);
-        let keyboard = Arc::new(FakeKeyboard::default());
-        keyboard
-            .mods
-            .store(crate::owner_hotkeys::MOD_CONTROL, Ordering::SeqCst);
-        let mut agent = agent.with_owner_hotkeys(guard_with(&keyboard));
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let ends = start_b(&mut agent, &tx).await;
-        for data in [
-            br#"{"t":"k","d":1,"code":"F3"}"#.as_slice(),
-            br#"{"t":"k","d":1,"code":"F3"}"#.as_slice(),
-        ] {
-            bounded(
-                "F3 into the queue",
-                ends.events.send(PeerEvent::InputData(data.to_vec())),
-            )
-            .await
-            .expect("the event task listens");
-        }
-        // The queue keeps its order: once KeyW is tried, both F3 key-downs were judged before it.
-        send_keys(&ends, 1).await;
-        wait_on_thread("the next key to be injected", || {
-            slot.inject_started.load(Ordering::SeqCst) >= 1
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            slot.inject_started.load(Ordering::SeqCst),
-            1,
-            "only KeyW reached the injector"
-        );
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn no_event_is_injected_after_device_blocked_ends_the_session() {
         nothing_injected_after_the_end(Ending::Blocked).await;
@@ -27499,6 +27543,8 @@ mod tests {
     /// Device keys wired into the orchestrator (`crate::admission`, spec §2–§11): what reaches the
     /// backend and the session's state for each decision, with a real trusted list in a scratch
     /// directory and real signatures.
+    mod leaving;
+
     mod admission_wiring {
         use super::*;
         use crate::admission::Verdict;
@@ -32682,7 +32728,7 @@ mod tests {
                     role_binding(LEADER, Some(Guest)),
                 ];
                 c.agent.sync_game_roles("test: bound");
-                c.control.set_game_only(true).expect("saved");
+                c.control.set_game_only(true);
                 for id in [2, MEMBER] {
                     c.control.set_whole_screen(id, true).expect("bound");
                 }
@@ -32734,7 +32780,7 @@ mod tests {
                     assert_eq!(c.agent.pending["s-l"].telegram_user_id, MEMBER);
                     assert!(taken.current().0.is_game(), "strict {strict}");
 
-                    c.control.set_game_only_for_guests(true).expect("saved");
+                    c.control.set_game_only_for_guests(true);
                     assert!(taken.current().0.is_game(), "the settings changed");
                     for owner in [2, 1] {
                         c.agent.owner_changed(Some(owner));
@@ -32778,8 +32824,8 @@ mod tests {
                 ];
                 lock(&c.agent.state).bindings.clone_from(&bindings);
                 c.agent.sync_game_roles("test: bound");
-                c.control.set_game_only(true).expect("saved");
-                c.control.set_game_only_for_guests(true).expect("saved");
+                c.control.set_game_only(true);
+                c.control.set_game_only_for_guests(true);
                 c.control.set_whole_screen(MEMBER, true).expect("bound");
                 c.agent.first_use_snapshot(&bindings);
                 settle_trusted(&mut c.agent, &c.tx).await;
@@ -34808,10 +34854,11 @@ mod tests {
             }
 
             /// The file could not take the pause: it holds in memory all the same, the list
-            /// shrunk, and the next press writes the pair, though the config in memory has it already.
+            /// shrunk, and the pair is written once the file is back.
             #[tokio::test]
             async fn a_failed_write_leaves_the_pause_in_force() {
                 let mut c = ctx(true);
+                lock(&c.agent.config).claim_saves();
                 let path = lock(&c.agent.config).path().expect("a file").to_path_buf();
                 let dir = path.parent().expect("a folder").to_path_buf();
                 let away = dir.with_extension("away");
@@ -34827,13 +34874,18 @@ mod tests {
                 ));
                 assert_eq!(lock(&c.agent.state).pause(), (true, Default::default()));
                 assert_eq!(try_in(&mut c, "s2", 1, true).await.as_deref(), Some(PAUSED));
+                let old = Config::load_or_create_at(away.join("config.json")).expect("reloads");
+                assert_eq!(old.pause_pass.len(), 1, "the file has the longer list");
                 std::fs::remove_file(&dir).expect("out of the way");
                 std::fs::rename(&away, &dir).expect("back");
-                let old = Config::load_or_create_at(path.clone()).expect("reloads");
-                assert_eq!(old.pause_pass.len(), 1, "the file has the longer list");
-                stop(&mut c).await;
-                let now = Config::load_or_create_at(path).expect("reloads");
-                assert!(now.paused && now.pause_pass.is_empty(), "both");
+                for _ in 0..500 {
+                    let now = Config::load_or_create_at(path.clone()).expect("reloads");
+                    if now.paused && now.pause_pass.is_empty() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("the pair never reached the file");
             }
 
             /// A list damaged during the pause lets nobody in, whatever its mode file says; one

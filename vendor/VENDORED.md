@@ -24,6 +24,9 @@ into the agent, and `vendor/str0m` is the WebRTC stack itself (DTLS, SRTP, ICE, 
   them, and they must never be used for anything else. A secret scanner will flag `key.pem`:
   allowlist that exact path.
 
+There are two patches, every change marked `AFKLink patch`: the delay-based detector (the sections up
+to "Proving the copy") and the bounds of SCTP's retransmission timer ("The SCTP timer").
+
 ### Why we patch
 
 iPhone/WebKit viewers on Wi-Fi stall every 3-8 s: no loss, the one-way delay jumps by ~80-150 ms and
@@ -37,7 +40,6 @@ stalls.
 ### What the patch changes
 
 Changes are in `src/bwe/delay/trendline.rs`; `src/bwe/delay/control.rs` gains a test module only.
-Every change is marked `AFKLink patch`.
 
 While the delay is still rising, a stall looks like a link that suddenly carries far less than we
 send. What tells them apart is what comes next: a stall collapses by itself within ~100-200 ms, and a
@@ -329,11 +331,42 @@ prefix, pinned by `afklink_core::logging` tests); `info` hides it.
 Tests bound the debug lines: under a peer-driven flapping trend, at most one per 100 variations plus
 20; under a remote clock flipping between two offsets, 21 for 2000 groups (one per step before).
 
+### The SCTP timer
+
+`RTO_MIN_MS`, 4 s, and `RTO_MAX_MS`, 6 s, in `src/sctp/mod.rs`: the shortest and the longest
+retransmission timeout given to sctp-proto (`with_rto_min_ms`, 1 s by default, and `with_rto_max_ms`,
+60 s) in both places str0m builds the configuration of an association: `webrtc_transport_config` in
+`src/sctp/snap.rs` for the side that waits for it, which is the agent (str0m answers a browser's
+`actpass` offer as the passive side), and `src/sctp/mod.rs` for the side that starts it. str0m has no
+setting for them. Until the first round trip is measured the timeout is sctp-proto's own 3 s
+(`rto_initial`), which we leave: a lost first message is better off with it.
+
+**The longest wait.** While a viewer is silent, SCTP's window fills and only the retransmission timer
+clears it, and by default that timer doubles its wait each time: 1, 2, 4, 8, 16 s. A viewer back after
+15 s without a network heard no heartbeat for up to 16 s more; now about 6 s at the worst.
+
+**The shortest wait.** When the round trip jumps to 2.7 s, a timer of 1 s fires before the first
+acknowledgement can come and gives up on everything in flight. sctp-proto 0.10.9 takes the late
+acknowledgements for progress, which resets the doubling, but measures no round trip from messages it
+gave up on. So the timer goes on firing early for as long as the path stays slow, the window stays at
+one MTU, and cursor reports arrive tens of seconds late. With 4 s a sudden jump to 3.5 s passes without
+a queue, and one to 4.5 or 5.5 s may build a queue of up to half a minute that drains.
+
+**Known limits.** With a round trip above 6 s new messages may not get through while it lasts. 6 s for
+both would do better on jumps, but a silence of 2 s with a moving cursor, far more common, would then
+cost 4 s after it instead of 2. And after an outage of about 4-5 s that nobody noticed, with a still
+picture, the wait for the next expiry can outlast the viewer's own limit of 5 s without a heartbeat: it
+may say that the PC does not answer for a few seconds.
+
+`crates/transport/src/webrtc.rs` tests both on the agent's own configuration, in simulated time
+(`a_silence_nobody_noticed_is_over_within_the_longest_retransmission_timeout`,
+`a_path_that_suddenly_becomes_slow_goes_on_carrying_cursor_reports`).
+
 ### Proving the copy is upstream plus the patch
 
 - **Automatic:** `vendor/str0m.sha256` lists the SHA-256 (raw bytes) of every file of the package,
   taken from the crates.io archive. The patched files (`src/bwe/delay/trendline.rs`,
-  `src/bwe/delay/control.rs`) are pinned to their vendored bytes. The workspace test
+  `src/bwe/delay/control.rs`, `src/sctp/mod.rs`, `src/sctp/snap.rs`) are pinned to their vendored bytes. The workspace test
   `crates/transport/tests/vendored_str0m.rs` (run by `cargo test --workspace --tests`) fails on any
   file missing, added or changed.
 - **After an intended change** to a patched file, regenerate the manifest and commit it with the
@@ -366,12 +399,20 @@ cargo test --manifest-path vendor/str0m/Cargo.toml --target-dir target/vendor-st
 - `--target-dir` is required: the crate is its own workspace root, so without it (and without
   `CARGO_TARGET_DIR`) the build lands in `vendor/str0m/target`, gigabytes inside the copy. The
   identity test skips that one directory; any other extra file fails it.
-- `--locked` uses str0m's own Cargo.lock; the first run downloads its dev-dependencies.
+- `--locked` uses str0m's own Cargo.lock; the first run downloads its dev-dependencies. That lock has
+  sctp-proto 0.10.5 and stays upstream's; the agent runs the version in the workspace's lock. After
+  either changes, run the same tests once against ours, in a copy, because it changes the lock:
+
+  ```sh
+  cp -R vendor/str0m /tmp/str0m-sctp && cd /tmp/str0m-sctp
+  cargo update -p sctp-proto --precise 0.10.9   # the version in agent/Cargo.lock
+  cargo test --locked --no-default-features --features rust-crypto,_internal_test_exports --lib --test dtls-security --test srtp-replay-attack --test malformed-packet-injection --test twcc --test network-conditions
+  ```
 - It runs all lib tests, the patch's among them (`-- delay:: --nocapture` prints the numbers
   above).
 - It also runs the integration tests on str0m's trust boundary and its congestion control.
 
-**Formatting:** `rustfmt --edition 2024 src/bwe/delay/{trendline,control}.rs` from `vendor/str0m`.
+**Formatting:** `rustfmt --edition 2024 src/bwe/delay/{trendline,control}.rs src/sctp/{mod,snap}.rs` from `vendor/str0m`.
 Upstream's files are clean under it, so the diff stays the patch alone.
 
 ### Re-vendoring on a str0m bump
@@ -379,8 +420,9 @@ Upstream's files are clean under it, so the diff stays the patch alone.
 1. Bump the version in the workspace `Cargo.toml`. Remove the `[patch]` line first, so that `cargo
    update -p str0m` fetches and locks the new registry crate and its checksum (note the checksum).
 2. Unpack the new `.crate` from the cargo cache into `vendor/str0m` (delete the old copy first).
-3. Re-apply the `AFKLink patch` hunks to `src/bwe/delay/trendline.rs` and `control.rs`; check that
-   upstream has not changed the detector in the meantime.
+3. Re-apply the `AFKLink patch` hunks to `src/bwe/delay/trendline.rs` and `control.rs`, and to
+   `src/sctp/mod.rs` and `snap.rs`; check that upstream has not changed the detector in the
+   meantime, nor built an SCTP configuration in another place or given it a setting.
 4. Restore the `[patch]` line and run `cargo metadata` (Cargo.lock loses the str0m `source`).
 5. Set the version, checksum and patched files in `vendor/str0m-manifest.ps1` and run it.
 6. Run the vendored tests above, the workspace tests (the manifest test among them) and the

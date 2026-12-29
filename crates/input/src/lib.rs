@@ -29,9 +29,10 @@
 //! on either path, so an `r` after it does not take it for someone else's motion.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+use afklink_core::owner_hotkeys::{HotkeyGuard, Verdict};
 use afklink_core::sync::lock;
 use afklink_core::traits::{CursorSample, CursorShape, InputInjector};
 use afklink_protocol::InputMessage;
@@ -43,6 +44,7 @@ pub use keymap::{code_to_vk, key_stroke, vk_to_scan, KeyStroke};
 // The owner's hotkeys' view of the keyboard (`afklink_core::owner_hotkeys`): the layout mapping is
 // pure; the reads are Windows'.
 mod hotkey_probe;
+use hotkey_probe::hotkey_mods;
 pub use hotkey_probe::SystemKeyboard;
 
 // Pure (its Win32 reads sit behind a trait); off Windows only the tests use it.
@@ -142,6 +144,41 @@ impl InputBackendHandle {
         {
             let _ = patient;
             tracing::debug!("refresh_driver: no HID driver backend on this platform");
+        }
+    }
+
+    /// From now on nothing a viewer sends, by either path, presses the owner's hotkeys in `guard`
+    /// (`afklink_core::owner_hotkeys`): the one place they are wired in. The desktop app calls it
+    /// once, before any session. A no-op off Windows, where there are no hotkeys.
+    pub fn keep_hotkeys(&self, guard: Arc<HotkeyGuard>) {
+        #[cfg(windows)]
+        self.backend.keep_hotkeys(guard);
+        #[cfg(not(windows))]
+        {
+            let _ = guard;
+            tracing::debug!("owner hotkeys: none on this platform");
+        }
+    }
+
+    /// From now on, when no layout of the PC makes a letter a viewer types, Windows gets that language until the last session ends; one left by an earlier run is taken away. The desktop app
+    /// calls it once, past its single-instance lock. Without it no language is put: the CLI has no such
+    /// lock, and nobody to take one away after a crash. A no-op off Windows.
+    pub fn keep_languages(&self) {
+        #[cfg(windows)]
+        self.backend.keep_languages();
+        #[cfg(not(windows))]
+        tracing::debug!("the viewer's language: not on this platform");
+    }
+
+    /// The program leaves, its sessions ended: that language is taken away, at most `limit` waited for.
+    /// Blocks the calling thread, whose windows keep answering. Repeats do nothing. A no-op off Windows.
+    pub fn leave_languages(&self, limit: std::time::Duration) {
+        #[cfg(windows)]
+        self.backend.leave_languages(limit);
+        #[cfg(not(windows))]
+        {
+            let _ = limit;
+            tracing::debug!("the viewer's language: not on this platform");
         }
     }
 
@@ -331,9 +368,29 @@ struct Held {
     /// Keys, as the `(vk, extended)` pair actually sent to `SendInput` — the same shape
     /// the release has to use, so a remapped keyboard cannot strand a key.
     keys: BTreeSet<(u16, bool)>,
+    /// The code of the last key pressed that repeats: the repeat's, for the owner's hotkeys.
+    repeats: String,
 }
 
 impl Held {
+    /// The modifiers among the keys, as HID keyboard modifier bits.
+    fn modifier_bits(&self) -> u8 {
+        self.keys
+            .iter()
+            .map(|&(vk, _)| match vk {
+                0xA2 => 0x01, // ControlLeft
+                0xA0 => 0x02, // ShiftLeft
+                0xA4 => 0x04, // AltLeft
+                0x5B => 0x08, // MetaLeft
+                0xA3 => 0x10, // ControlRight
+                0xA1 => 0x20, // ShiftRight
+                0xA5 => 0x40, // AltRight
+                0x5C => 0x80, // MetaRight
+                _ => 0,
+            })
+            .fold(0, |bits, bit| bits | bit)
+    }
+
     fn is_empty(&self) -> bool {
         self.buttons.is_empty() && self.keys.is_empty()
     }
@@ -394,6 +451,21 @@ pub struct SendInputInjector {
     /// ledger — and with the FakerInput path, which plans its moves through this same one, so the
     /// aim, the moves in flight and the learned gain survive a switch between the paths.
     sync: Arc<Mutex<CursorSync>>,
+    /// The owner's hotkeys, which no key pressed here may press; empty: none in this process (the
+    /// CLI). The driver's path takes them from here too.
+    hotkeys: Hotkeys,
+}
+
+/// Set once, by the desktop app before any session.
+type Hotkeys = Arc<OnceLock<Arc<HotkeyGuard>>>;
+
+/// Whether the owner's hotkeys hold back a key-down of `code` by `SendInput`, about to go with these
+/// modifiers of ours down (HID bits). This path's modifiers are in Windows' state as soon as they are
+/// sent; those of the driver's reports are judged before a key comes here (`HidRuntime::judge_hotkey`).
+fn held_back(hotkeys: &Hotkeys, code: &str, modifiers: u8) -> bool {
+    hotkeys
+        .get()
+        .is_some_and(|guard| guard.judge(code, hotkey_mods(modifiers), 0) != Verdict::Goes)
 }
 
 impl Default for SendInputInjector {
@@ -406,6 +478,7 @@ impl Default for SendInputInjector {
         let sync: Arc<Mutex<CursorSync>> = Arc::default();
         let keys_own: Arc<Mutex<landing::Own>> = Arc::default();
         let motion = landing::Motion::default();
+        let hotkeys = Hotkeys::default();
         #[cfg(windows)]
         let desk = Some(Box::new(fakerinput::SystemDesk::new(sync.clone(), motion.clone())) as _);
         #[cfg(not(windows))]
@@ -414,8 +487,11 @@ impl Default for SendInputInjector {
             held: held.clone(),
             own: keys_own.clone(),
             desk: Mutex::new(desk),
+            hotkeys: hotkeys.clone(),
             #[cfg(windows)]
-            press: Box::new(|key| imp::key(key.0, key.1, true)),
+            press: Box::new(|key| {
+                imp::key(key.0, key.1, true);
+            }),
             #[cfg(not(windows))]
             press: Box::new(|_| {}),
         });
@@ -426,6 +502,7 @@ impl Default for SendInputInjector {
             keys_own,
             motion,
             sync,
+            hotkeys,
         }
     }
 }
@@ -441,6 +518,7 @@ struct LedgerSink {
     own: Arc<Mutex<landing::Own>>,
     /// The desktop to ask about; `None` off Windows.
     desk: Mutex<Option<Box<dyn landing::Desk + Send>>>,
+    hotkeys: Hotkeys,
     press: Box<dyn Fn(repeat::Vk) + Send + Sync>,
 }
 
@@ -482,6 +560,13 @@ impl repeat::Sink for LedgerSink {
         if !held.keys.contains(&key) {
             return false;
         }
+        // Under the ledger's lock too: a modifier is booked before it is sent, so none of ours comes
+        // down between the question and the press.
+        if code_to_vk(&held.repeats) != Some(key)
+            || held_back(&self.hotkeys, &held.repeats, held.modifier_bits())
+        {
+            return false;
+        }
         // Pressed with the ledger still locked: that is the ordering guarantee.
         if let Some(motion) = moved {
             motion.around(
@@ -499,6 +584,19 @@ impl repeat::Sink for LedgerSink {
 impl SendInputInjector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// From now on no key of a viewer's presses the hotkeys in `guard`.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn keep_hotkeys(&self, guard: Arc<HotkeyGuard>) {
+        let first = self.hotkeys.set(guard).is_ok();
+        tracing::debug!(first, "owner hotkeys: no viewer's key presses them");
+    }
+
+    /// The hotkeys kept, for the driver's path.
+    #[cfg(windows)]
+    pub(crate) fn hotkeys(&self) -> Option<Arc<HotkeyGuard>> {
+        self.hotkeys.get().cloned()
     }
 
     /// A key went down through the HID driver. Like a physical keyboard's new key, it ends this
@@ -719,8 +817,9 @@ impl SendInputInjector {
         self.moving(|| imp::activation_click(button, px, py, screen))
     }
 
-    /// What the ledger has booked, to Windows.
-    fn put(&self, event: &InputMessage) {
+    /// What the ledger has booked, to Windows. False: a key it did not take; of anything else it is not
+    /// told.
+    fn put(&self, event: &InputMessage) -> bool {
         #[cfg(windows)]
         {
             let now = Instant::now();
@@ -748,11 +847,12 @@ impl SendInputInjector {
                     );
                     imp::execute(event, &self.rel);
                 }
-                _ => imp::execute(event, &self.rel),
+                _ => return imp::execute(event, &self.rel),
             }
         }
         #[cfg(not(windows))]
         let _ = (event, &self.rel);
+        true
     }
 
     /// A `send` that moves the cursor, noted in the one book of motions.
@@ -888,7 +988,9 @@ impl SendInputInjector {
                     self.rel_failed("the target pixel is not on the virtual desktop");
                 }
             },
-            Some(Plan::Absolute { .. }) => imp::execute(event, &self.rel),
+            Some(Plan::Absolute { .. }) => {
+                imp::execute(event, &self.rel);
+            }
             // An `m` on `SendInput` plans only the two above: nothing is sent, said as a failed send.
             Some(other) => {
                 if cfg!(debug_assertions) {
@@ -914,21 +1016,21 @@ impl SendInputInjector {
     /// because a modifier held here changes what a key typed there makes.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn held_modifier_bits(&self) -> u8 {
-        lock(&self.held)
-            .keys
-            .iter()
-            .map(|&(vk, _)| match vk {
-                0xA2 => 0x01, // ControlLeft
-                0xA0 => 0x02, // ShiftLeft
-                0xA4 => 0x04, // AltLeft
-                0x5B => 0x08, // MetaLeft
-                0xA3 => 0x10, // ControlRight
-                0xA1 => 0x20, // ShiftRight
-                0xA5 => 0x40, // AltRight
-                0x5C => 0x80, // MetaRight
-                _ => 0,
+        lock(&self.held).modifier_bits()
+    }
+
+    /// The scan codes of the typing keys and the keypad's digits this injector holds down.
+    #[cfg(any(windows, test))]
+    pub(crate) fn held_typing_scans(&self) -> Vec<u16> {
+        let held = lock(&self.held);
+        let plain = held.keys.iter().filter(|&&(_, extended)| !extended);
+        plain
+            .filter_map(|&(vk, _)| keymap::vk_to_scan(vk))
+            .filter(|scan| {
+                fakerinput::typing::scan_to_usage(*scan).is_some()
+                    || fakerinput::typing::KEYPAD.contains(scan)
             })
-            .fold(0, |bits, bit| bits | bit)
+            .collect()
     }
 
     /// The mouse buttons held on either path, as HID button bits: this injector's ledger, and what
@@ -950,6 +1052,12 @@ impl InputInjector for SendInputInjector {
             return Ok(());
         }
 
+        if let InputMessage::Key { d: 1, code, .. } = event {
+            if held_back(&self.hotkeys, code, self.held_modifier_bits()) {
+                return Ok(());
+            }
+        }
+
         // Record before injecting: if `SendInput` partially succeeds we would rather
         // hold a key we did not press (harmless, the release is idempotent) than lose
         // one we did (a key stuck down on the owner's desktop).
@@ -965,6 +1073,9 @@ impl InputInjector for SendInputInjector {
                         let down = *d == 1;
                         // For a press: was it already down (a repeat of a held key)?
                         let was_held = if down {
+                            if repeat::auto_repeats(vk.0) {
+                                held.repeats.clone_from(code);
+                            }
                             !held.keys.insert(vk)
                         } else {
                             held.keys.remove(&vk)
@@ -984,11 +1095,11 @@ impl InputInjector for SendInputInjector {
             note_button(b, down, changed, "viewer");
         }
 
-        if matches!(event, InputMessage::Rel { .. } | InputMessage::Move { .. }) {
-            self.moving(|| self.put(event));
+        let taken = if matches!(event, InputMessage::Rel { .. } | InputMessage::Move { .. }) {
+            self.moving(|| self.put(event))
         } else {
-            self.put(event);
-        }
+            self.put(event)
+        };
         #[cfg(windows)]
         {
             // After the key itself went out. A key-up's ledger entry is already gone, so the worker
@@ -1006,6 +1117,8 @@ impl InputInjector for SendInputInjector {
             // SendInput is Windows-only, and so is repeating what it did not press.
             let _ = key;
         }
+        // Why has been said where it was refused.
+        anyhow::ensure!(taken, "Windows did not take the key");
         Ok(())
     }
 
@@ -1240,7 +1353,8 @@ mod imp {
     const ABS_MAX: f64 = 65535.0;
 
     /// `rel` is the injector's sub-pixel remainder for relative moves.
-    pub fn execute(event: &InputMessage, rel: &Mutex<RelCarry>) {
+    /// False: a key Windows did not take.
+    pub fn execute(event: &InputMessage, rel: &Mutex<RelCarry>) -> bool {
         match event {
             InputMessage::Move { x, y } => mouse_move(*x, *y),
             // The injector plans every `r` (`cursor_sync`) before it gets here; this is its camera
@@ -1253,7 +1367,7 @@ mod imp {
                 mouse_wheel(*dx, *dy, WheelMode::from_wire(*mode))
             }
             InputMessage::Key { d, code, src, .. } => match code_to_vk(code) {
-                Some((vk, extended)) => key(vk, extended, *d == 1),
+                Some((vk, extended)) => return key(vk, extended, *d == 1),
                 None => note_unmapped(code, *src),
             },
             // `game` does not matter here: text that reaches SendInput is typed as Unicode. Game
@@ -1279,6 +1393,7 @@ mod imp {
             | InputMessage::WindowListQuery { .. }
             | InputMessage::StillQuery { .. } => {}
         }
+        true
     }
 
     /// # Safety
@@ -1798,8 +1913,8 @@ mod imp {
     /// Press or release a key by its hardware scan code where it has one ([`key_stroke`]): games
     /// reading DirectInput or raw input see the scan code, and a Virtual-Key sent with `wScan = 0`
     /// never reached them. The ledger and `release_all` go through here too, so a release always
-    /// names the key exactly as its press did.
-    pub fn key(vk: u16, extended: bool, down: bool) {
+    /// names the key exactly as its press did. Whether Windows took it.
+    pub fn key(vk: u16, extended: bool, down: bool) -> bool {
         let stroke = key_stroke(vk, extended, down);
         note_stroke(&stroke);
         let input = INPUT {
@@ -1814,7 +1929,7 @@ mod imp {
                 },
             },
         };
-        unsafe { send(&[input]) };
+        unsafe { send(&[input]) }
     }
 
     /// How keys are pressed, said once per process; and a key that has to go by Virtual-Key alone
@@ -1858,12 +1973,136 @@ mod imp {
 mod tests {
     use super::*;
 
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use afklink_core::owner_hotkeys::{HotkeyAction, KeyboardProbe, MOD_ALT, MOD_CONTROL};
+
+    const CTRL_ALT: u8 = MOD_CONTROL | MOD_ALT;
+
+    /// Windows' keyboard: the modifiers the test puts down, the US layout.
+    #[derive(Clone, Default)]
+    struct AtPc(Arc<AtomicU8>);
+
+    impl KeyboardProbe for AtPc {
+        fn modifiers(&self) -> u8 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn vk(&self, code: &str) -> Option<u16> {
+            code_to_vk(code).map(|(vk, _)| vk)
+        }
+    }
+
+    const PAUSE: (HotkeyAction, u8, u16) = (HotkeyAction::Pause, CTRL_ALT, 0x50);
+
+    fn guard() -> (Arc<HotkeyGuard>, AtPc) {
+        let pc = AtPc::default();
+        let guard = Arc::new(HotkeyGuard::new(Box::new(pc.clone())));
+        guard.set(vec![(HotkeyAction::EndSession, CTRL_ALT, 0x08), PAUSE]);
+        (guard, pc)
+    }
+
+    /// Presses `code` with no driver, and says whether it went; it is let up again. Not on Windows,
+    /// where it would really go.
+    #[cfg(not(windows))]
+    fn goes(injector: &SendInputInjector, code: &str) -> bool {
+        let key = |d| InputMessage::Key {
+            d,
+            code: code.into(),
+            key: None,
+            mods: None,
+            src: None,
+        };
+        injector.inject(&key(1)).unwrap();
+        let went = injector.holds_key(code);
+        injector.inject(&key(0)).unwrap();
+        assert!(!injector.holds_key(code), "never left down");
+        went
+    }
+
+    /// Negative: with no driver a viewer's Backspace or P is not sent, nor booked, while Ctrl+Alt is
+    /// down: at the PC (whatever else is), or through us — any side, any order, whichever session, and
+    /// Windows' state not showing it yet.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_viewers_press_of_the_owners_hotkey_is_not_sent() {
+        let (guard, pc) = guard();
+        let injector = SendInputInjector::new();
+        injector.keep_hotkeys(guard.clone());
+        for key in ["Backspace", "KeyP"] {
+            for (mods, sent) in [
+                (0, true),
+                (MOD_CONTROL, true),
+                (MOD_ALT, true),
+                (CTRL_ALT, false),
+                (CTRL_ALT | afklink_core::owner_hotkeys::MOD_WIN, false),
+            ] {
+                pc.0.store(mods, Ordering::SeqCst);
+                assert_eq!(goes(&injector, key), sent, "{key} {mods:#x}");
+            }
+            assert!(goes(&injector, "KeyW"), "no combination's key");
+            pc.0.store(0, Ordering::SeqCst);
+            for (held, sent) in [
+                (["ControlLeft", "ShiftLeft"], true),
+                (["ControlLeft", "AltLeft"], false),
+                (["AltLeft", "ControlRight"], false),
+                (["ShiftRight", "AltRight"], false),
+            ] {
+                let keys = held.map(|code| code_to_vk(code).unwrap());
+                lock(&injector.held).keys.extend(keys);
+                assert_eq!(goes(&injector.clone(), key), sent, "{key} {held:?}");
+                injector.release_all();
+            }
+        }
+        // The owner chooses another: at once.
+        pc.0.store(CTRL_ALT, Ordering::SeqCst);
+        guard.set(vec![(HotkeyAction::Pause, CTRL_ALT, u16::from(b'Q'))]);
+        assert!(goes(&injector, "KeyP") && !goes(&injector, "KeyQ"));
+        guard.set(Vec::new());
+        assert!(goes(&injector, "KeyQ"), "none registered");
+    }
+
+    /// Negative: the agent's own repeat of a held P stops once Ctrl+Alt is down, at the PC or through
+    /// us (booked, not yet sent); another key's goes on.
+    #[test]
+    fn the_emulated_repeat_never_presses_the_owners_hotkey() {
+        use repeat::Sink;
+        for (code, at_pc, ours, goes_on) in [
+            ("KeyP", 0, None, true),
+            ("KeyP", CTRL_ALT, None, false),
+            ("KeyP", 0, Some("AltRight"), false),
+            ("KeyW", CTRL_ALT, None, true),
+        ] {
+            let (guard, pc) = guard();
+            pc.0.store(at_pc, Ordering::SeqCst);
+            let key = code_to_vk(code).unwrap();
+            let mut held = Held {
+                repeats: code.into(),
+                ..Held::default()
+            };
+            held.keys.insert(key);
+            held.keys.extend(ours.and_then(code_to_vk));
+            let presses = Arc::new(AtomicU8::new(0));
+            let count = presses.clone();
+            let sink = LedgerSink {
+                held: Arc::new(Mutex::new(held)),
+                own: Arc::default(),
+                desk: Mutex::new(None),
+                hotkeys: Arc::new(OnceLock::from(guard)),
+                press: Box::new(move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }),
+            };
+            assert_eq!(sink.repeat(key), goes_on, "{code} {at_pc} {ours:?}");
+            assert_eq!(presses.load(Ordering::SeqCst), u8::from(goes_on));
+        }
+    }
+
     /// A key held through `SendInput` is pressed again by the real worker, through the real sink: not
     /// once our window has the front, where the repeat stops; and under Mouse Keys not in the moment
     /// after a move, nor over our window. Another window's, or a confirmed owner's, goes on.
     #[test]
     fn the_emulated_repeat_stops_at_our_window() {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::atomic::AtomicU64;
         use std::time::Duration;
 
         use afklink_core::game_access::{RoleCell, ViewerRole};
@@ -1985,6 +2224,7 @@ mod tests {
             let presses = Arc::new(AtomicU64::new(0));
             let held: Arc<Mutex<Held>> = Arc::default();
             lock(&held).keys.insert(KEY);
+            lock(&held).repeats = "Numpad5".into();
             let guest = role == ViewerRole::Guest;
             let role = Arc::new(RoleCell::fixed_key(role, true));
             let count = presses.clone();
@@ -1995,6 +2235,7 @@ mod tests {
                     game: None,
                 })),
                 desk: Mutex::new(Some(Box::new(Fake(now.clone(), motion.clone())))),
+                hotkeys: Hotkeys::default(),
                 press: Box::new(move |_| {
                     count.fetch_add(1, Ordering::SeqCst);
                 }),

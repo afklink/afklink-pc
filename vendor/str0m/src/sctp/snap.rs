@@ -7,7 +7,7 @@ use std::sync::Arc;
 use base64ct::{Base64, Encoding};
 use sctp_proto::{ClientConfig, TransportConfig, generate_snap_token};
 
-use super::{LOCAL_MAX_MESSAGE_SIZE, SctpError as Error};
+use super::{LOCAL_MAX_MESSAGE_SIZE, RTO_MAX_MS, RTO_MIN_MS, SctpError as Error};
 
 /// Build the WebRTC transport config with unlimited retransmits.
 ///
@@ -16,6 +16,9 @@ use super::{LOCAL_MAX_MESSAGE_SIZE, SctpError as Error};
 pub(super) fn webrtc_transport_config() -> Arc<TransportConfig> {
     Arc::new(
         TransportConfig::default()
+            // AFKLink patch: see `RTO_MIN_MS` and `RTO_MAX_MS`.
+            .with_rto_min_ms(RTO_MIN_MS)
+            .with_rto_max_ms(RTO_MAX_MS)
             .with_max_init_retransmits(None)
             .with_max_data_retransmits(None)
             .with_max_receive_message_size(LOCAL_MAX_MESSAGE_SIZE),

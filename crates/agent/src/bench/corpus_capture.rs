@@ -721,7 +721,9 @@ mod tests {
         );
 
         let t0 = Instant::now();
-        let (mut cap, rx, _target) = start(&path, Rung { max_h: h, fps: 60 });
+        // Slots far shorter than the 20 ms between frames: one that comes a few milliseconds late must
+        // not cost the next its slot.
+        let (mut cap, rx, _target) = start(&path, Rung { max_h: h, fps: 240 });
         let got: Vec<(Duration, u8)> = (0..25)
             .map(|_| {
                 let f = recv(&rx);

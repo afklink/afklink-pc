@@ -616,7 +616,7 @@ fn hid_absolute_report(x: i32, y: i32, width: i32, height: i32) -> Option<super:
         return None;
     }
     let (x, y) = absolute_wire(x, y, width, height);
-    Some(absolute_mouse(x, y))
+    Some(absolute_mouse(0, x, y))
 }
 
 /// The input worker owns both confirmations for one cleanup. A pending write still fences
@@ -828,7 +828,7 @@ mod tests {
         let (x, y) = absolute_wire(1919, 1016, 1920, 1080);
         assert_eq!(
             hid_absolute_report(1919, 1016, 1920, 1080),
-            Some(absolute_mouse(x, y))
+            Some(absolute_mouse(0, x, y))
         );
         for (x, y) in [(-1, 100), (1920, 100), (100, -1), (100, 1080)] {
             assert!(hid_absolute_report(x, y, 1920, 1080).is_none());

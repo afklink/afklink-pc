@@ -42,17 +42,19 @@ pub(crate) const SYSTEM_ROTATIONS: u32 = 3;
 /// The folder of the session files, inside the logs folder.
 pub(crate) const SESSIONS_DIR: &str = "sessions";
 
-/// How long a session's file is kept, from when the session was requested: a week covers «it broke
-/// on Saturday» reported on Monday.
-pub(crate) const SESSION_MAX_AGE_DAYS: i64 = 7;
+/// How long a session's file is kept, from when the session was requested: three months, as long as
+/// the server keeps the reports, so that a session a month old can still be looked into.
+/// [`SESSION_MAX_BYTES`] comes first on a PC with long sessions.
+pub(crate) const SESSION_MAX_AGE_DAYS: i64 = 90;
 
-/// The most session files kept, whatever their age: a hundred short sessions in a week of testing.
-pub(crate) const SESSION_MAX_FILES: usize = 100;
+/// The most session files kept, whatever their age: more than a busy PC makes in the ninety days, so
+/// that the days and the bytes decide.
+pub(crate) const SESSION_MAX_FILES: usize = 2_000;
 
 /// The most the session files may weigh together. An hour at `debug` is ~5 MB (measured: 5.6 MB
 /// for a day's sessions); a session at `trace` can be hundreds, and then it pushes the older ones
 /// out.
-pub(crate) const SESSION_MAX_BYTES: u64 = 200 * 1024 * 1024;
+pub(crate) const SESSION_MAX_BYTES: u64 = 500 * 1024 * 1024;
 
 /// How many days back the old daily files (`afklink-app.<date>.log`) are kept — the daily
 /// appender's own seven.
@@ -721,17 +723,20 @@ mod tests {
         assert!(swept.removed.is_empty() && swept.failed.is_empty() && swept.unlisted.is_empty());
 
         std::fs::create_dir_all(&sessions).expect("sessions dir");
-        let old = session_file_name(LocalTime::new(2026, 9, 1, 8, 0, 0), "old00000");
-        let open_old = session_file_name(LocalTime::new(2026, 9, 1, 9, 0, 0), "open0000");
+        let old = session_file_name(LocalTime::new(2026, 6, 1, 8, 0, 0), "old00000");
+        let open_old = session_file_name(LocalTime::new(2026, 6, 1, 9, 0, 0), "open0000");
+        let kept = session_file_name(LocalTime::new(2026, 7, 3, 8, 0, 0), "kept0000"); // 88 days
         let fresh = session_file_name(LocalTime::new(2026, 9, 29, 8, 0, 0), "fresh000");
-        for name in [&old, &open_old, &fresh, &"mine.txt".to_string()] {
+        for name in [&old, &open_old, &kept, &fresh, &"mine.txt".to_string()] {
             std::fs::write(sessions.join(name), "x\n").expect("write");
         }
         // Last written long ago, as a file that old was: not one written lately.
-        written_at(
-            &sessions.join(&old),
-            SystemTime::now() - Duration::from_secs(86_400),
-        );
+        for name in [&old, &kept] {
+            written_at(
+                &sessions.join(name),
+                SystemTime::now() - Duration::from_secs(86_400),
+            );
+        }
         for name in [
             "afklink-app.2026-09-01.log",
             "afklink-app.2026-09-28.log",
@@ -755,7 +760,7 @@ mod tests {
             removed,
             [
                 "afklink-app.2026-09-01.log",
-                "sessions\\2026-09-01_08-00-00_old00000.log"
+                "sessions\\2026-06-01_08-00-00_old00000.log"
             ]
         );
         assert!(swept.failed.is_empty(), "{:?}", swept.failed);
@@ -765,7 +770,10 @@ mod tests {
             .map(|(n, _)| n)
             .collect();
         left.sort();
-        assert_eq!(left, [open_old.clone(), fresh, "mine.txt".to_string()]);
+        assert_eq!(
+            left,
+            [open_old.clone(), kept, fresh, "mine.txt".to_string()]
+        );
         for name in [
             "afklink-app.2026-09-28.log",
             "afklink-watchdog.2026-09-01.log",

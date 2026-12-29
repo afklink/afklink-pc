@@ -1,24 +1,29 @@
-//! The owner's hotkeys on this PC — «Прервать сеанс» (Ctrl+F3 by default) and
-//! «Приостановить доступ» (Ctrl+Shift+F3) — as config.json keeps them, and the guard that keeps a
+//! The owner's hotkeys on this PC — «Прервать сеанс» (Ctrl+Alt+Backspace by default) and
+//! «Приостановить доступ» (Ctrl+Alt+P) — as config.json keeps them, and the guard that keeps a
 //! viewer from pressing them through the agent.
 //!
 //! The desktop app registers the combinations with Windows (`RegisterHotKey`), which fires them
 //! whoever presses the keys: the owner at the PC, or a viewer's key injected by the agent. So a
 //! viewer could end the owner's sessions or pause the PC from afar. [`HotkeyGuard`] is the one
-//! decision against that: a viewer's key-down that, with the modifiers held at that moment, makes
-//! one of the registered combinations is not injected (`InputSession::hotkey_held_back`). Key-ups
-//! always go: a hotkey fires on its key-down.
+//! decision against that, asked by the injector right before a key-down leaves for Windows, by
+//! whichever path and however long it waited ([`HotkeyGuard::judge`]): one that would make a
+//! registered combination with the modifiers down at that moment is not sent. Key-ups always go: a
+//! hotkey fires on its key-down. A viewer's text the driver types as keys is judged key by key the
+//! same way ([`HotkeyGuard::action_for_vk`]); such a character goes by Unicode instead.
 //!
 //! What is compared is what Windows compares: the virtual key registered and the one the viewer's
 //! key makes on this PC's layout, and the modifiers down (Ctrl, Alt, Shift, Win — either side;
 //! every one of the combination's, extra ones allowed). The modifiers come from
 //! Windows' own keyboard state ([`KeyboardProbe`]), which holds the owner's physical keys and every
-//! session's injected ones; the session's own held modifiers are added as a second reading, for an
-//! injected modifier the system state has not caught up with yet.
+//! session's injected ones; those the injector itself holds, for any session, are added as a second
+//! reading, for one the system state has not caught up with yet. One the injector has just let up may
+//! be down for Windows still or not: the key waits a moment until that shows ([`Verdict::Settles`]),
+//! or, by a path that can overtake the letting up, counts it as down.
 //!
 //! Key names and codes are never logged here: what a viewer presses is not for the log.
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -54,15 +59,20 @@ impl HotkeyAction {
         Self::ALL.into_iter().find(|a| a.as_str() == s)
     }
 
-    /// The combination a fresh config gives it (Parsec's «Kick All» is Ctrl+F3).
+    /// The combination a config that chose nothing gives it. Not one a game uses: Windows takes a
+    /// registered combination from every program. On a layout with AltGr the character typed at the
+    /// PC itself with AltGr+P (US-International's ö) is taken by the pause: accepted.
     pub fn default_combo(self) -> Combo {
-        let shift = matches!(self, Self::Pause);
+        let code = match self {
+            Self::EndSession => "Backspace",
+            Self::Pause => "KeyP",
+        };
         Combo {
             ctrl: true,
-            alt: false,
-            shift,
+            alt: true,
+            shift: false,
             win: false,
-            code: "F3".into(),
+            code: code.into(),
         }
     }
 
@@ -114,23 +124,6 @@ fn modifier_bit(code: &str) -> Option<u8> {
         "MetaLeft" | "MetaRight" | "OSLeft" | "OSRight" => MOD_WIN,
         _ => return None,
     })
-}
-
-/// The modifiers among `codes` (keys held), as `RegisterHotKey`'s bits. Right Alt counts as Ctrl
-/// and Alt both: on a layout with AltGr, Windows presses Left Ctrl with it.
-pub fn modifiers_of<'a>(codes: impl IntoIterator<Item = &'a str>) -> u8 {
-    codes
-        .into_iter()
-        .filter_map(|code| {
-            modifier_bit(code).map(|b| {
-                if code == "AltRight" {
-                    b | MOD_CONTROL
-                } else {
-                    b
-                }
-            })
-        })
-        .fold(0, |m, b| m | b)
 }
 
 /// The number of a function key's `code`: `F1`–`F24`, written exactly so. `F012` or `F+12`, which a
@@ -224,7 +217,8 @@ impl Combo {
 }
 
 /// config.json's `hotkeys`: per action, absent = its default combination, `null` = off, a text =
-/// that combination ([`Combo::to_text`]). Nothing is written while both are the defaults.
+/// that combination ([`Combo::to_text`]). Nothing is written while both are the defaults, so a
+/// change of the defaults reaches everyone who chose nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeysConfig {
     #[serde(
@@ -265,15 +259,36 @@ impl HotkeysConfig {
         }
     }
 
+    /// What the owner chose for `action`: `Some(None)` is off, `None` nothing chosen (or a text
+    /// this build cannot read).
+    fn chosen(&self, action: HotkeyAction) -> Option<Option<Combo>> {
+        match self.slot(action) {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(text)) => Combo::parse(text).map(Some),
+        }
+    }
+
     /// What `action` is bound to: its default when nothing is written, `None` when turned off.
     /// A text this build cannot read (written by hand, or by a newer build) is the default; the
     /// desktop app says so once a load ([`Self::unreadable`]).
+    ///
+    /// When the other action's own choice is this one's default ([`Self::displaced`]: chosen
+    /// before the defaults were these), this one takes the other's default, which that choice left
+    /// free: the choice stays, both work, and the two never share a combination.
     pub fn binding(&self, action: HotkeyAction) -> Option<Combo> {
-        match self.slot(action) {
+        match self.chosen(action) {
+            Some(chosen) => chosen,
+            None if self.displaced(action) => Some(action.other().default_combo()),
             None => Some(action.default_combo()),
-            Some(None) => None,
-            Some(Some(text)) => Combo::parse(text).or_else(|| Some(action.default_combo())),
         }
+    }
+
+    /// Whether `action`, with nothing chosen for it, finds its default held by the other action's
+    /// own choice, and so stands on the other's default ([`Self::binding`]).
+    pub fn displaced(&self, action: HotkeyAction) -> bool {
+        self.chosen(action).is_none()
+            && self.chosen(action.other()) == Some(Some(action.default_combo()))
     }
 
     /// The actions whose text this build cannot read: [`Self::binding`] gives their default.
@@ -322,14 +337,29 @@ struct Bound {
     vk: u16,
 }
 
+/// What becomes of a viewer's key-down about to go to Windows ([`HotkeyGuard::judge`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Goes,
+    /// It makes a combination only if a modifier just let up counts: judged again once that shows.
+    Settles,
+    /// Not sent: it would press the owner's combination.
+    HeldBack,
+}
+
+/// Held-back presses are said at `debug` once in this long; a held key's repeats go to `trace`.
+const SAY_EVERY: Duration = Duration::from_secs(1);
+
 /// The combinations registered with Windows right now and the probe to judge a viewer's key by.
-/// One for the process, shared by every session's input (`InputSession`) and the desktop app's
+/// One for the process, shared by the input backend (every session's) and the desktop app's
 /// hotkey thread, which sets it to exactly what it registered after each change, and empties it
 /// while nothing is registered (a capture in Settings, the thread gone): nothing can fire then.
 pub struct HotkeyGuard {
     probe: Box<dyn KeyboardProbe>,
     /// Short lock: copied out or compared under it, nothing waits while it is held.
     bound: Mutex<Vec<Bound>>,
+    /// Key-downs held back so far, and when that was last said. A leaf, as `bound`.
+    held_back: Mutex<(u64, Option<Instant>)>,
 }
 
 impl HotkeyGuard {
@@ -337,6 +367,7 @@ impl HotkeyGuard {
         Self {
             probe,
             bound: Mutex::new(Vec::new()),
+            held_back: Mutex::default(),
         }
     }
 
@@ -358,6 +389,44 @@ impl HotkeyGuard {
         );
     }
 
+    /// The one question before a viewer's key-down of `code` goes to Windows, by any path: could
+    /// Windows see a registered combination? `own`: the modifiers the injector holds; `let_up`: those
+    /// it let up so lately that Windows may not show it yet. Non-blocking reads and two leaf locks;
+    /// a key no combination uses costs one layout lookup.
+    pub fn judge(&self, code: &str, own: u8, let_up: u8) -> Verdict {
+        if !self.binds_key(code) {
+            return Verdict::Goes;
+        }
+        let Some(action) = self.action_for(code, own | let_up) else {
+            return Verdict::Goes;
+        };
+        if let_up != 0 {
+            return Verdict::Settles;
+        }
+        let now = Instant::now();
+        let mut held_back = lock(&self.held_back);
+        held_back.0 += 1;
+        // The action and a count only: never which key.
+        if held_back
+            .1
+            .is_none_or(|said| now.saturating_duration_since(said) >= SAY_EVERY)
+        {
+            held_back.1 = Some(now);
+            tracing::debug!(
+                action = action.as_str(),
+                held_back = held_back.0,
+                "owner hotkey: a viewer's press of the owner's combination held back, not injected"
+            );
+        } else {
+            tracing::trace!(
+                action = action.as_str(),
+                held_back = held_back.0,
+                "owner hotkey: another press held back"
+            );
+        }
+        Verdict::HeldBack
+    }
+
     /// Whether a registered combination uses the key `code` — the virtual key this layout makes of
     /// it (`Enter` and `NumpadEnter` are one): only such a key is judged further
     /// ([`Self::action_for`]).
@@ -369,13 +438,18 @@ impl HotkeyGuard {
     }
 
     /// The action a press of `code` may fire now, or `None`: a bound combination of that key whose
-    /// modifiers are all down — in the system's state or among the session's own held modifiers
-    /// (`own`). All down, not exactly these: the system's state lags behind injected input both
-    /// ways (a modifier just pressed not there yet, one just released still there), and Windows
-    /// fires on what it has when the key arrives. So a viewer's bound key with extra modifiers is
-    /// held back too. Of several, the one with the most modifiers.
+    /// modifiers are all down — in the system's state or among those the injector holds (`own`).
+    /// All down, not exactly these: the system's state lags behind injected input both ways (a
+    /// modifier just pressed not there yet, one just released still there), and Windows fires on
+    /// what it has when the key arrives. So a viewer's bound key with extra modifiers is held back
+    /// too. Of several, the one with the most modifiers.
     pub fn action_for(&self, code: &str, own: u8) -> Option<HotkeyAction> {
-        let vk = self.probe.vk(code)?;
+        self.action_for_vk(self.probe.vk(code)?, own)
+    }
+
+    /// [`Self::action_for`] by the virtual key the press makes: for text the agent types as keys
+    /// (the driver's typing), which knows the key it is about to press by its layout.
+    pub fn action_for_vk(&self, vk: u16, own: u8) -> Option<HotkeyAction> {
         let down = self.probe.modifiers() | own;
         lock(&self.bound)
             .iter()
@@ -414,6 +488,7 @@ pub(crate) mod tests {
                 return Some(u16::from(c.as_bytes()[0]));
             }
             match code {
+                "Backspace" => Some(0x08),
                 "Enter" | "NumpadEnter" => Some(0x0D),
                 _ => None,
             }
@@ -426,8 +501,8 @@ pub(crate) mod tests {
         register(
             &guard,
             &[
-                (HotkeyAction::EndSession, "Ctrl+F3"),
-                (HotkeyAction::Pause, "Ctrl+Shift+F3"),
+                (HotkeyAction::EndSession, "Ctrl+Alt+Backspace"),
+                (HotkeyAction::Pause, "Ctrl+Alt+KeyP"),
             ],
         );
         guard
@@ -484,12 +559,20 @@ pub(crate) mod tests {
         }
         assert_eq!(
             HotkeyAction::EndSession.default_combo().to_text(),
-            "Ctrl+F3"
+            "Ctrl+Alt+Backspace"
         );
         assert_eq!(
             HotkeyAction::Pause.default_combo().to_text(),
-            "Ctrl+Shift+F3"
+            "Ctrl+Alt+KeyP"
         );
+        for action in HotkeyAction::ALL {
+            let default = action.default_combo();
+            assert_eq!(
+                Combo::parse(&default.to_text()),
+                Some(default),
+                "reads back"
+            );
+        }
     }
 
     #[test]
@@ -537,30 +620,30 @@ pub(crate) mod tests {
         assert!(cfg.is_default());
         assert_eq!(
             cfg.binding(HotkeyAction::EndSession),
-            Some(combo("Ctrl+F3"))
+            Some(combo("Ctrl+Alt+Backspace"))
         );
-        assert_eq!(
-            cfg.binding(HotkeyAction::Pause),
-            Some(combo("Ctrl+Shift+F3"))
-        );
-
-        let cfg: HotkeysConfig =
-            serde_json::from_str(r#"{"end_session":null,"pause":"Ctrl+Alt+KeyP"}"#).expect("reads");
-        assert_eq!(cfg.binding(HotkeyAction::EndSession), None, "null: off");
         assert_eq!(
             cfg.binding(HotkeyAction::Pause),
             Some(combo("Ctrl+Alt+KeyP"))
         );
+
+        let cfg: HotkeysConfig =
+            serde_json::from_str(r#"{"end_session":null,"pause":"Ctrl+Alt+KeyQ"}"#).expect("reads");
+        assert_eq!(cfg.binding(HotkeyAction::EndSession), None, "null: off");
+        assert_eq!(
+            cfg.binding(HotkeyAction::Pause),
+            Some(combo("Ctrl+Alt+KeyQ"))
+        );
         assert_eq!(
             serde_json::to_string(&cfg).expect("writes"),
-            r#"{"end_session":null,"pause":"Ctrl+Alt+KeyP"}"#
+            r#"{"end_session":null,"pause":"Ctrl+Alt+KeyQ"}"#
         );
 
         let cfg: HotkeysConfig =
             serde_json::from_str(r#"{"end_session":"Nonsense+F3"}"#).expect("reads");
         assert_eq!(
             cfg.binding(HotkeyAction::EndSession),
-            Some(combo("Ctrl+F3")),
+            Some(combo("Ctrl+Alt+Backspace")),
             "unreadable: the default"
         );
     }
@@ -570,7 +653,7 @@ pub(crate) mod tests {
         let mut cfg = HotkeysConfig::default();
         cfg.set(HotkeyAction::Pause, Some(&combo("Alt+F4")));
         assert!(!cfg.is_default_for(HotkeyAction::Pause));
-        cfg.set(HotkeyAction::Pause, Some(&combo("Ctrl+Shift+F3")));
+        cfg.set(HotkeyAction::Pause, Some(&combo("Ctrl+Alt+KeyP")));
         assert!(cfg.is_default());
         cfg.set(HotkeyAction::EndSession, None);
         assert_eq!(cfg.binding(HotkeyAction::EndSession), None);
@@ -578,48 +661,154 @@ pub(crate) mod tests {
         assert!(cfg.is_default());
     }
 
+    /// config.json files as an earlier build (defaults Ctrl+F3 and Ctrl+Shift+F3) left them, and
+    /// what each gives now: `(file, «Прервать сеанс», «Приостановить доступ»)`. Nothing chosen
+    /// moves to the new default; a choice stays; the two never share; none is lost.
+    #[test]
+    fn a_config_from_before_these_defaults_keeps_every_choice() {
+        const END: &str = "Ctrl+Alt+Backspace";
+        const PAUSE: &str = "Ctrl+Alt+KeyP";
+        for (json, end, pause) in [
+            ("{}", Some(END), Some(PAUSE)),
+            // Own choices, off included.
+            (r#"{"end_session":null}"#, None, Some(PAUSE)),
+            (r#"{"pause":null}"#, Some(END), None),
+            (r#"{"end_session":null,"pause":null}"#, None, None),
+            (
+                r#"{"pause":"Ctrl+Alt+KeyQ"}"#,
+                Some(END),
+                Some("Ctrl+Alt+KeyQ"),
+            ),
+            // The earlier default of the other action, chosen for this one.
+            (
+                r#"{"end_session":null,"pause":"Ctrl+F3"}"#,
+                None,
+                Some("Ctrl+F3"),
+            ),
+            // Chosen: what is this action's default now.
+            (
+                r#"{"end_session":"Ctrl+Alt+Backspace"}"#,
+                Some(END),
+                Some(PAUSE),
+            ),
+            (r#"{"pause":"Ctrl+Alt+KeyP"}"#, Some(END), Some(PAUSE)),
+            // Chosen: what is the other action's default now. The other takes the free one.
+            (r#"{"end_session":"Ctrl+Alt+KeyP"}"#, Some(PAUSE), Some(END)),
+            (r#"{"pause":"Ctrl+Alt+Backspace"}"#, Some(PAUSE), Some(END)),
+            // The other is off: it stays off.
+            (
+                r#"{"end_session":null,"pause":"Ctrl+Alt+Backspace"}"#,
+                None,
+                Some(END),
+            ),
+            // The other is unreadable: as nothing chosen.
+            (
+                r#"{"end_session":"Nonsense+F3","pause":"Ctrl+Alt+Backspace"}"#,
+                Some(PAUSE),
+                Some(END),
+            ),
+        ] {
+            let cfg: HotkeysConfig = serde_json::from_str(json).expect("reads");
+            let text = |a| cfg.binding(a).map(|c| c.to_text());
+            assert_eq!(text(HotkeyAction::EndSession).as_deref(), end, "{json}");
+            assert_eq!(text(HotkeyAction::Pause).as_deref(), pause, "{json}");
+            assert_eq!(
+                serde_json::to_string(&cfg).expect("writes"),
+                json,
+                "the file keeps what was chosen, as it was"
+            );
+        }
+    }
+
+    /// An action moved off its default by the other's choice says so, is not «default», and comes
+    /// back to its default once that choice goes.
+    #[test]
+    fn an_action_off_its_default_returns_once_the_other_lets_go() {
+        let mut cfg: HotkeysConfig =
+            serde_json::from_str(r#"{"end_session":"Ctrl+Alt+KeyP"}"#).expect("reads");
+        assert!(cfg.displaced(HotkeyAction::Pause));
+        assert!(!cfg.displaced(HotkeyAction::EndSession), "its own choice");
+        assert!(!cfg.is_default_for(HotkeyAction::Pause));
+        cfg.set(HotkeyAction::EndSession, Some(&combo("Ctrl+Alt+KeyQ")));
+        assert!(!cfg.displaced(HotkeyAction::Pause));
+        assert!(cfg.is_default_for(HotkeyAction::Pause));
+    }
+
     #[test]
     fn the_guard_holds_back_a_bound_key_with_its_modifiers_down() {
         let kb = Arc::new(FakeKeyboard::default());
         let guard = guard_with(&kb);
-        assert!(guard.binds_key("F3"));
-        assert!(!guard.binds_key("F4"), "an unbound key is not judged");
-        let f3 = "F3";
-        assert_eq!(guard.action_for(f3, 0), None, "F3 alone fires nothing");
-        kb.mods.store(MOD_CONTROL, Ordering::SeqCst);
-        assert_eq!(guard.action_for(f3, 0), Some(HotkeyAction::EndSession));
-        kb.mods.store(MOD_CONTROL | MOD_SHIFT, Ordering::SeqCst);
-        assert_eq!(
-            guard.action_for(f3, 0),
-            Some(HotkeyAction::Pause),
-            "of the two, the one with more modifiers"
-        );
-        kb.mods.store(MOD_ALT | MOD_SHIFT, Ordering::SeqCst);
-        assert_eq!(guard.action_for(f3, 0), None, "no Ctrl: neither");
-        kb.mods.store(MOD_CONTROL | MOD_ALT, Ordering::SeqCst);
-        assert_eq!(
-            guard.action_for(f3, 0),
-            Some(HotkeyAction::EndSession),
-            "extra modifiers: held back all the same (the system's state may lag a release)"
-        );
-        kb.mods.store(0, Ordering::SeqCst);
-        assert_eq!(
-            guard.action_for(f3, MOD_CONTROL),
-            Some(HotkeyAction::EndSession),
-            "the session's own Ctrl, not yet in the system's state"
-        );
+        assert!(!guard.binds_key("F3"), "an unbound key is not judged");
+        for (key, action) in [
+            ("Backspace", HotkeyAction::EndSession),
+            ("KeyP", HotkeyAction::Pause),
+        ] {
+            assert!(guard.binds_key(key));
+            for mods in [
+                0,
+                MOD_CONTROL,
+                MOD_ALT,
+                MOD_SHIFT,
+                MOD_CONTROL | MOD_SHIFT,
+                MOD_ALT | MOD_SHIFT,
+            ] {
+                kb.mods.store(mods, Ordering::SeqCst);
+                assert_eq!(guard.action_for(key, 0), None, "{key} {mods:#x}");
+            }
+            for extra in [0, MOD_SHIFT, MOD_WIN] {
+                kb.mods
+                    .store(MOD_CONTROL | MOD_ALT | extra, Ordering::SeqCst);
+                assert_eq!(
+                    guard.action_for(key, 0),
+                    Some(action),
+                    "extra modifiers: held back all the same (the system's state may lag a release)"
+                );
+            }
+            kb.mods.store(MOD_ALT, Ordering::SeqCst);
+            assert_eq!(
+                guard.action_for(key, MOD_CONTROL),
+                Some(action),
+                "the injector's own Ctrl, not yet in the system's state"
+            );
+        }
         guard.set(Vec::new());
-        assert!(!guard.binds_key("F3"), "nothing bound: nothing judged");
+        assert!(!guard.binds_key("KeyP"), "nothing bound: nothing judged");
     }
 
+    /// The three answers of the one question, and what is counted.
     #[test]
-    fn right_alt_is_ctrl_and_alt() {
-        assert_eq!(modifiers_of(["AltRight"]), MOD_CONTROL | MOD_ALT);
-        assert_eq!(modifiers_of(["AltLeft"]), MOD_ALT);
-        assert_eq!(
-            modifiers_of(["ShiftLeft", "KeyW", "MetaRight"]),
-            MOD_SHIFT | MOD_WIN
+    fn a_press_waits_for_a_modifier_just_let_up_and_is_held_back_by_one_down() {
+        const BOTH: u8 = MOD_CONTROL | MOD_ALT;
+        let kb = Arc::new(FakeKeyboard::default());
+        let guard = guard_with(&kb);
+        assert_eq!(guard.judge("KeyP", 0, 0), Verdict::Goes);
+        assert_eq!(guard.judge("KeyP", 0, MOD_SHIFT), Verdict::Goes, "no wait");
+        assert_eq!(guard.judge("KeyW", BOTH, BOTH), Verdict::Goes, "unbound");
+        assert_eq!(guard.judge("KeyP", 0, BOTH), Verdict::Settles);
+        assert_eq!(guard.judge("KeyP", MOD_ALT, MOD_CONTROL), Verdict::Settles);
+        assert_eq!(lock(&guard.held_back).0, 0);
+        assert_eq!(guard.judge("KeyP", BOTH, 0), Verdict::HeldBack);
+        kb.mods.store(BOTH, Ordering::SeqCst);
+        assert_eq!(guard.judge("Backspace", 0, 0), Verdict::HeldBack);
+        assert_eq!(lock(&guard.held_back).0, 2);
+    }
+
+    /// Two combinations of one key, one with a modifier more: of the two, the fuller one.
+    #[test]
+    fn the_fuller_of_two_combinations_of_a_key_is_the_one_judged() {
+        let kb = Arc::new(FakeKeyboard::default());
+        let guard = guard_with(&kb);
+        register(
+            &guard,
+            &[
+                (HotkeyAction::EndSession, "Ctrl+KeyP"),
+                (HotkeyAction::Pause, "Ctrl+Shift+KeyP"),
+            ],
         );
+        kb.mods.store(MOD_CONTROL, Ordering::SeqCst);
+        assert_eq!(guard.action_for("KeyP", 0), Some(HotkeyAction::EndSession));
+        kb.mods.store(MOD_CONTROL | MOD_SHIFT, Ordering::SeqCst);
+        assert_eq!(guard.action_for("KeyP", 0), Some(HotkeyAction::Pause));
     }
 
     /// Negative: the layout changes after the registration (AZERTY swaps the keys at Q and A).
@@ -650,7 +839,7 @@ pub(crate) mod tests {
         assert_eq!(cfg.unreadable(), [HotkeyAction::EndSession]);
         assert_eq!(
             cfg.binding(HotkeyAction::EndSession),
-            Some(combo("Ctrl+F3"))
+            Some(combo("Ctrl+Alt+Backspace"))
         );
         assert!(HotkeysConfig::default().unreadable().is_empty());
     }

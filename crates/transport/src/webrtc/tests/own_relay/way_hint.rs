@@ -16,12 +16,12 @@ fn adapter(kind: u32, hardware: bool) -> Adapter {
     }
 }
 
-/// The relay has had its whole time by then, and the STUN servers are still being asked, even by an
+/// The relay has had both its tries by then, whole, and the STUN servers are still being asked, even by an
 /// answer that waited its longest for them.
 #[test]
 fn it_is_judged_after_the_relay_and_before_stun_gives_up() {
     use crate::stun::{lifetime, RELAY_ONLY_ANSWER_BUDGET};
-    assert!(NO_ICE + crate::relay::OPEN_LIMIT < HINT_AFTER);
+    assert!(NO_ICE + 2 * crate::relay::OPEN_LIMIT < HINT_AFTER);
     assert!(RELAY_ONLY_ANSWER_BUDGET + HINT_AFTER < lifetime());
 }
 
@@ -152,17 +152,64 @@ async fn a_pc_nobody_can_reach_ends_the_session_with_the_word() {
     }
 }
 
-/// Nobody listens at the relay's port. However long the system takes to say so, the relay's own limit
-/// ends it before this verdict.
+/// Nobody listens at the relay's port. However long the system takes to say so, both tries are over by
+/// the product's own time of the verdict.
 #[tokio::test]
 async fn a_refused_connection_is_no_answer() {
     let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await;
     let port = relay.expect("bind").local_addr().expect("addr").port();
     let ((_a, a), b) = (silent().await, nowhere());
     let mut setup = nobody(vec![a, b], Some(port)).await;
+    setup.tuning.hint_after = HINT_AFTER;
+    let mut s = Scene::new(setup).await;
+    assert_eq!(s.word(HINT_AFTER + S(1)).await, Some(WayHint::Vpn));
+    assert_eq!(s.lines("own relay: not opened").len(), 2);
+}
+
+/// The verdict after both tries: one answer in either is an answer.
+async fn an_answer_in_one_try(fails: [Fails; 2]) {
+    let ((_a, a), b) = (silent().await, nowhere());
+    let mut setup = nobody(vec![a, b], None).await;
+    setup.tuning.hint_after = MS(10_500);
+    let mut s = Scene::new(setup).await;
+    s.relay_fails(fails);
+    assert_eq!(s.word(MS(11_500)).await, None);
+    assert_eq!(s.lines("own relay: not opened").len(), 2);
+    let line = s.line("way hint: not connected yet");
+    assert_fields(
+        &line,
+        &["stun_silent=2".into(), "relay_unreached=false".into()],
+    );
+    s.peer.closer.close();
+}
+
+#[tokio::test]
+async fn an_answer_in_the_second_try_says_nothing() {
+    an_answer_in_one_try([Fails::HangsUp, Fails::Answers]).await;
+}
+
+#[tokio::test]
+async fn an_answer_in_the_first_try_says_nothing() {
+    an_answer_in_one_try([Fails::Answers, Fails::HangsUp]).await;
+}
+
+/// The second try may still be answered: the first one's silence is no verdict.
+#[tokio::test]
+async fn a_second_try_going_on_says_nothing() {
+    let ((_a, a), b) = (silent().await, nowhere());
+    let mut setup = nobody(vec![a, b], None).await;
     setup.tuning.hint_after = S(10);
     let mut s = Scene::new(setup).await;
-    assert_eq!(s.word(S(11)).await, Some(WayHint::Vpn));
+    s.relay_fails([Fails::HangsUp, Fails::Silent]);
+    assert_eq!(s.word(S(11)).await, None);
+    assert_eq!(s.stand.happened().openings, 2);
+    assert_eq!(s.lines("own relay: not opened").len(), 1);
+    let line = s.line("way hint: not connected yet");
+    assert_fields(
+        &line,
+        &["stun_silent=2".into(), "relay_unreached=false".into()],
+    );
+    s.peer.closer.close();
 }
 
 /// The relay's port takes the connection and says nothing; a STUN server's reply comes from an address
@@ -179,12 +226,10 @@ async fn silence_after_a_connection_and_a_reply_from_elsewhere_are_no_answers() 
             elsewhere.send_to(&reply, from).await.expect("sent");
         }
     });
-    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await;
-    let relay = relay.expect("bind");
-    let port = relay.local_addr().expect("addr").port();
-    let mut setup = nobody(vec![a, b], Some(port)).await;
+    let mut setup = nobody(vec![a, b], None).await;
     setup.tuning.hint_after = S(10);
     let mut s = Scene::new(setup).await;
+    s.relay_fails([Fails::Silent, Fails::HangsUp]);
     assert_eq!(s.word(S(11)).await, Some(WayHint::Vpn));
 }
 
@@ -197,6 +242,7 @@ async fn when_the_server_was_heard(at: Option<Duration>, want: Option<WayHint>) 
     setup.tuning.server = at.map(server_heard);
     let mut s = Scene::new(setup).await;
     assert_eq!(s.word(S(13)).await, want);
+    assert_eq!(s.lines("own relay: not opened").len(), 2);
     let line = s.line("way hint: not connected yet");
     // Everything else says that it is this PC.
     for says in ["udp_heard=false", "stun_silent=2", "relay_unreached=true"] {

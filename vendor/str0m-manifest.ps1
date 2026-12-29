@@ -12,7 +12,7 @@ $Version = '0.24.1'
 # crates.io's checksum of the archive (Cargo.lock before the patch).
 $Checksum = '3e80c4a4ef148e4a9fd15b9525c7f376d97e86729f19880b591ad220f1288c0f'
 # The files the AFKLink patch changes; every other file must be the archive's.
-$Patched = @('src/bwe/delay/control.rs', 'src/bwe/delay/trendline.rs')
+$Patched = @('src/bwe/delay/control.rs', 'src/bwe/delay/trendline.rs', 'src/sctp/mod.rs', 'src/sctp/snap.rs')
 
 $vendor = Split-Path -Parent $PSCommandPath
 $copy = Join-Path $vendor 'str0m'

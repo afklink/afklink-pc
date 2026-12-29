@@ -434,6 +434,7 @@ struct State {
     driver_missing: bool,
     reach_episodes: Option<u64>,
     layout: Option<m::LayoutFollowCounts>,
+    queue_max_ms: Option<u64>,
     /// As the last report found it.
     display: SessionDisplay,
 }
@@ -455,6 +456,7 @@ struct State {
 /// | `input`                     | the `input` line's counts by kind (no wheel, no `ra`/`combo`)       |
 /// | `input_path`, `driver`, `input_blocked_n` | the heartbeat's reading of the injector (`heartbeat changed`: `driver`, `input_blocked`) |
 /// | `layout_follow`             | the same reading: its counts, less those at the session's start      |
+/// | `input_queue_max_ms`        | the same reading, which starts anew with each session               |
 /// | `capture_mode`              | the session's capture mode (`capture mode at session start`, `game-only setting changed`) |
 /// | `dropped_rate`              | `dropped_rate` on `pipeline`                                        |
 /// | `bytes_socket`, `bytes_relay` | the peer loop's sends the socket took ([`SocketBytes`])           |
@@ -794,6 +796,7 @@ impl SessionSummary {
         s.reach_episodes = Some(reach.episodes);
         // Kept past the last session's end, which starts the injector's counts afresh.
         s.layout = reach.layout.or(s.layout);
+        s.queue_max_ms = s.queue_max_ms.max(reach.queue_max_ms);
     }
 
     /// The PC's display over the session so far (`crate::display_power`).
@@ -853,6 +856,7 @@ impl SessionSummary {
             layout_follow: s
                 .layout
                 .map(|l| l.since(self.layout_start.unwrap_or_default())),
+            input_queue_max_ms: s.queue_max_ms,
             capture_mode: self.capture.as_ref().map(|c| {
                 if c.is_game() {
                     CaptureMode::GameOnly
@@ -1377,6 +1381,32 @@ mod tests {
         );
     }
 
+    /// The longest input waited: absent when none did, and kept when the injector starts anew for a
+    /// session that joins.
+    #[test]
+    fn the_queues_longest_wait_is_the_injectors_and_absent_when_nothing_waited() {
+        let t0 = Instant::now();
+        let s = SessionSummary::new("s1", t0, None, None, InputReach::default());
+        for (queue_max_ms, told) in [
+            (None, None),
+            (Some(180), Some(180)),
+            (None, Some(180)),
+            (Some(30), Some(180)),
+        ] {
+            s.note_reach(&InputReach {
+                queue_max_ms,
+                ..InputReach::default()
+            });
+            let out = s.snapshot(t0, &SessionCounters::default());
+            assert_eq!(out.check(), Ok(()));
+            let wire = serde_json::to_value(out).expect("serialises");
+            assert_eq!(
+                wire.get("input_queue_max_ms").and_then(|v| v.as_u64()),
+                told
+            );
+        }
+    }
+
     /// A scripted session's summary as the wire carries it — every field the contract has — in the
     /// shape of the contract's golden fixture (`session_stats_final.json`), and its checks pass.
     #[test]
@@ -1398,6 +1428,10 @@ mod tests {
                 no_layout: u64::from(by_request > 1),
                 not_switched: 3 * u64::from(by_request > 1),
                 dropped: 0,
+                caps_set: by_request,
+                num_set: 2 * by_request,
+                lang_put: u64::from(by_request > 1),
+                ..m::LayoutFollowCounts::default()
             }),
             ..InputReach::default()
         };
@@ -1467,6 +1501,7 @@ mod tests {
             },
         );
         s.note_reach(&InputReach {
+            queue_max_ms: Some(62),
             driver: DriverPresence::Open,
             ..counted(7)
         });
@@ -1510,8 +1545,13 @@ mod tests {
                 "input": { "abs": 1, "rel": 0, "buttons": 0, "keys": 0, "text": 3 },
                 "input_path": "hid",
                 "input_blocked_n": 0,
+                "input_queue_max_ms": 62,
                 "layout_follow": {
-                    "by_request": 6, "by_hotkey": 2, "no_layout": 1, "not_switched": 3, "dropped": 0
+                    "by_request": 6, "by_hotkey": 2, "no_layout": 1, "not_switched": 3, "dropped": 0,
+                    "caps_set": 6, "num_set": 12, "lang_put": 1, "lang_not_put": 0,
+                    "lang_put_guest": 0, "lang_put_synced": 0,
+                    "lang_late": 0, "lang_left": 0, "lang_persons": 0, "lang_wrong": 0,
+                    "letters_move": 0
                 },
                 "capture_mode": "game_only",
                 "driver": "installed",

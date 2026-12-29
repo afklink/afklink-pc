@@ -13,10 +13,10 @@ pub(crate) fn set_dark_screen(
     control: State<'_, AgentControl>,
     display: State<'_, Arc<DisplayPower>>,
     enabled: bool,
-) -> Result<(), String> {
+) {
     set(&control, &display, PcSettingKey::DarkScreen, enabled, |c| {
         &mut c.dark_screen
-    })
+    });
 }
 
 #[tauri::command]
@@ -24,10 +24,10 @@ pub(crate) fn set_keep_awake(
     control: State<'_, AgentControl>,
     display: State<'_, Arc<DisplayPower>>,
     enabled: bool,
-) -> Result<(), String> {
+) {
     set(&control, &display, PcSettingKey::KeepAwake, enabled, |c| {
         &mut c.keep_awake
-    })
+    });
 }
 
 /// Applied at once, then saved to config.json (as `set_auto_update` does).
@@ -37,11 +37,12 @@ fn set(
     key: PcSettingKey,
     enabled: bool,
     field: impl Fn(&mut Config) -> &mut bool,
-) -> Result<(), String> {
-    let (from, saved, dark_screen, keep_awake) = {
+) {
+    let (from, dark_screen, keep_awake) = {
         let mut c = afklink_core::lock(&control.config);
         let from = std::mem::replace(field(&mut c), enabled);
-        (from, c.save(), c.dark_screen, c.keep_awake)
+        c.save();
+        (from, c.dark_screen, c.keep_awake)
     };
     display.settings(dark_screen, keep_awake);
     let key_name = key.as_str();
@@ -49,10 +50,6 @@ fn set(
     if from != enabled {
         afklink_core::agent_events::setting_changed(key, PcSettingValue::Flag(enabled));
     }
-    saved.map_err(|e| {
-        tracing::warn!(key_name, "not saved to config.json: {e:#}");
-        e.to_string()
-    })
 }
 
 #[cfg(windows)]

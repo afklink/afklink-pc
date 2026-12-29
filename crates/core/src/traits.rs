@@ -338,6 +338,12 @@ pub trait OwnWindows: Send + Sync {
     /// wait until a move of ours shows, as a press judged where the cursor is must.
     fn applies(&self) -> bool;
 
+    /// Whether the viewer is not the PC's owner, as the server says now: a language put on the owner's
+    /// Windows for a guest is counted apart. One who cannot be told is one.
+    fn is_guest(&self) -> bool {
+        true
+    }
+
     /// Whether `event` may land now; `windows` answers for this instant. False: it goes nowhere.
     /// Releases always may.
     ///
@@ -440,6 +446,10 @@ pub struct InputReach {
     /// The PC's layout following what the viewer types as keys: counts since the first of the live
     /// sessions began. `None`: nothing was typed as keys, or the injector does not follow.
     pub layout: Option<LayoutFollowCounts>,
+    /// The longest input waited in the injector's queue since the last session began, ms. `None`: none
+    /// did. Read at heartbeats, so a wait after a session's last one is not in its summary, nor is what
+    /// a full queue sent at once.
+    pub queue_max_ms: Option<u64>,
 }
 
 /// The most distinct keys one session may hold at once (KB-6). Ten fingers, and a driver that

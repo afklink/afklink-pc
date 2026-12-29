@@ -31,6 +31,21 @@ pub use error::SctpError;
 /// Configured by `RtcConfig::set_sctp_max_buffered_amount`.
 pub(crate) const DEFAULT_MAX_BUFFERED_AMOUNT: usize = 128 * 1024;
 
+/// AFKLink patch: the shortest retransmission timeout once a round trip is measured (3 s before that,
+/// sctp-proto's `rto_initial`), instead of sctp-proto's 1 s.
+///
+/// It must not fire before the acknowledgement of a path that has just become slow: 0.10.9 does not
+/// measure the round trip of messages it gave up on, so it would never learn it and would fire early
+/// for good.
+pub(crate) const RTO_MIN_MS: u64 = 4_000;
+
+/// AFKLink patch: the longest wait between two retransmission timeouts, instead of sctp-proto's 60 s.
+///
+/// While the peer is silent nothing new goes out between two timeouts once the congestion window is
+/// full, so a peer that is back may wait this long. Known limit: with a round trip above it every
+/// timeout comes before the acknowledgement, and new messages may not get through while that lasts.
+pub(crate) const RTO_MAX_MS: u64 = 6_000;
+
 /// Maximum message size we advertise in SDP (what we can receive)
 pub const LOCAL_MAX_MESSAGE_SIZE: u32 = 256 * 1024;
 
@@ -395,6 +410,9 @@ impl RtcSctp {
 
             config.transport = Arc::new(
                 TransportConfig::default()
+                    // AFKLink patch: see `RTO_MIN_MS` and `RTO_MAX_MS`.
+                    .with_rto_min_ms(RTO_MIN_MS)
+                    .with_rto_max_ms(RTO_MAX_MS)
                     .with_max_init_retransmits(None)
                     .with_max_data_retransmits(None)
                     .with_max_receive_message_size(LOCAL_MAX_MESSAGE_SIZE)

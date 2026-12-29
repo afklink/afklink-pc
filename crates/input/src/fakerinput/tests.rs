@@ -5,6 +5,8 @@ use super::*;
 use crate::wheel::WheelCarry;
 use std::collections::VecDeque;
 
+mod held_key;
+
 #[derive(Default)]
 struct FakeDriver {
     reports: Vec<Report>,
@@ -123,7 +125,7 @@ fn only_a_keyboard_report_says_whether_a_key_is_held() {
         assert_eq!(own_input(&wrap(&[2, media, 0, 0])), (Kind::Keys, None));
     }
     assert_eq!(own_input(&mouse(7, 1, 1, 1, 1)), (Kind::Mouse, None));
-    assert_eq!(own_input(&absolute_mouse(1, 1)), (Kind::Mouse, None));
+    assert_eq!(own_input(&absolute_mouse(0, 1, 1)), (Kind::Mouse, None));
 }
 
 #[test]
@@ -1008,7 +1010,7 @@ fn an_m_behind_a_waiting_tap_waits_its_turn() {
     h.run();
     assert_eq!(
         mouse_line(&h),
-        line(&[(16, "a"), (18, "b1"), (48, "b0"), (49, "a")])
+        line(&[(16, "a"), (18, "b1"), (48, "b0"), (48, "a")])
     );
     assert_eq!(h.cursor_at(), (300, 2000));
 }

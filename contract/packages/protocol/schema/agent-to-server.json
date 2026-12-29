@@ -890,6 +890,61 @@
                       "type": "integer",
                       "minimum": 0,
                       "maximum": 9007199254740991
+                    },
+                    "caps_set": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "num_set": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "lang_put": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "lang_put_guest": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "lang_put_synced": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "lang_not_put": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "lang_late": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "lang_left": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "lang_persons": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "lang_wrong": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "letters_move": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
                     }
                   },
                   "required": [
@@ -899,6 +954,11 @@
                     "not_switched",
                     "dropped"
                   ]
+                },
+                "input_queue_max_ms": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 2592000000
                 },
                 "capture_mode": {
                   "type": "string",
@@ -1144,6 +1204,39 @@
             },
             "pc_restarted": {
               "type": "boolean"
+            },
+            "settings_save": {
+              "type": "object",
+              "properties": {
+                "failed": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000
+                },
+                "recovered": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000
+                },
+                "left": {
+                  "type": "boolean"
+                },
+                "why": {
+                  "type": "string",
+                  "enum": [
+                    "no_space",
+                    "no_access",
+                    "held",
+                    "other"
+                  ]
+                }
+              },
+              "required": [
+                "failed",
+                "recovered",
+                "left",
+                "why"
+              ]
             }
           },
           "required": [

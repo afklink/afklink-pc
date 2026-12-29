@@ -31,7 +31,9 @@
 //! (`m`) goes as FakerInput's absolute report (report 4); since that and the buttons' report 3 are
 //! two collections with no promised order, a button change right after an absolute move waits (in
 //! the queue, never on the caller's thread) until `GetCursorPos` shows the move, at most
-//! [`ORDER_WAIT_MAX`]. A key or button released sooner than [`typing::TAP_MIN_HOLD`] after its press
+//! [`ORDER_WAIT_MAX`]. The left button goes in report 4 itself, which then names no place, where
+//! Windows would drop it in report 3: after typing keys on Windows 10 ([`drops_left_after_typing`]).
+//! A key or button released sooner than [`typing::TAP_MIN_HOLD`] after its press
 //! is released that long after it, so a polling game sees a tap. HID keys auto-repeat in Windows'
 //! own HID keyboard driver and end any emulated SendInput repeat (`super::repeat`). In game-only
 //! mode [`button_watch`] re-sends a release the game plainly missed.
@@ -39,19 +41,23 @@
 //! Input that waited is judged again as it goes: whatever is kept from a session's viewer when it
 //! comes (`afklink_core::own_windows`) must not land after the pointer moved or a window came
 //! forward. `HidRuntime::execute` asks once for every event, after its last wait; the typing before
-//! every step ([`super::landing`]).
+//! every step ([`super::landing`]). There too, last of all, a key-down is judged for the owner's
+//! hotkeys (`HidRuntime::judge_hotkey`).
 //!
 //! [`HidRuntime`] routes and keeps the held state, generic over [`Driver`] and [`Host`] with time
 //! passed in, so tests drive it with fakes on a virtual clock.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-#[cfg(windows)]
-use std::sync::{Arc, Condvar};
+#[cfg(any(windows, test))]
+use std::sync::Condvar;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use afklink_core::owner_hotkeys::function_key;
+#[cfg(windows)]
+use afklink_core::owner_hotkeys::HotkeyGuard;
+use afklink_core::owner_hotkeys::Verdict;
 use afklink_core::person_at_pc::Kind;
 use afklink_core::sync::lock;
 #[cfg(windows)]
@@ -85,12 +91,18 @@ use super::landing::{
 #[cfg(windows)]
 use super::reach::{Landing, LastRead, Press as FreshPress, ReachWatch};
 use super::wheel::{HID_PIXELS_PER_NOTCH, PIXELS_PER_NOTCH, STEPPED_CARRY_PAUSE};
-use super::{RelCarry, SendInputInjector};
+use super::{hotkey_mods, RelCarry, SendInputInjector};
 use button_watch::{ButtonProbe, ButtonWatch};
 #[cfg(windows)]
 use follow::Follow;
+use language::Asker;
+#[cfg(windows)]
+use language::Languages;
+use locks::LockKey;
 use mouse_kernel::{split_axes, MouseKernel};
 use typing::{Gate, Keyboard, PressHold, TextPath, Typist, MAX_QUEUED_CHARS, MAX_QUEUED_JOBS};
+#[cfg(any(windows, test))]
+use waiting::Waiting;
 
 // Did the game take each button change the driver wrote (game-only mode)? A release it plainly
 // missed goes once more.
@@ -114,8 +126,11 @@ mod layouts;
 // this module's device, router and report internals.
 #[cfg(all(test, windows))]
 mod click_probe;
-// The PC's layout follows the viewer's keys: the one decision.
+// The PC's layout, Caps Lock and Num Lock follow the viewer's keys: the one decision.
 mod follow;
+// The viewer's language on the PC for the connection.
+pub(crate) mod language;
+mod locks;
 mod mouse_kernel;
 #[cfg(all(test, windows))]
 mod mouse_probe;
@@ -125,6 +140,7 @@ mod monitor_live;
 #[cfg(windows)]
 pub(crate) mod platform;
 pub(crate) mod typing;
+mod waiting;
 
 type Report = [u8; 65];
 
@@ -137,9 +153,13 @@ trait Driver: Send {
     }
 }
 
-/// Whether a report moves the pointer: an absolute one, or a relative one with counts.
+/// Whether a report moves the pointer: an absolute one that names a place, or a relative one with counts.
 fn is_motion(report: &Report) -> bool {
-    report[2] == 4 || (report[2] == 3 && report[4..8] != [0; 4])
+    match report[2] {
+        3 => report[4..8] != [0; 4],
+        4 => report[4..8] != [0xff; 4],
+        _ => false,
+    }
 }
 
 fn wrap(payload: &[u8]) -> Report {
@@ -185,15 +205,45 @@ fn mouse(buttons: u8, x: i16, y: i16, wheel: i8, pan: i8) -> Report {
 
 /// FakerInput's absolute mouse report (`FakerInputAbsMouseReport`: id 4, buttons, X and Y as
 /// little-endian u16 over `LOGICAL 0..32767`, wheel — upstream `Device.c`, `fakerinputcommon.h`). A
-/// separate collection: to Windows a second mouse with its own buttons, so its buttons and wheel are
-/// always 0 here — the buttons stay on the relative report, held through an absolute move (the
-/// cursor-sync planner moves absolutely while one is held only to bring a cursor back from another
-/// monitor; an `m` during a drag is absolute too).
-fn absolute_mouse(x: u16, y: u16) -> Report {
+/// separate collection: to Windows a second mouse with its own buttons. The buttons stay on the relative
+/// report, held through an absolute move (the cursor-sync planner moves absolutely while one is held
+/// only to bring a cursor back from another monitor; an `m` during a drag is absolute too), but for a
+/// left Windows would drop there ([`drops_left_after_typing`]); the wheel is always 0.
+fn absolute_mouse(buttons: u8, x: u16, y: u16) -> Report {
     let [xl, xh] = x.to_le_bytes();
     let [yl, yh] = y.to_le_bytes();
-    wrap(&[4, 0, xl, xh, yl, yh, 0])
+    wrap(&[4, buttons, xl, xh, yl, yh, 0])
 }
+
+/// An absolute report with this for X and Y, past its logical range, names no place: Windows takes its
+/// buttons and leaves the cursor where it is (measured on Windows 10 and 11).
+const NOWHERE: u16 = 0xffff;
+
+/// The first build of Windows 11.
+const WINDOWS_11: u32 = 22_000;
+
+/// Whether this Windows drops a left press of the relative report while a typing key of the driver's is
+/// down, or was a moment ago: it never reaches Windows' raw input, let alone a program. In the absolute
+/// report it goes through; the right and the middle button go through in either. Measured: build 19044
+/// drops it, 26100 does not. One that cannot be read is taken not to.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn drops_left_after_typing(build: Option<u32>) -> bool {
+    build.is_some_and(|build| build < WINDOWS_11)
+}
+
+/// How long after the last typing key came up a left press may still be dropped: the last one seen was
+/// 743 ms after it, and this leaves a margin.
+const LEFT_DROPPED_WITHIN: Duration = Duration::from_millis(1000);
+
+/// Whether a key of the keyboard report counts as typing: letters, digits, punctuation, Space, Enter,
+/// Escape, Backspace, Tab, the keypad and the key beside the left Shift. Not Caps Lock, the function keys,
+/// the arrows and the keys around them.
+fn is_typing(usage: u8) -> bool {
+    matches!(usage, 0x04..=0x38 | 0x54..=0x64)
+}
+
+/// The left button's bit in either mouse report.
+const LEFT: u8 = 1;
 
 /// What FakerInput's absolute report carries to put the cursor on pixel `(px, py)` of the primary
 /// `width`×`height` monitor.
@@ -333,7 +383,113 @@ struct Held {
     // report clears uncertainty; never forget a failed key-up or replay relative motion.
     dirty_keyboard: bool,
     dirty_media: bool,
+    /// The relative report's buttons...
     dirty_mouse: bool,
+    /// ... and the absolute one's: two mice to Windows, each let go by its own neutral report alone.
+    dirty_absolute: bool,
+}
+
+/// The keyboard's modifiers (HID bits) as the device's reports alone have them, typed text's
+/// included.
+#[derive(Default)]
+struct DeviceModifiers {
+    /// Down, or maybe down: a refused report may have reached the device.
+    down: u8,
+    /// When a report last let each up.
+    let_up_at: [Option<Instant>; 8],
+}
+
+/// How long Windows may still be busy with the driver's reports, at worst: its keys go one by one
+/// through every program's keyboard hook, and a burst of them queues. A key by `SendInput` goes in ahead
+/// of that queue, so this long after a modifier came up it counts as down for one.
+const HID_OVERTAKEN: Duration = Duration::from_secs(1);
+
+impl DeviceModifiers {
+    fn reported(&mut self, modifiers: u8, taken: bool, now: Instant) {
+        let gone = self.down & !modifiers;
+        self.down = modifiers | if taken { 0 } else { self.down };
+        for (bit, at) in self.let_up_at.iter_mut().enumerate() {
+            if gone & (1 << bit) != 0 {
+                *at = Some(now);
+            }
+        }
+    }
+
+    /// Those let up less than `within` ago, and how long until that is past for the last.
+    fn let_up(&self, within: Duration, now: Instant) -> (u8, Duration) {
+        let mut let_up = (0, Duration::ZERO);
+        for (bit, at) in self.let_up_at.iter().enumerate() {
+            let left = at.map_or(Duration::ZERO, |at| {
+                within.saturating_sub(now.saturating_duration_since(at))
+            });
+            if !left.is_zero() {
+                let_up = (let_up.0 | (1 << bit), let_up.1.max(left));
+            }
+        }
+        let_up
+    }
+}
+
+/// The typing keys as the device's reports alone have them, typed text's included.
+#[derive(Default)]
+struct TypingKeys {
+    /// One is down, or maybe: a refused report may have reached the device.
+    down: bool,
+    /// When a report last let the last of them up.
+    let_up_at: Option<Instant>,
+}
+
+impl TypingKeys {
+    fn reported(&mut self, keys: &[u8], taken: bool, now: Instant) {
+        let down = keys.iter().any(|&usage| is_typing(usage));
+        if taken && self.down && !down {
+            self.let_up_at = Some(now);
+        }
+        self.down = down || self.down && !taken;
+    }
+
+    /// Down now, or let up less than [`LEFT_DROPPED_WITHIN`] ago.
+    fn lately(&self, now: Instant) -> bool {
+        self.down
+            || self
+                .let_up_at
+                .is_some_and(|at| now.saturating_duration_since(at) < LEFT_DROPPED_WITHIN)
+    }
+}
+
+/// The two reports a mouse button can go in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseReport {
+    Relative,
+    Absolute,
+}
+
+/// The left presses since the device opened, by the report they went in, how many presses and releases
+/// waited for a relative move to show, and how many moves waited behind a press or were dropped there.
+/// Counted, never said one by one: a line of a click in the absolute report would tell that a typing key
+/// was down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LeftPresses {
+    relative: u64,
+    absolute: u64,
+    waited: u64,
+    moves_waited: u64,
+    moves_dropped: u64,
+}
+
+impl LeftPresses {
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn say(self, why: &'static str) {
+        tracing::debug!(
+            why,
+            relative = self.relative,
+            absolute = self.absolute,
+            waited = self.waited,
+            moves_waited = self.moves_waited,
+            moves_dropped = self.moves_dropped,
+            "left button: presses by the mouse report they went in, since the device opened"
+        );
+    }
 }
 
 struct State<D> {
@@ -341,14 +497,28 @@ struct State<D> {
     /// Told of every motion report.
     motion: Motion,
     held: Held,
+    modifiers: DeviceModifiers,
     mouse: MouseKernel,
-    /// The buttons the device may have down, by its reports alone: `mouse` forgets those of a device
-    /// that stopped answering.
-    on_device: u8,
+    /// The buttons the device may have down by its relative and its absolute reports alone
+    /// ([`MouseReport`]): `mouse` forgets those of a device that stopped answering.
+    on_device: [u8; 2],
     /// When a report the driver took last let each button up.
     let_up_at: [Option<Instant>; 3],
     rel: RelCarry,
     failed: bool,
+    typing: TypingKeys,
+    /// This Windows drops the left button after typing keys ([`drops_left_after_typing`]).
+    left_dropped_after_typing: bool,
+    /// The last left press went in the absolute report, chosen then: while `mouse` holds the button,
+    /// that report has it.
+    left_on_absolute: bool,
+    /// Which mouse reports ([`MouseReport`]) have gone since the device opened, so that their buttons are
+    /// known ([`Self::open_mouse`]).
+    opened: [bool; 2],
+    /// When a left press last went in the absolute report, refused or not: a relative move right behind
+    /// it could overtake it.
+    absolute_pressed_at: Option<Instant>,
+    lefts: LeftPresses,
 }
 
 /// What one HID wheel message did, for the per-second line.
@@ -408,17 +578,33 @@ impl<D: Driver> State<D> {
             driver,
             motion: Motion::default(),
             held: Held::default(),
+            modifiers: DeviceModifiers::default(),
             mouse: MouseKernel::default(),
-            on_device: 0,
+            on_device: [0; 2],
             let_up_at: [None; 3],
             rel: RelCarry::default(),
             failed: false,
+            typing: TypingKeys::default(),
+            left_dropped_after_typing: false,
+            left_on_absolute: false,
+            opened: [false; 2],
+            absolute_pressed_at: None,
+            lefts: LeftPresses::default(),
         }
     }
 
     fn write(&mut self, report: &Report) -> Result<()> {
+        if matches!(report[2], 3 | 4) {
+            self.open_mouse()?;
+        }
         if !is_motion(report) {
-            return Self::write_driver(&mut self.driver, &mut self.failed, report);
+            let sent = Self::write_driver(&mut self.driver, &mut self.failed, report);
+            if report[2] == 1 {
+                let now = self.driver.now();
+                self.modifiers.reported(report[3], sent.is_ok(), now);
+                self.typing.reported(&report[5..11], sent.is_ok(), now);
+            }
+            return sent;
         }
         let Self {
             driver,
@@ -469,7 +655,8 @@ impl<D: Driver> State<D> {
     fn release(&mut self) -> Result<()> {
         let keyboard_held =
             self.held.dirty_keyboard || self.held.modifiers != 0 || !self.held.keys.is_empty();
-        if keyboard_held || self.held.dirty_media || self.held.dirty_mouse {
+        let mouse_held = self.held.dirty_mouse || self.held.dirty_absolute;
+        if keyboard_held || self.held.dirty_media || mouse_held {
             // not-a-key-name: a count of held keys
             tracing::debug!(
                 keys = self.held.keys.len(),
@@ -504,9 +691,14 @@ impl<D: Driver> State<D> {
                 Err(error) => last_error = Some(error),
             }
         }
-        if self.held.dirty_mouse {
-            if let Err(error) = self.set_mouse_buttons(0) {
-                last_error = Some(error);
+        for (by, dirty) in [
+            (MouseReport::Relative, self.held.dirty_mouse),
+            (MouseReport::Absolute, self.held.dirty_absolute),
+        ] {
+            if dirty {
+                if let Err(error) = self.set_buttons(by, 0) {
+                    last_error = Some(error);
+                }
             }
         }
         if let Some(error) = last_error {
@@ -575,35 +767,106 @@ impl<D: Driver> State<D> {
         Ok(())
     }
 
+    /// Before the first mouse report of an open device, where the left may go in the absolute report: one
+    /// neutral report of each kind. An earlier run may have left its left down in either, and only that one
+    /// lets it up. Refused, nothing goes behind it, and the recovery asks the device again.
+    fn open_mouse(&mut self) -> Result<()> {
+        if !self.opening_owed() {
+            return Ok(());
+        }
+        for by in [MouseReport::Relative, MouseReport::Absolute] {
+            if !self.opened[by as usize] {
+                self.set_buttons(by, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn opening_owed(&self) -> bool {
+        self.left_dropped_after_typing && self.opened != [true; 2]
+    }
+
     fn button(&mut self, button: u8, down: bool) -> Result<()> {
         let Some(buttons) = self.mouse.button_mask(button, down) else {
             bail!("unsupported mouse button {button}");
         };
+        self.open_mouse()?;
         let changed = buttons != self.mouse.buttons();
-        if let Err(error) = self.set_mouse_buttons(buttons) {
+        let left = button_bit(button) == Some(LEFT);
+        let fresh_left = left && down && changed;
+        if fresh_left {
+            self.left_on_absolute = self.left_would_be_dropped();
+        }
+        let written = if left && self.left_on_absolute {
+            self.set_buttons(MouseReport::Absolute, buttons & LEFT)
+        } else {
+            self.set_buttons(MouseReport::Relative, buttons & !self.on_absolute())
+        };
+        if fresh_left && self.left_on_absolute {
+            self.absolute_pressed_at = Some(self.driver.now());
+        }
+        if let Err(error) = written {
             if down {
                 // It may be down all the same: held, until the neutral report lets it up.
                 self.mouse.confirm_buttons(buttons);
             }
             return Err(error);
         }
+        if fresh_left {
+            let count = if self.left_on_absolute {
+                &mut self.lefts.absolute
+            } else {
+                &mut self.lefts.relative
+            };
+            *count += 1;
+        }
         super::note_button(button, down, changed, "fakerinput");
         Ok(())
     }
 
-    fn set_mouse_buttons(&mut self, buttons: u8) -> Result<()> {
-        self.held.dirty_mouse = true;
-        let before = self.on_device;
-        self.on_device |= buttons;
-        self.mouse.write_buttons(buttons, |buttons| {
-            Self::write_driver(
-                &mut self.driver,
-                &mut self.failed,
-                &mouse(buttons, 0, 0, 0, 0),
-            )
+    /// Whether a left press now would be dropped in the relative report ([`drops_left_after_typing`]).
+    fn left_would_be_dropped(&self) -> bool {
+        self.left_dropped_after_typing && self.typing.lately(self.driver.now())
+    }
+
+    /// The buttons held in the absolute report, and those in the relative one: each has its own and
+    /// never the other's.
+    fn on_absolute(&self) -> u8 {
+        if self.left_on_absolute {
+            self.mouse.buttons() & LEFT
+        } else {
+            0
+        }
+    }
+
+    fn on_relative(&self) -> u8 {
+        self.mouse.buttons() & !self.on_absolute()
+    }
+
+    /// `buttons` are what the report `by` holds from now on; what the other holds stays.
+    fn set_buttons(&mut self, by: MouseReport, buttons: u8) -> Result<()> {
+        let (report, others, dirty) = match by {
+            MouseReport::Relative => (
+                mouse(buttons, 0, 0, 0, 0),
+                self.on_absolute(),
+                &mut self.held.dirty_mouse,
+            ),
+            MouseReport::Absolute => (
+                absolute_mouse(buttons, NOWHERE, NOWHERE),
+                self.on_relative(),
+                &mut self.held.dirty_absolute,
+            ),
+        };
+        *dirty = true;
+        let on_device = &mut self.on_device[by as usize];
+        let before = *on_device;
+        *on_device |= buttons;
+        self.mouse.write_buttons(others | buttons, |_| {
+            Self::write_driver(&mut self.driver, &mut self.failed, &report)
         })?;
-        self.held.dirty_mouse = buttons != 0;
-        self.on_device = buttons;
+        *dirty = buttons != 0;
+        *on_device = buttons;
+        self.opened[by as usize] = true;
         let now = self.driver.now();
         for (b, at) in (0..).zip(&mut self.let_up_at) {
             if button_bit(b).is_some_and(|bit| before & !buttons & bit != 0) {
@@ -622,7 +885,7 @@ impl<D: Driver> State<D> {
     fn movement(&mut self, x: i32, y: i32) -> Result<()> {
         for (dx, dy) in split_axes(x, y, 32767) {
             // A failed move never gets replayed: the driver may already have delivered it.
-            self.write(&mouse(self.mouse.buttons(), dx as i16, dy as i16, 0, 0))?;
+            self.write(&mouse(self.on_relative(), dx as i16, dy as i16, 0, 0))?;
         }
         Ok(())
     }
@@ -662,7 +925,7 @@ impl<D: Driver> State<D> {
             tracing::trace!(wheel = w, pan = p, "HID wheel report");
             // Held buttons ride along — a zero there would release them. A failed report is not
             // replayed: the driver may already have delivered it.
-            self.write(&mouse(self.mouse.buttons(), 0, 0, w as i8, p as i8))?;
+            self.write(&mouse(self.on_relative(), 0, 0, w as i8, p as i8))?;
         }
         Ok(())
     }
@@ -684,13 +947,13 @@ impl<D: Driver> State<D> {
     }
 
     /// Put the cursor on a pixel with the absolute report (the cursor-sync planner's point mode).
-    /// It holds nothing, so there is nothing to release; a failed write marks the device for neutral
-    /// cleanup like any other.
+    /// It holds nothing but a left that is on it already, so there is nothing more to release; a failed
+    /// write marks the device for neutral cleanup like any other.
     fn absolute(&mut self, px: i32, py: i32, width: i32, height: i32) -> Result<()> {
         ensure!(width > 0 && height > 0, "primary screen size unavailable");
         let (x, y) = absolute_wire(px, py, width, height);
         tracing::trace!(px, py, x, y, "HID absolute report");
-        self.write(&absolute_mouse(x, y))
+        self.write(&absolute_mouse(self.on_absolute(), x, y))
     }
 
     /// The viewer's `m` on HID: the same absolute report as [`Self::absolute`]. It holds nothing
@@ -701,9 +964,11 @@ impl<D: Driver> State<D> {
     /// cursor it is. The failed position is not replayed: the next `m` replaces it.
     fn position(&mut self, px: i32, py: i32, width: i32, height: i32) -> Result<()> {
         ensure!(width > 0 && height > 0, "primary screen size unavailable");
+        // First: its neutral would take the mark below away.
+        self.open_mouse()?;
         self.held.dirty_mouse = true;
         self.absolute(px, py, width, height)?;
-        self.held.dirty_mouse = self.mouse.buttons() != 0;
+        self.held.dirty_mouse = self.on_relative() != 0;
         Ok(())
     }
 }
@@ -982,6 +1247,34 @@ const ORDER_WAIT_MAX: Duration = HID_SETTLES;
 
 /// Why an activation click does not go through the driver: the caller then clicks by `SendInput`.
 const DEVICE_UNUSABLE: &str = "the device is unusable";
+
+/// How long the window in front may take to go back from the connection's language, and how long the
+/// next connection waits for the driver meanwhile.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WAY_BACK_LIMIT: Duration = Duration::from_millis(800);
+#[cfg(windows)]
+const DRIVER_BACK_WITHIN: Duration = Duration::from_secs(1);
+
+/// A window on its way back from the connection's language ([`HidRuntime::go_way_back`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+struct GoingBack {
+    way: follow::WayBack,
+    started: Option<Instant>,
+    /// The hotkey is being pressed.
+    pressing: bool,
+}
+
+impl GoingBack {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn new(way: follow::WayBack) -> Self {
+        Self {
+            way,
+            started: None,
+            pressing: false,
+        }
+    }
+}
+
 /// Why an activation click is not made: the session's viewer may not click there.
 fn no_click(kept: Kept) -> String {
     match kept {
@@ -1087,6 +1380,8 @@ pub(crate) trait SendInputPath {
     fn other_key_pressed(&self, modifier: bool, was_held: bool);
     /// The modifiers this path holds down, as HID modifier bits.
     fn held_modifiers(&self) -> u8;
+    /// The scan codes of the typing keys and the keypad's digits this path holds down.
+    fn held_scans(&self) -> Vec<u16>;
     /// One `r` on the HID path: what the cursor-sync planner — one for both paths, kept with the
     /// SendInput ledger — says to send. `hid_held`: a mouse button is held on HID (the planner adds
     /// this path's own).
@@ -1152,6 +1447,10 @@ impl SendInputPath for SendInputInjector {
 
     fn held_modifiers(&self) -> u8 {
         self.held_modifier_bits()
+    }
+
+    fn held_scans(&self) -> Vec<u16> {
+        self.held_typing_scans()
     }
 
     fn plan_rel(&self, event: RelEvent, hid_held: bool, now: Instant) -> Plan {
@@ -1234,6 +1533,12 @@ enum Press {
     Button(u8),
 }
 
+/// How long the worker sends a burst under the router's lock before it lets others in…
+const STEP_MOST: Duration = Duration::from_millis(5);
+/// …and for how long the lock is free then.
+#[cfg(any(windows, test))]
+const STEP_PAUSE: Duration = Duration::from_millis(1);
+
 /// One open FakerInput device plus the routing state for one session batch.
 ///
 /// Serialized HID writes and held state (`state`), the short-lived foreground decision
@@ -1259,6 +1564,9 @@ struct HidRuntime<D, H> {
     /// The last absolute report (an `m`, a point move), until the cursor is seen there: a button
     /// going down or up right after it waits for it (see `wait_for_position`).
     unseen: Option<Unseen>,
+    /// When the last exact move in relative reports went, unless the camera's came after it: a left
+    /// button in the absolute report waits it out (see `wait_for_relative`).
+    relative_at: Option<Instant>,
     /// The screen the viewer's picture is: the primary (`None`), or the session's active monitor
     /// when it is another one, set with every event ([`FakerInputInjector::inject_confined`]). The
     /// camera's counts are its size; `m` and point moves onto it go as relative placements.
@@ -1344,6 +1652,7 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             stepped_wheel_at: None,
             position_path: PathLog::new("position (m)"),
             unseen: None,
+            relative_at: None,
             monitor: None,
             order_wait_since: None,
             order_blind_said: false,
@@ -1813,7 +2122,17 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
         let Some(b) = bit_button(missed.bit) else {
             return;
         };
-        match self.may_resend(game, now) {
+        // What went in the absolute report was taken there, and so would be what goes there now: the press
+        // and the release would be a click nobody made.
+        let may = if missed.bit == LEFT
+            && (self.state.left_on_absolute || self.state.left_would_be_dropped())
+        {
+            // Said for every such press: the line must not tell that a typing key was down.
+            Err("this press is not one to send again")
+        } else {
+            self.may_resend(game, now)
+        };
+        match may {
             Ok(()) => {
                 self.watch.resend(missed, now);
                 self.typist.own = self.pressed_by.get(&b).cloned().unwrap_or_default();
@@ -1866,7 +2185,9 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
     /// typing holds a modifier down (a capital's Shift) waits for it to go up. Everything else is
     /// routed now.
     fn admit(&mut self, event: &InputMessage, now: Instant) -> Result<()> {
-        let busy = self.typist.has_work();
+        let busy = self.typist.has_work()
+            || self.typist.still_settling(event, now)
+                && (matches!(event, InputMessage::Text { .. }) || self.is_fresh_key(event));
         match event {
             InputMessage::Text {
                 text,
@@ -1968,12 +2289,16 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             if !self.flush_unpaced(now, "the typing queue is full") {
                 return Ok(());
             }
-            return self.execute(event, now);
+            // Nothing is queued now.
+            return self.admit(event, now);
         }
-        self.typist.push_event(event.clone(), now);
+        let said = self.typist.push_event(event.clone(), now);
         // A numbered move behind a click or a key is not on the cursor yet: the cursor report's
         // `ack` must not claim it until it goes (the planner hears of it then).
         if let InputMessage::Rel { s: Some(s), .. } = event {
+            if said {
+                tracing::trace!(s, "a numbered move waits in the queue");
+            }
             self.host.sendinput().rel_queued(*s, now);
         }
         Ok(())
@@ -1985,12 +2310,62 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
     fn execute(&mut self, event: &InputMessage, now: Instant) -> Result<()> {
         self.host.sendinput().note_input(now);
         self.recover();
-        if self.waits_for_layout(event, now)
-            || self.waits_for_cursor(event, now)?
+        if ends_a_line(event) {
+            lock(&self.typist.follow).clicked();
+        }
+        let fresh = self.is_fresh_key(event);
+        let press = if fresh {
+            self.before_press(event, now)
+        } else {
+            follow::Press::Go
+        };
+        let first = match press {
+            follow::Press::Go => None,
+            follow::Press::After(lock) => Some(lock),
+            follow::Press::Switch(switch) => {
+                let focus = self.host.keyboard().focus();
+                self.typist
+                    .wait_for_layout(event.clone(), switch, focus, now);
+                return Ok(());
+            }
+            follow::Press::Await(wanted) => {
+                // A key that will not land changes nothing on the PC.
+                if self.waits_to_settle(event, now) || !self.may_land(event) {
+                    return Ok(());
+                }
+                let asker = Asker::of(&self.typist.own);
+                if lock(&self.typist.follow).order(wanted, asker, now) {
+                    self.typist
+                        .wait_for_language(event.clone(), wanted.place, now);
+                    return Ok(());
+                }
+                None
+            }
+        };
+        if self.waits_for_cursor(event, now)?
             || self.waits_to_settle(event, now)
+            || self.waits_for_left(event, now)
         {
             return Ok(());
         }
+        if let InputMessage::Key { d: 1.., code, .. } = event {
+            match self.judge_hotkey(code, now) {
+                (Verdict::Goes, _) => {}
+                (Verdict::Settles, left) => {
+                    // Of a key of the viewer's keyboard no line marks the moment.
+                    if !typing::bare_key(event) {
+                        tracing::trace!(
+                            wait_us = left.as_micros(),
+                            "a key waits for a modifier just let up to show, for the owner's hotkeys"
+                        );
+                    }
+                    self.settle(event, left, now);
+                    return Ok(());
+                }
+                (Verdict::HeldBack, _) => return Ok(()),
+            }
+        }
+        self.open_mouse(event, now)?;
         if !self.may_land(event) {
             return Ok(());
         }
@@ -1998,8 +2373,140 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             HID_SETTLES,
             self,
             |rt| rt.host.now(),
-            |rt| rt.send(event, now),
+            |rt| {
+                // Booked before they go: the follow is looked at from another thread meanwhile.
+                if let Some(pressed) = first.filter(|&pressed| rt.can_press(pressed, now)) {
+                    lock(&rt.typist.follow).lock_sent(pressed, false, now);
+                    rt.press_lock(pressed, now).inspect_err(|_| {
+                        lock(&rt.typist.follow).lock_not_sent(pressed, false);
+                    })?;
+                }
+                let viewers = match event {
+                    InputMessage::Key { code, .. } => LockKey::of(code).filter(|_| fresh),
+                    _ => None,
+                };
+                if let Some(pressed) = viewers {
+                    lock(&rt.typist.follow).lock_sent(pressed, true, now);
+                }
+                let sent = rt.send(event, now);
+                if let (Some(pressed), Err(_)) = (viewers, &sent) {
+                    lock(&rt.typist.follow).lock_not_sent(pressed, true);
+                }
+                sent
+            },
         )
+    }
+
+    /// The device's opening neutral reports ([`State::open_mouse`]) before the first event that may go by
+    /// its mouse. Their writes take time, so they go before it is judged where it lands, not between that
+    /// and its own report. A release is of a press that went.
+    fn open_mouse(&mut self, event: &InputMessage, now: Instant) -> Result<()> {
+        let mouse = matches!(
+            event,
+            InputMessage::Down { .. }
+                | InputMessage::Move { .. }
+                | InputMessage::Rel { .. }
+                | InputMessage::Wheel { .. }
+        );
+        if !mouse
+            || !self.state.opening_owed()
+            || self.broken
+            || self.target(now) != Target::Allowed
+        {
+            return Ok(());
+        }
+        let opened = self.state.open_mouse();
+        // Those writes took time: another desktop may have the input by now.
+        self.target_cache = None;
+        opened
+    }
+
+    /// Whether a key-down of `code` may go now for the owner's hotkeys ([`HotkeyGuard::judge`]), and how
+    /// long a modifier just let up needs yet to show. The driver's reports stay in order: for a key that
+    /// goes by it only Windows' late state is waited for, not to lose the key. One by `SendInput`
+    /// overtakes them, by how much nothing tells: a modifier let up within [`HID_OVERTAKEN`] is down.
+    ///
+    /// [`HotkeyGuard::judge`]: afklink_core::owner_hotkeys::HotkeyGuard::judge
+    fn judge_hotkey(&mut self, code: &str, now: Instant) -> (Verdict, Duration) {
+        let hotkeys = self.typist.hotkeys.clone();
+        let Some(hotkeys) = hotkeys.filter(|hotkeys| hotkeys.binds_key(code)) else {
+            return (Verdict::Goes, Duration::ZERO);
+        };
+        // Asked first: a target found blocked lets everything up.
+        let overtakes = self.goes_by_sendinput(code, now);
+        let at = self.state.driver.now();
+        let device = &self.state.modifiers;
+        // What a dead device's last reports left stays in doubt for good: Windows' state has it.
+        let down = if self.broken { 0 } else { device.down };
+        let own = down | self.host.sendinput().held_modifiers();
+        if overtakes {
+            let (let_up, _) = device.let_up(HID_OVERTAKEN, at);
+            let verdict = hotkeys.judge(code, hotkey_mods(own | let_up), 0);
+            return (verdict, Duration::ZERO);
+        }
+        let (let_up, left) = device.let_up(HID_SETTLES, at);
+        let verdict = hotkeys.judge(code, hotkey_mods(own), hotkey_mods(let_up));
+        (verdict, left)
+    }
+
+    /// Whether [`Self::send`] gives a key-down of `code` to `SendInput` now.
+    fn goes_by_sendinput(&mut self, code: &str, now: Instant) -> bool {
+        let mapped = key(code);
+        if self.broken {
+            return true;
+        }
+        if mapped.is_some_and(|k| self.state.holds_key(k)) {
+            return false;
+        }
+        self.host.sendinput().holds_key(code)
+            || self.target(now) != Target::Allowed
+            || match mapped {
+                Some(Key::Usage(usage)) => self.state.usage_overflows(usage),
+                Some(_) => false,
+                None => true,
+            }
+    }
+
+    /// Whether that lock's key may be pressed for the viewer: he does not hold it down already, and it
+    /// presses none of the owner's hotkeys.
+    fn can_press(&mut self, pressed: LockKey, now: Instant) -> bool {
+        !self.state.holds_key(pressed.key())
+            && !self.host.sendinput().holds_key(pressed.code())
+            && self.judge_hotkey(pressed.code(), now).0 == Verdict::Goes
+    }
+
+    /// Caps Lock or Num Lock down and up, by the path the key that goes next takes. Windows takes the
+    /// three in order: nothing waits.
+    fn press_lock(&mut self, pressed: LockKey, now: Instant) -> Result<()> {
+        if self.broken || self.target(now) != Target::Allowed || self.state.held.keys.len() >= 6 {
+            tap_lock(self.host.sendinput(), pressed)?;
+        } else {
+            self.host.sendinput().other_key_pressed(false, false);
+            self.state.key(pressed.key(), true)?;
+            self.state.key(pressed.key(), false)?;
+            if pressed == LockKey::Caps {
+                self.typist.memory.caps_pressed(now);
+            }
+        }
+        Ok(())
+    }
+
+    /// The last session ends, everything released: the locks the viewer's keys changed go back.
+    fn put_locks_back(&mut self, now: Instant) {
+        let kb = self.host.keyboard();
+        let back = lock(&self.typist.follow).locks_to_put_back(kb, now);
+        for pressed in back {
+            if self.judge_hotkey(pressed.code(), now).0 != Verdict::Goes {
+                tracing::debug!(
+                    "Caps Lock or Num Lock not put back: it would press an owner's hotkey"
+                );
+                continue;
+            }
+            if let Err(error) = self.press_lock(pressed, now) {
+                tracing::debug!(%error, "putting Caps Lock or Num Lock back failed");
+                self.recover();
+            }
+        }
     }
 
     /// What was let go of the queue and may land, by the path it takes.
@@ -2093,8 +2600,9 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                         self.pressed_by.insert(*b, self.typist.own.clone());
                         self.hid_button(*b, true, now)?;
                         // A new press: its release waits out the minimum hold.
+                        let down = self.host.now().max(now);
                         self.pressed_at
-                            .insert(Press::Button(*b), PressHold::new(now));
+                            .insert(Press::Button(*b), PressHold::new(down));
                         Ok(())
                     }
                     // `SendInput` would press where the cursor is now, short of the pixel the press
@@ -2144,7 +2652,8 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                                 .other_key_pressed(matches!(k, Key::Modifier(_)), false);
                             self.state.key(k, true)?;
                             // A new press: its release waits out the minimum hold.
-                            self.pressed_at.insert(Press::Key(k), PressHold::new(now));
+                            let down = self.host.now().max(now);
+                            self.pressed_at.insert(Press::Key(k), PressHold::new(down));
                             if k == CAPS_LOCK {
                                 // Typing reads Caps Lock as the focused window sees it, which may
                                 // not have read this press yet.
@@ -2227,7 +2736,9 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             OrderWait::Refuse => bail!(
                 "press refused: the cursor could not be placed on its pixel of the other monitor"
             ),
-            OrderWait::Go => Ok(false),
+            OrderWait::Go => Ok(*b == 0
+                && self.state.left_would_be_dropped()
+                && self.wait_for_relative(event, now)),
         }
     }
 
@@ -2237,24 +2748,35 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
     /// now, nor in a confirmed owner's session.
     fn waits_to_settle(&mut self, event: &InputMessage, now: Instant) -> bool {
         let Some(left) = settles_in(&self.typist.own, event, self.host.desk()) else {
-            self.typist.settled(now);
+            self.typist.settled();
             return false;
         };
+        self.settle(event, left, now);
+        true
+    }
+
+    /// `event` waits `left` at the head of the queue — or goes nowhere, when the queue is sent at once.
+    fn settle(&mut self, event: &InputMessage, left: Duration, now: Instant) {
         if self.defer_taps {
+            if self.is_fresh_key(event) {
+                lock(&self.typist.follow).judged_again();
+            }
             let at = self.host.now() + left;
             self.typist.wait_to_settle(event.clone(), at, now);
-            return true;
+            return;
         }
-        self.typist.settled(now);
-        if self.lines.admit(now, "input before the cursor settled") {
+        self.typist.settled();
+        if self
+            .lines
+            .admit(now, "input before what it follows settled")
+        {
             tracing::debug!(
-                "a press right behind a move dropped, the queue is sent at once: where it would \
-                 land is not known yet"
+                "a press right behind a move or a modifier dropped, the queue is sent at once: \
+                 what it would do is not known yet"
             );
         } else {
-            tracing::trace!("a press right behind a move dropped: the queue is sent at once");
+            tracing::trace!("a press dropped before it settled: the queue is sent at once");
         }
-        true
     }
 
     /// Whether a release of button `b` is one of no press ([`stray_up`]). Right behind the driver's own
@@ -2265,19 +2787,37 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
         !held && self.state.just_let_up(b, now) || stray_up(held, self.host.desk(), b)
     }
 
-    /// The window's layout follows a fresh key press ([`follow`]). True: the press waits at the head of
-    /// the queue for the language hotkey, and comes here again after it.
-    fn waits_for_layout(&mut self, event: &InputMessage, now: Instant) -> bool {
-        let InputMessage::Key { d: 1, code, .. } = event else {
-            return false;
+    /// A key press of a key neither path holds down.
+    fn is_fresh_key(&self, event: &InputMessage) -> bool {
+        matches!(event, InputMessage::Key { d: 1, code, .. }
+            if !key(code).is_some_and(|k| self.state.holds_key(k))
+                && !self.host.sendinput().holds_key(code))
+    }
+
+    /// The window's layout and the PC's locks follow a fresh key press ([`follow`]).
+    fn before_press(&mut self, event: &InputMessage, now: Instant) -> follow::Press {
+        let hotkey = self.hotkey(now);
+        let mut keys = self.host.sendinput().held_scans();
+        let on_hid = self.state.held.keys.iter();
+        keys.extend(on_hid.filter_map(|&usage| typing::usage_to_scan(usage)));
+        let around = follow::Around {
+            modifiers: self.state.held.modifiers | self.host.sendinput().held_modifiers(),
+            keys,
+            hotkey,
+            asker: if self.defer_taps {
+                Asker::of(&self.typist.own)
+            } else {
+                Asker::Nobody
+            },
         };
-        if key(code).is_some_and(|k| self.state.holds_key(k))
-            || self.host.sendinput().holds_key(code)
-        {
-            return false;
-        }
+        let kb = self.host.keyboard();
+        lock(&self.typist.follow).before_press(kb, event, &around, now)
+    }
+
+    /// Whether the language hotkey may be pressed now.
+    fn hotkey(&mut self, now: Instant) -> follow::Hotkey {
         // Not while the queue is sent at once: nothing may wait then.
-        let hotkey = if self.broken || !self.defer_taps || self.target(now) != Target::Allowed {
+        if self.broken || !self.defer_taps || self.target(now) != Target::Allowed {
             follow::Hotkey::NoDriver
         } else if !self.state.held.keys.is_empty()
             || self.state.held.media != 0
@@ -2287,17 +2827,70 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             follow::Hotkey::KeysHeld
         } else {
             follow::Hotkey::Ready
-        };
-        let modifiers = self.state.held.modifiers | self.host.sendinput().held_modifiers();
+        }
+    }
+
+    /// Whether a release goes ahead of the key that waits for its language ([`Typist::release_first`]).
+    fn release_first(&mut self) -> bool {
+        let (state, sendinput) = (&self.state, self.host.sendinput());
+        self.typist.release_first(
+            |code| key(code).is_some_and(|k| state.holds_key(k)) || sendinput.holds_key(code),
+            |b| state.holds_button(b) || sendinput.holds_button(b),
+        )
+    }
+
+    /// The key at the head waits for its language: when to look again, or `None` when the queue goes on.
+    fn await_language(&mut self, now: Instant) -> Option<Instant> {
+        let hotkey = self.hotkey(now);
         let kb = self.host.keyboard();
-        let press = lock(&self.typist.follow).before_press(kb, event, modifiers, hotkey, now);
-        match press {
-            follow::Press::Go => false,
-            follow::Press::Switch(switch) => {
-                self.typist.wait_for_layout(event.clone(), switch, now);
-                true
+        let arrival = lock(&self.typist.follow).arrival(kb, hotkey, now);
+        match arrival {
+            follow::Arrival::Wait(at) => return Some(at),
+            follow::Arrival::Go => {}
+            follow::Arrival::Switch(switch) => self.typist.switch_first(switch, now),
+        }
+        self.typist.awaiting = false;
+        None
+    }
+
+    /// The last session ended, everything let go and nobody else at the driver: one look at the window
+    /// on its way back from the connection's language, by the hotkey if it does not take the request.
+    /// How long to wait, the router's lock let go, before the next; `None`: it is over.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn go_way_back(&mut self, way: &mut GoingBack) -> Option<Duration> {
+        let now = self.host.now();
+        let started = *way.started.get_or_insert(now);
+        let to = way.way.switch.to;
+        let there = self.host.keyboard().focused_layout() == Some(to);
+        if way.way.asked && !way.pressing && !there && now < started + typing::SWITCH_CONFIRM {
+            return Some(typing::SWITCH_POLL);
+        }
+        if !there && !way.pressing {
+            way.pressing = true;
+            // A follow of its own: the session's may be another connection's by now.
+            self.typist.follow = Arc::default();
+            // Nor is it kept by the last session's guard, which refuses everything since its end. No
+            // viewer's input is here to go with it: all of it was dropped, and the next session's
+            // goes by a driver of its own.
+            self.typist.own = Own::default();
+            let switch = follow::LayoutSwitch {
+                by: Some(started + WAY_BACK_LIMIT),
+                ..way.way.switch
+            };
+            self.typist.switch_first(switch, now);
+        }
+        if way.pressing {
+            if let Some(at) = self.step(now) {
+                return Some(at.saturating_duration_since(now));
             }
         }
+        tracing::debug!(
+            back = self.host.keyboard().focused_layout() == Some(to),
+            asked = way.way.asked,
+            ms = now.saturating_duration_since(started).as_millis() as u64,
+            "the viewer's language: the window in front goes back from it"
+        );
+        None
     }
 
     /// An `m` on HID: FakerInput's absolute report onto the pixel the planner gives — the point
@@ -2401,7 +2994,8 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             self.unseen = Some(Unseen {
                 px,
                 py,
-                at: now,
+                // Once the write returned: it may have taken longer than the button waits.
+                at: self.host.now().max(now),
                 place: None,
             });
         } else {
@@ -2507,6 +3101,59 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
         );
         self.typist.wait_front(event.clone(), at, now);
         OrderWait::Queued
+    }
+
+    /// The same for the left button in the absolute report, going down or up right after an exact move
+    /// in relative ones: now those are the other mouse, and the button could overtake them. It waits
+    /// out the settling time after the last ([`HID_SETTLES`]) at the head of the queue (`true`); not
+    /// after a move of the camera's, which has no place to click at, nor while the queue is sent at once.
+    /// Nor does a press here that waits for the same move in either report ([`Self::waits_to_settle`]).
+    /// Counted for the device's account only ([`LeftPresses`]).
+    fn wait_for_relative(&mut self, event: &InputMessage, now: Instant) -> bool {
+        let settled = self.relative_at.map(|at| at + HID_SETTLES);
+        let Some(settled) = settled.filter(|&at| at > now && self.defer_taps) else {
+            return false;
+        };
+        if settles_in(&self.typist.own, event, self.host.desk()).is_some() {
+            return false;
+        }
+        self.state.lefts.waited += 1;
+        self.typist.wait_unsaid(event.clone(), settled, now);
+        true
+    }
+
+    /// The other way round, in a session something is kept from: a move right behind a left press in the
+    /// absolute report could overtake it, and the press would land where nobody judged it. The move waits
+    /// out the settling time after the press at the head of the queue (`true`), by whichever path it goes.
+    /// In a queue sent at once nothing may wait, and it goes nowhere; what presses right behind it was
+    /// meant for where it led, and is dropped as behind a move that went. Counted as
+    /// [`Self::wait_for_relative`] is.
+    fn waits_for_left(&mut self, event: &InputMessage, now: Instant) -> bool {
+        let (InputMessage::Move { .. } | InputMessage::Rel { .. }) = event else {
+            return false;
+        };
+        let Some(pressed) = self.state.absolute_pressed_at else {
+            return false;
+        };
+        let now = self.host.now().max(now);
+        let settled = pressed + HID_SETTLES;
+        if settled <= now || !self.typist.own.applies() {
+            return false;
+        }
+        if !self.defer_taps {
+            self.state.lefts.moves_dropped += 1;
+            self.state.motion.sent(now, HID_SETTLES);
+            return true;
+        }
+        self.state.lefts.moves_waited += 1;
+        // Not on the cursor yet, as a move that waits behind other input.
+        if let InputMessage::Rel { s: Some(s), .. } = event {
+            if self.typist.replaying.is_none() {
+                self.host.sendinput().rel_queued(*s, now);
+            }
+        }
+        self.typist.wait_unsaid(event.clone(), settled, now);
+        true
     }
 
     /// [`Self::wait_for_position`] after a HID placement on a monitor other than the primary: the
@@ -2701,6 +3348,7 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                     Some(m) => (m.width, m.height),
                     None => self.host.screen_size(),
                 };
+                self.relative_at = None;
                 self.state.relative(event.dx, event.dy, width, height)
             }
             // A point move onto another monitor: relative steps, closed on the cursor before a
@@ -2730,6 +3378,9 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             }
             Plan::Relative { cx, cy } => {
                 let result = self.state.movement(cx, cy);
+                if (cx, cy) != (0, 0) {
+                    self.relative_at = Some(self.host.now().max(now));
+                }
                 if result.is_err() {
                     self.host
                         .sendinput()
@@ -2773,6 +3424,12 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
         {
             return Ok(());
         }
+        if press == Press::Button(0)
+            && self.state.on_absolute() != 0
+            && self.wait_for_relative(event, now)
+        {
+            return Ok(());
+        }
         self.pressed_at.remove(&press);
         match press {
             Press::Key(k) => self.state.key(k, false),
@@ -2793,13 +3450,21 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
         }
     }
 
-    /// [`Self::step`]'s queue: everything due by `now`; when its next step is due, or `None` when it
-    /// is empty.
+    /// [`Self::step`]'s queue: everything due by `now`, or [`STEP_MOST`] of it; when its next step is due
+    /// (now, with more of it due), or `None` when it is empty.
     fn step_queue(&mut self, now: Instant) -> Option<Instant> {
+        let began = self.host.now().max(now);
         loop {
+            // Every write takes time: a burst's later holds and waits count from the clock as it is.
+            let now = self.host.now().max(now);
             // A write that failed on the event before ends the replay: a press must not go out without
             // the release behind it, and none may stay down after the last.
             self.recover();
+            // Between two events only: each goes whole, with what is noted of it. Not said: a line
+            // here would tell of keys that wait for a language, and the moment.
+            if now - began >= STEP_MOST && self.typist.has_work() {
+                return Some(now);
+            }
             // What waited for a window's layout is for that window alone: a password must not go on
             // in the one that took the front.
             if self.typist.has_work()
@@ -2809,6 +3474,26 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                     .is_some_and(|window| self.host.keyboard().top_level() != Some(window))
             {
                 self.drop_and_release("the window lost the front while keys waited for its layout");
+            }
+            if self.typist.has_work()
+                && self
+                    .typist
+                    .for_language
+                    .is_some_and(|place| !place.holds(self.host.keyboard()))
+            {
+                self.drop_and_release("another field has the focus while keys waited");
+            }
+            if self.typist.has_work()
+                && self.typist.for_language.is_some()
+                && !self.release_first()
+                && self.typist.awaiting
+            {
+                if !self.unattended_allowed(now) {
+                    continue;
+                }
+                if let Some(at) = self.await_language(now) {
+                    return Some(at);
+                }
             }
             match self.typist.next(now) {
                 typing::Next::Empty => {
@@ -2830,16 +3515,19 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                     }) = self.typist.pop()
                     {
                         self.typist.own = own;
-                        // A release deferred on its turn keeps this arrival, for the gap after it.
                         self.typist.replaying = Some(arrived);
-                        if let InputMessage::Key { code, .. } = &event {
-                            if Typist::language_chord(code, self.state.held.modifiers) {
-                                self.typist.chord_at = Some(now);
-                            }
-                        }
+                        let modifiers = self.state.held.modifiers;
+                        let fresh = self.is_fresh_key(&event);
+                        // Asked before it goes: a key kept back ends the burst.
+                        let typing = self.typist.typing();
                         let result = self.execute(&event, now);
-                        self.typist.replaying = None;
-                        self.typist.note_replayed(arrived, now);
+                        // One that went back to wait has taken it along.
+                        if self.typist.replaying.is_some() {
+                            // The write may have taken long.
+                            let sent = self.host.now().max(now);
+                            self.typist.gone(&event, fresh, modifiers, sent);
+                        }
+                        self.typist.note_lag(now, typing);
                         if let Err(error) = result {
                             note_rejected(&error);
                         }
@@ -2887,6 +3575,10 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             }
             return None;
         }
+        let connections = lock(&self.typist.follow).connection_layouts();
+        if !connections.is_empty() {
+            self.typist.memory.connections = connections;
+        }
         let Some(typing::Job::Text(job)) = self.typist.queue.front() else {
             return None;
         };
@@ -2928,6 +3620,7 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             host,
             memory: &mut typist.memory,
             gate,
+            hotkeys: typist.hotkeys.as_deref(),
             yield_modifiers,
         };
         match job.advance(now, &mut cx) {
@@ -2944,9 +3637,11 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                 if let Some(typing::Job::Text(job)) = self.typist.pop() {
                     if let Some((switch, taken)) = job.switch_outcome() {
                         let kb = self.host.keyboard();
-                        lock(&self.typist.follow).hotkey_tried(kb, switch, taken, now);
+                        let pressed = job.pressed();
+                        lock(&self.typist.follow).hotkey_tried(kb, switch, taken, pressed, now);
                     } else if job.len() > 0 {
-                        self.typist.finished(&job);
+                        let done = self.host.now().max(now);
+                        self.typist.finished(&job, done);
                     }
                 }
                 self.release_held_wheels(now);
@@ -2969,7 +3664,8 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
     /// the rest routed as usual, releases not deferred. For when the worker cannot run (its thread
     /// did not start) or the queue is full. False: what was left was dropped and everything released,
     /// and the event that found the queue full goes nowhere either: keys waited for a window's layout,
-    /// which may be in front no more, or a write failed.
+    /// which may be in front no more, what is left was typed for another window or field, or a write
+    /// failed.
     fn flush_unpaced(&mut self, now: Instant, why: &'static str) -> bool {
         if self.typist.following.is_some() {
             self.drop_and_release(why);
@@ -2987,7 +3683,7 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
         // up first), before whatever was queued after them.
         let mut wheels = std::mem::take(&mut self.typist.held_wheels);
         loop {
-            if self.flush_failed(&mut wheels) {
+            if self.flush_stopped(&mut wheels) {
                 return false;
             }
             let Some(job) = self.typist.pop() else {
@@ -3011,9 +3707,10 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                         host,
                         memory: &mut typist.memory,
                         gate,
+                        hotkeys: typist.hotkeys.as_deref(),
                         yield_modifiers: false,
                     });
-                    self.typist.finished(&job);
+                    self.typist.finished(&job, self.host.now().max(now));
                     if let Err(stop) = sent {
                         self.typist.held_wheels.append(&mut wheels);
                         self.drop_and_release(stop.reason());
@@ -3023,15 +3720,19 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
                 }
                 typing::Job::Event { event, own, .. } => {
                     self.typist.own = own;
+                    let modifiers = self.state.held.modifiers;
+                    let fresh = self.is_fresh_key(&event);
                     if let Err(error) = self.execute(&event, now) {
                         note_rejected(&error);
                     }
+                    let sent = self.host.now().max(now);
+                    self.typist.gone(&event, fresh, modifiers, sent);
                 }
             }
             self.send_wheels(&mut wheels, now);
         }
         self.send_wheels(&mut wheels, now);
-        if self.flush_failed(&mut wheels) {
+        if self.flush_stopped(&mut wheels) {
             return false;
         }
         self.defer_taps = true;
@@ -3040,16 +3741,29 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
         true
     }
 
-    /// A write failed while the queue is sent at once: nothing more of it goes, `wheels` included.
-    fn flush_failed(
+    /// Nothing more of a queue sent at once goes, `wheels` included: a write failed, the game's window
+    /// lost the front, or what is next was typed for a window or field that is not there yet.
+    fn flush_stopped(
         &mut self,
         wheels: &mut std::collections::VecDeque<(InputMessage, Own)>,
     ) -> bool {
-        if self.broken || !self.state.failed {
+        let now = self.host.now();
+        let mut pause = None;
+        let why = if !self.broken && self.state.failed {
+            "a driver write failed while the queue was sent at once"
+        } else if !self.game_in_front() {
+            "game-only mode: the game's window lost the front while the queue was sent at once"
+        } else if self.typist.leads_elsewhere(now) {
+            pause = Some(self.typist.pause());
+            "the queue is sent at once, and what is left was typed for another window or field"
+        } else {
             return false;
-        }
+        };
         self.typist.held_wheels.append(wheels);
-        self.drop_and_release("a driver write failed while the queue was sent at once");
+        self.drop_and_release(why);
+        if let Some(pause) = pause {
+            self.typist.pause_goes_on(pause);
+        }
         self.defer_taps = true;
         true
     }
@@ -3086,6 +3800,8 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
         (width, height): (i32, i32),
         now: Instant,
     ) -> Result<(), String> {
+        // A button a failed write may have left down in one mouse report must not be pressed in the other.
+        self.recover();
         if self.broken {
             return Err(DEVICE_UNUSABLE.to_owned());
         }
@@ -3146,6 +3862,12 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
     /// `ra`, `release_all`, the session's end: drop what is queued (counted) and release everything
     /// held on both paths.
     fn release_all(&mut self) {
+        self.release_device();
+        self.host.sendinput().release_all();
+    }
+
+    /// The same of what goes by the driver alone.
+    fn release_device(&mut self) {
         self.typist.drop_all("release_all");
         self.pressed_at.clear();
         self.forget_order_wait();
@@ -3158,7 +3880,6 @@ impl<D: Driver, H: Host> HidRuntime<D, H> {
             tracing::warn!(%error, "FakerInput release_all failed; retaining pending releases");
         }
         self.tell_buttons(buttons);
-        self.host.sendinput().release_all();
     }
 }
 
@@ -3252,7 +3973,7 @@ pub struct FakerInputInjector {
 impl FakerInputInjector {
     /// Open the device with a private SendInput fallback. Used by the manual acceptance test.
     pub fn connect() -> Result<Option<Self>> {
-        Self::connect_with(SendInputInjector::new(), Arc::default())
+        Self::connect_with(SendInputInjector::new(), Arc::default(), Arc::default())
     }
 
     /// Open the device, sharing `fallback` with the selector so the HID path and the SendInput path
@@ -3260,6 +3981,7 @@ impl FakerInputInjector {
     fn connect_with(
         fallback: SendInputInjector,
         follow: Arc<Mutex<Follow>>,
+        queue_lag: Arc<AtomicU64>,
     ) -> Result<Option<Self>> {
         Ok(platform::Device::open()?.map(|device| {
             let host = System {
@@ -3269,8 +3991,18 @@ impl FakerInputInjector {
             };
             let mut state = State::new(device);
             state.motion = fallback.motion();
+            let build = language::system::windows_build();
+            state.left_dropped_after_typing = drops_left_after_typing(build);
+            tracing::debug!(
+                ?build,
+                rule = state.left_dropped_after_typing,
+                "left button: whether this Windows drops it in the relative report after typing keys, \
+                 and it goes in the absolute one then"
+            );
             let mut rt = HidRuntime::new(state, host);
             rt.typist.follow = follow;
+            rt.typist.hotkeys = fallback.hotkeys();
+            rt.typist.lag_max_ms = queue_lag;
             Self {
                 shared: Arc::new(Shared {
                     rt: Mutex::new(rt),
@@ -3335,11 +4067,17 @@ impl FakerInputInjector {
 
 /// The typing worker: works the queue and the button watch's looks, sleeping until its next step is
 /// due, and exits when the queue is empty and nothing is watched. Its sleep releases the lock, so
-/// input keeps flowing between steps — a camera turn is never held up by more than one report.
+/// input keeps flowing between steps.
 #[cfg(windows)]
 fn type_queued(shared: &Shared) {
     let _exit = WorkerExit(shared);
-    let mut rt = lock(&shared.rt);
+    work_queue(&shared.rt, &shared.wake);
+}
+
+/// [`type_queued`]'s loop.
+#[cfg(any(windows, test))]
+fn work_queue<D: Driver, H: Host>(shared: &Mutex<HidRuntime<D, H>>, wake: &Condvar) {
+    let mut rt = lock(shared);
     let quiet = rt.typist.unsaid();
     loop {
         let Some(due) = rt.step(Instant::now()) else {
@@ -3352,10 +4090,16 @@ fn type_queued(shared: &Shared) {
         let now = Instant::now();
         if due > now {
             // Woken early by any change (a new event, a release): the next step looks again.
-            rt = match shared.wake.wait_timeout(rt, due - now) {
+            rt = match wake.wait_timeout(rt, due - now) {
                 Ok((guard, _)) => guard,
                 Err(poisoned) => poisoned.into_inner().0,
             };
+        } else {
+            // More is due. The mutex is not fair: taken again at once it would go past whoever waits
+            // for it (a release of everything), so it stays free while this thread sleeps.
+            drop(rt);
+            std::thread::sleep(STEP_PAUSE);
+            rt = lock(shared);
         }
     }
 }
@@ -3469,7 +4213,10 @@ impl InputInjector for FakerInputInjector {
 #[cfg(windows)]
 impl Drop for FakerInputInjector {
     fn drop(&mut self) {
-        self.release_all();
+        // Not what `SendInput` holds: its book is the whole program's, and a driver that closes late
+        // would let go of the keys of the session after. Who closes one releases that path himself.
+        lock(&self.shared.rt).release_device();
+        self.shared.wake.notify_all();
         // The worker exits as soon as it sees the empty queue; wait for it, so no thread — and no
         // reference to the device — outlives the injector.
         let handle = lock(&self.worker).take();
@@ -3479,8 +4226,10 @@ impl Drop for FakerInputInjector {
             }
         }
         // The device's open period was the session (or the batch of sessions): its button watch's
-        // account.
-        lock(&self.shared.rt).watch.account("the device closes");
+        // account, and the left button's.
+        let mut rt = lock(&self.shared.rt);
+        rt.watch.account("the device closes");
+        rt.state.lefts.say("the device closes");
     }
 }
 
@@ -3511,6 +4260,13 @@ pub struct SessionInputBackend {
     unmapped: Mutex<crate::line_gate::LineGate>,
     /// The PC's layout following the viewer's keys, on both paths. Locked last, after the router's.
     follow: Arc<Mutex<Follow>>,
+    /// What waits for the viewer's language with no driver open. Its locks: after `hid`, before `follow`.
+    waiting: Arc<Waiting>,
+    /// The viewer's language on the PC: a leaf, after `follow`.
+    languages: Arc<Languages>,
+    /// The longest input waited in the router's queue, ms, since the last session began
+    /// ([`InputReach::queue_max_ms`]); no lock.
+    queue_lag: Arc<AtomicU64>,
 }
 
 /// The driver can be installed here: the desktop app's embedded installer is the x64 build
@@ -3702,6 +4458,8 @@ const WHEEL_GAME_ONLY_NO_DRIVER: &str = "wheel not marked game, game-only mode, 
 #[cfg(windows)]
 impl SessionInputBackend {
     pub fn new() -> Self {
+        let languages = Arc::<Languages>::default();
+        let follow = Follow::default().with_languages(Arc::clone(&languages));
         Self {
             fallback: SendInputInjector::new(),
             hid: Mutex::new(HidSlot::default()),
@@ -3710,7 +4468,74 @@ impl SessionInputBackend {
             open_seen: LastRead::default(),
             layout_seen: LastRead::default(),
             unmapped: Mutex::new(crate::line_gate::LineGate::new()),
-            follow: Arc::default(),
+            follow: Arc::new(Mutex::new(follow)),
+            waiting: Arc::default(),
+            languages,
+            queue_lag: Arc::default(),
+        }
+    }
+
+    /// From now on nothing by either path presses the hotkeys in `guard`: kept with the `SendInput`
+    /// path, where the driver's takes them as it opens ([`FakerInputInjector::connect_with`]).
+    pub(crate) fn keep_hotkeys(&self, guard: Arc<HotkeyGuard>) {
+        self.fallback.keep_hotkeys(guard);
+    }
+
+    /// Open the device, with what this selector shares with it.
+    fn connect(&self) -> Result<Option<FakerInputInjector>> {
+        FakerInputInjector::connect_with(
+            self.fallback.clone(),
+            Arc::clone(&self.follow),
+            Arc::clone(&self.queue_lag),
+        )
+    }
+
+    /// From now on a language the PC lacks is put for the connection, and one left by an earlier run is
+    /// taken away: the one instance of the app calls it, once, past its lock.
+    pub(crate) fn keep_languages(&self) {
+        language::system::start(&self.languages);
+    }
+
+    /// The program leaves: the language goes, `limit` at most. The calling thread's windows keep
+    /// answering: taking a language away asks every window of the desktop.
+    pub(crate) fn leave_languages(&self, limit: Duration) {
+        language::system::leave(&self.languages, limit);
+    }
+
+    /// The slot, once the last connection's end has let the driver go: it may still be bringing its
+    /// window back. Waited for before the driver is opened or removed, with no lock held.
+    fn slot_past_farewells(&self, why: &'static str) -> std::sync::MutexGuard<'_, HidSlot> {
+        let (slot, back) = self.languages.past_farewells(&self.hid, DRIVER_BACK_WITHIN);
+        if !back {
+            tracing::debug!(
+                why,
+                waited_ms = DRIVER_BACK_WITHIN.as_millis() as u64,
+                "the viewer's language: the connection before is still being ended; the driver is not \
+                 waited for any longer"
+            );
+        }
+        slot
+    }
+
+    /// The thread that sends what waits, once something does.
+    fn start_waiting(&self) {
+        let (waiting, follow) = (Arc::clone(&self.waiting), Arc::clone(&self.follow));
+        let sendinput = self.fallback.clone();
+        let sent = std::thread::Builder::new()
+            .name("afklink-held-keys".into())
+            .spawn(move || {
+                let (kb, mut desk) = (&mut layouts::WinKeyboard, sendinput.desk());
+                loop {
+                    let now = Instant::now();
+                    let at = waiting::step(&waiting, &follow, kb, &sendinput, &mut desk, now);
+                    let Some(at) = at else { return };
+                    std::thread::sleep(at.saturating_duration_since(now));
+                }
+            });
+        if let Err(error) = sent {
+            tracing::warn!(%error, "the viewer's language: the thread of the keys that wait for it did not start; they are dropped");
+            self.waiting.abandon(&self.follow);
+            InputInjector::release_all(&self.fallback);
         }
     }
 
@@ -3777,6 +4602,7 @@ impl SessionInputBackend {
         if let Some(backend) = slot.backend.as_ref() {
             backend.release_all();
         }
+        self.waiting.drop_all(&self.follow);
         InputInjector::release_all(&self.fallback);
     }
 
@@ -3802,8 +4628,7 @@ impl SessionInputBackend {
         }
         let attempts = if patient { 10 } else { 1 };
         for attempt in 1..=attempts {
-            match FakerInputInjector::connect_with(self.fallback.clone(), Arc::clone(&self.follow))
-            {
+            match self.connect() {
                 Ok(Some(backend)) => {
                     let mut slot = lock(&self.hid);
                     if slot.sessions == 0 {
@@ -3818,6 +4643,7 @@ impl SessionInputBackend {
                     }
                     // Release everything held on SendInput before the switch, so a key pressed via
                     // SendInput is not later released through HID (see the module invariant).
+                    self.waiting.drop_all(&self.follow);
                     InputInjector::release_all(&self.fallback);
                     slot.backend = Some(backend);
                     self.open_seen.set(true);
@@ -3878,7 +4704,7 @@ impl SessionInputBackend {
     /// session count is untouched, so the next `end_session` still balances. Our open handle would
     /// otherwise make Windows ask for a reboot to remove the driver.
     pub fn release_device_for_maintenance(&self) {
-        let mut slot = lock(&self.hid);
+        let mut slot = self.slot_past_farewells("the driver's maintenance");
         slot.forget_notes();
         self.open_seen.set(false);
         match slot.backend.take() {
@@ -3966,17 +4792,29 @@ fn target_space(target: &MonitorTarget) -> Space {
     }
 }
 
-/// An event with no driver open, judged once more. Nothing is queued on this path, but the event may
-/// have waited for the slot's lock behind another session opening or closing the driver. One that
-/// presses at the cursor right behind a move first sleeps until that shows (`super::landing`: about 2 ms, on
-/// the injecting thread, without the slot's lock). One that may not land is dropped as the
-/// router drops it ([`HidRuntime::may_land`]).
-#[cfg_attr(not(windows), allow(dead_code))]
+/// [`land_without_driver`] with nothing before the event.
+#[cfg(test)]
 fn send_without_driver(
     sendinput: &dyn SendInputPath,
     desk: &mut dyn Desk,
     own: &Own,
     event: &InputMessage,
+) -> Result<()> {
+    land_without_driver(sendinput, desk, own, event, || sendinput.inject(event))
+}
+
+/// An event with no driver open, judged once more. Nothing is queued on this path, but the event may
+/// have waited for the slot's lock behind another session opening or closing the driver. One that
+/// presses at the cursor right behind a move first sleeps until that shows (`super::landing`: about 2 ms, on
+/// the injecting thread, without the slot's lock). One that may not land is dropped as the
+/// router drops it ([`HidRuntime::may_land`]). `send` sends it, and what goes with it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn land_without_driver(
+    sendinput: &dyn SendInputPath,
+    desk: &mut dyn Desk,
+    own: &Own,
+    event: &InputMessage,
+    send: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     if let InputMessage::Up { b } = event {
         if stray_up(sendinput.holds_button(*b), desk, *b) {
@@ -3995,13 +4833,141 @@ fn send_without_driver(
             SENDINPUT_SETTLES,
             desk,
             |desk| desk.now(),
-            |_| sendinput.inject(event),
+            |_| send(),
         );
     }
     if !positional(event) {
         sendinput.release_all();
     }
     Ok(())
+}
+
+/// [`land_without_driver`], a key press after what [`follow`] decides for it. The lock's key goes only
+/// with the key it is for, and only then is it booked. A key that needs a language put first waits in
+/// `waiting`.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn type_without_driver(
+    follow: &Mutex<follow::Follow>,
+    waiting: &Waiting,
+    kb: &mut dyn Keyboard,
+    sendinput: &dyn SendInputPath,
+    desk: &mut dyn Desk,
+    own: &Own,
+    event: &InputMessage,
+    now: Instant,
+) -> Result<()> {
+    if ends_a_line(event) {
+        lock(follow).clicked();
+    }
+    let by_viewer = match event {
+        InputMessage::Key { d: 1, code, .. } if !sendinput.holds_key(code) => LockKey::of(code),
+        _ => None,
+    };
+    let asker = Asker::of(own);
+    let first = match follow::without_driver(follow, kb, sendinput, event, asker, now) {
+        follow::Press::Await(wanted) => {
+            if let Some(left) = settles_in(own, event, desk) {
+                desk.pause(left);
+            }
+            // A key that will not land changes nothing on the PC.
+            let lands =
+                settles_in(own, event, desk).is_none() && may_land(own, event, desk, None).is_ok();
+            if lands && lock(follow).order(wanted, asker, now) {
+                waiting.wait(event, own, wanted.place);
+                return Ok(());
+            }
+            None
+        }
+        follow::Press::After(pressed) if !sendinput.holds_key(pressed.code()) => Some(pressed),
+        _ => None,
+    };
+    land_without_driver(sendinput, desk, own, event, || {
+        if let Some(pressed) = first {
+            lock(follow).lock_sent(pressed, false, now);
+            tap_lock(sendinput, pressed)
+                .inspect_err(|_| lock(follow).lock_not_sent(pressed, false))?;
+        }
+        if let Some(pressed) = by_viewer {
+            lock(follow).lock_sent(pressed, true, now);
+        }
+        let sent = sendinput.inject(event);
+        if let (Some(pressed), Err(_)) = (by_viewer, &sent) {
+            lock(follow).lock_not_sent(pressed, true);
+        }
+        sent
+    })
+}
+
+/// Caps Lock or Num Lock down and up by `SendInput`: up whatever came of down, or a refused press would
+/// stay booked as held.
+fn tap_lock(sendinput: &dyn SendInputPath, pressed: LockKey) -> Result<()> {
+    let [down, up] = [true, false].map(|down| sendinput.inject(&pressed.event(down)));
+    down.and(up)
+}
+
+/// The last session ends with no driver open, everything released: the locks the viewer's keys changed
+/// go back.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn put_locks_back_without_driver(
+    follow: &Mutex<follow::Follow>,
+    kb: &mut dyn Keyboard,
+    sendinput: &dyn SendInputPath,
+    now: Instant,
+) {
+    let back = lock(follow).locks_to_put_back(kb, now);
+    for event in back.iter().flat_map(|l| [l.event(true), l.event(false)]) {
+        if let Err(error) = sendinput.inject(&event) {
+            tracing::debug!(%error, "putting Caps Lock or Num Lock back failed");
+        }
+    }
+}
+
+/// The window in front goes back from the connection's language, [`WAY_BACK_LIMIT`] at most: looked at
+/// under the router's lock, waited for without it.
+#[cfg(windows)]
+fn bring_window_back(way: follow::WayBack, rt: Option<&Mutex<Runtime>>, pause: fn(Duration)) {
+    if let Some(rt) = rt {
+        let mut going = GoingBack::new(way);
+        loop {
+            let wait = lock(rt).go_way_back(&mut going);
+            let Some(wait) = wait else { return };
+            pause(wait);
+        }
+    }
+    let has = || layouts::WinKeyboard.focused_layout() == Some(way.switch.to);
+    let back = wait_for_layout(has, Instant::now, pause);
+    tracing::debug!(
+        back,
+        "the viewer's language: the window in front goes back from it"
+    );
+}
+
+/// Looks until the window has its layout, as long as one that takes the request needs.
+#[cfg(windows)]
+fn wait_for_layout(
+    mut has: impl FnMut() -> bool,
+    mut now: impl FnMut() -> Instant,
+    mut pause: impl FnMut(Duration),
+) -> bool {
+    let until = now() + typing::SWITCH_CONFIRM;
+    loop {
+        if has() {
+            return true;
+        }
+        if now() >= until {
+            return false;
+        }
+        pause(typing::SWITCH_POLL);
+    }
+}
+
+/// Whether what is typed after `event` may be another line ([`follow::Follow::clicked`]).
+fn ends_a_line(event: &InputMessage) -> bool {
+    matches!(
+        event,
+        InputMessage::Down { .. } | InputMessage::Combo { .. }
+    )
 }
 
 /// Whether a release of button `b` is one of no press: neither book has it (`held`), nor Windows. It
@@ -4267,6 +5233,9 @@ impl InputInjector for SessionInputBackend {
                     }
                 }
                 drop(slot);
+                if self.waiting.takes(&self.follow, event, &own) {
+                    return Ok(());
+                }
                 if let Some(press) = press {
                     // The text's and the wheel's decision ([`Reach`]), for a click and a key as well:
                     // into a window that runs elevated while the agent does not, `SendInput` is
@@ -4280,14 +5249,20 @@ impl InputInjector for SessionInputBackend {
                         now,
                     );
                 }
-                follow::without_driver(
+                let sent = type_without_driver(
                     &self.follow,
+                    &self.waiting,
                     &mut layouts::WinKeyboard,
                     &self.fallback,
+                    &mut self.fallback.desk(),
+                    &own,
                     event,
                     now,
                 );
-                send_without_driver(&self.fallback, &mut self.fallback.desk(), &own, event)
+                if self.waiting.start() {
+                    self.start_waiting();
+                }
+                sent
             }
         }
     }
@@ -4300,6 +5275,7 @@ impl InputInjector for SessionInputBackend {
         // Nothing is down through us any more: a combination is judged afresh.
         lock(&self.guard).released();
         drop(slot);
+        self.waiting.drop_all(&self.follow);
         InputInjector::release_all(&self.fallback);
     }
 
@@ -4397,13 +5373,15 @@ impl InputInjector for SessionInputBackend {
             .read("layout follow", &self.follow, Follow::counts);
         InputReach {
             layout,
+            queue_max_ms: Some(self.queue_lag.load(Ordering::Relaxed)).filter(|ms| *ms > 0),
             ..lock(&self.reach).snapshot(driver, now)
         }
     }
 
     fn begin_session(&self) {
-        let mut slot = lock(&self.hid);
+        let mut slot = self.slot_past_farewells("a session begins");
         slot.sessions += 1;
+        self.queue_lag.store(0, Ordering::Relaxed);
         if slot.sessions > 1 {
             let backend = if slot.backend.is_some() {
                 "fakerinput"
@@ -4422,9 +5400,9 @@ impl InputInjector for SessionInputBackend {
         self.fallback.cursor_sync_begin();
         lock(&self.guard).reset("first session", Instant::now());
         lock(&self.reach).reset("first session", Instant::now());
-        lock(&self.follow).begin(&mut layouts::WinKeyboard);
+        lock(&self.follow).begin(&mut layouts::WinKeyboard, Instant::now());
         slot.forget_notes();
-        match FakerInputInjector::connect_with(self.fallback.clone(), Arc::clone(&self.follow)) {
+        match self.connect() {
             Ok(Some(backend)) => {
                 slot.backend = Some(backend);
                 self.open_seen.set(true);
@@ -4458,9 +5436,15 @@ impl InputInjector for SessionInputBackend {
             return;
         }
         slot.sessions -= 1;
+        // Since the device opened, which the sessions share.
+        let backend = slot.backend.as_ref();
+        let lefts = backend.map(|backend| lock(&backend.shared.rt).state.lefts);
+        let lefts = lefts.unwrap_or_default();
         if slot.sessions > 0 {
             tracing::debug!(
                 sessions = slot.sessions,
+                left_relative = lefts.relative,
+                left_absolute = lefts.absolute,
                 "input session ended; device stays open for the remaining sessions"
             );
             return;
@@ -4473,19 +5457,59 @@ impl InputInjector for SessionInputBackend {
         lock(&self.reach).reset("last session ended", Instant::now());
         slot.forget_notes();
         self.open_seen.set(false);
+        self.waiting.drop_all(&self.follow);
+        let mut driver = None;
         match slot.backend.take() {
             Some(backend) => {
                 // Final neutral release before the handle closes; dropping the backend closes it.
                 backend.release_all();
-                drop(backend);
+                lock(&backend.shared.rt).put_locks_back(Instant::now());
+                driver = Some(backend);
+            }
+            None => {
+                put_locks_back_without_driver(
+                    &self.follow,
+                    &mut layouts::WinKeyboard,
+                    &self.fallback,
+                    Instant::now(),
+                );
+                tracing::debug!(backend = "sendinput", "last input session ended");
+            }
+        }
+        let way_back = lock(&self.follow).end(&mut layouts::WinKeyboard, Instant::now());
+        // The window's way back is waited for, which is not done here under the slot's lock: the
+        // keeper's thread has the driver until then.
+        let keepers = self.languages.engaged() || way_back.is_some();
+        let languages = Arc::clone(&self.languages);
+        let farewell = move || {
+            if let Some(way) = way_back {
+                if languages.typed_into() {
+                    // That thread hung meanwhile: the hotkey would go among another viewer's keys.
+                    tracing::debug!(
+                        "the viewer's language: the window does not go back: another session is on"
+                    );
+                } else {
+                    let rt = driver.as_ref().map(|driver| &driver.shared.rt);
+                    bring_window_back(way, rt, language::system::pause);
+                }
+            }
+            if let Some(driver) = driver {
+                drop(driver);
                 tracing::info!(
                     backend = "fakerinput",
+                    left_relative = lefts.relative,
+                    left_absolute = lefts.absolute,
                     "input device closed: the last session ended"
                 );
             }
-            None => tracing::debug!(backend = "sendinput", "last input session ended"),
+        };
+        if keepers {
+            self.languages.end(Some(Box::new(farewell)));
+        } else {
+            // Nothing is waited for but the driver's own worker, as ever.
+            farewell();
+            self.languages.end(None);
         }
-        lock(&self.follow).end(&mut layouts::WinKeyboard, Instant::now());
     }
 
     /// Either path moves the real pointer by relative counts, which Windows accelerates alike.
@@ -4497,6 +5521,10 @@ impl InputInjector for SessionInputBackend {
 #[cfg(test)]
 mod game_tests;
 #[cfg(test)]
+mod hotkey_tests;
+#[cfg(test)]
 mod landing_tests;
+#[cfg(test)]
+mod queue_latency;
 #[cfg(test)]
 mod tests;

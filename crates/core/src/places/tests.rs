@@ -2775,9 +2775,51 @@ fn rule_7_front_is_the_owners_session_first() {
     joined(&access, "a-guest", &guest);
     joined_by_owner(&access, "b-owner", &owner);
     let window = |hwnd, pid| Some(HelperFront { hwnd, pid });
-    assert_eq!(access.helper_sessions().front, window(0x200, 12));
+    let seen = access.helper_sessions();
+    assert_eq!(seen.front, window(0x200, 12));
+    assert!(seen.front_is_game && !seen.elsewhere, "{seen:?}");
+    let first = seen.live_since.expect("two live");
     access.close("b-owner");
-    assert_eq!(access.helper_sessions().front, window(0x100, 11));
+    let seen = access.helper_sessions();
+    assert_eq!(
+        (seen.front, seen.live_since),
+        (window(0x100, 11), Some(first)),
+        "the guest's began first"
+    );
+}
+
+/// `elsewhere`: one session on a game slot does not hide another on a monitor, nor its own launch
+/// still queued after it went to one.
+#[test]
+fn a_session_off_the_game_slots_is_told_beside_the_one_on_them() {
+    let game_viewer = G::served(game(), vec![game_window(0x100, 11)]);
+    let desktop = game_viewer.beside(CaptureMode::Monitor);
+    assert_eq!(
+        game_viewer.cell.select(A1, 1, game_viewer.at(10)),
+        Selected::Answered
+    );
+    let access = helper();
+    joined(&access, "a-game", &game_viewer);
+    assert!(!access.helper_sessions().elsewhere);
+    joined_by_owner(&access, "b-desktop", &desktop);
+    let seen = access.helper_sessions();
+    assert!(seen.elsewhere && seen.front.is_some(), "{seen:?}");
+    access.close("a-game");
+
+    // The launch it asked for is still queued: the helper acts for it, and it is on the monitor.
+    assert_eq!(
+        desktop.cell.select(B1, 1, desktop.at(10)),
+        Selected::Accepted
+    );
+    desktop.carry_out(20);
+    assert_eq!(
+        desktop.cell.select(PRIMARY, 2, desktop.at(40)),
+        Selected::Accepted
+    );
+    desktop.carry_out(50);
+    let seen = access.helper_sessions();
+    assert_eq!(seen.game_only, ["b-desktop"]);
+    assert!(seen.elsewhere && seen.front.is_none(), "{seen:?}");
 }
 
 /// A game session's first place is reached through a gated switch: input is discarded until the
@@ -4290,6 +4332,34 @@ fn a_still_of_a_closed_place_is_its_launchers_one_window() {
     assert_eq!(looks(vec![friends]), None);
     let both = vec![launcher_window(L_TITLE), game_window(0x100, 11)];
     assert_eq!(looks(both), window(0x100, 11));
+}
+
+/// The launcher's window is named to the helper, and is not told as the game's own; nor is the window
+/// a place keeps while the window list cannot be read, though the helper is told of it all the same.
+#[test]
+fn a_launchers_window_in_front_is_not_the_games_own() {
+    let g = G::served(game(), vec![]);
+    g.games(launcher_listed());
+    g.show_launcher(vec![launcher_window(L_TITLE)]);
+    assert_eq!(g.cell.select(A1, 1, g.at(10)), Selected::Answered);
+    let access = helper();
+    joined(&access, "s1", &g);
+    let seen = access.helper_sessions();
+    assert_eq!(seen.front.map(|f| f.pid), Some(L_PID));
+    assert!(!seen.front_is_game, "{seen:?}");
+    g.show_launcher(vec![launcher_window(L_TITLE), game_window(0x100, 11)]);
+    let seen = access.helper_sessions();
+    assert_eq!(seen.front.map(|f| f.pid), Some(11));
+    assert!(seen.front_is_game, "{seen:?}");
+    let read = std::mem::replace(&mut *lock(&g.windows), Err("no walk".into()));
+    for (windows, own) in [(Err("no walk".into()), false), (read, true)] {
+        *lock(&g.windows) = windows;
+        g.table
+            .refresh(launcher_listed, &mut ScriptedSource::new(g.windows.clone()));
+        let seen = access.helper_sessions();
+        assert_eq!(seen.front.map(|f| f.pid), Some(11));
+        assert_eq!(seen.front_is_game, own, "{seen:?}");
+    }
 }
 
 /// The launcher rule turned off, or another launcher picked, while the table still holds the old

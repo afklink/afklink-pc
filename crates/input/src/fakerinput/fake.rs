@@ -18,8 +18,9 @@ use anyhow::{bail, Result};
 
 use super::button_watch::ButtonProbe;
 use super::follow::{Follow, Person};
+use super::locks::LockKey;
 use super::typing::{
-    scan_to_usage, Hkl, KeyState, Keyboard, LanguageHotkey, Produced, LALT, LCTRL, LSHIFT, RALT,
+    usage_to_scan, Hkl, KeyState, Keyboard, LanguageHotkey, Produced, LALT, LCTRL, LSHIFT, RALT,
 };
 use super::{Driver, HidRuntime, Host, Report, SendInputPath, State, Target, TargetEval};
 use crate::cursor_sync::sim::SimCursor;
@@ -30,7 +31,7 @@ use crate::cursor_sync::{
 };
 use crate::game_guard::{GuardHost, GuiThread, WindowAt};
 use crate::keymap::{code_to_vk, vk_to_scan};
-use crate::landing::{Desk, Motion, SENDINPUT_SETTLES};
+use crate::landing::{Desk, Motion, HID_SETTLES, SENDINPUT_SETTLES};
 
 /// A game that hides the cursor while one of its buttons is held — Lineage 2 turning its camera with
 /// the right button — as the device's button reports tell it, [`Self::react`] later; and that does
@@ -218,6 +219,26 @@ impl FakeLayout {
         }
     }
 
+    /// One of Windows' own, by its table.
+    pub(crate) fn of_table(layout: &super::language::table::Layout, hkl: Hkl) -> Self {
+        let made = |scan, shift, caps| layout.makes(scan, shift, caps).map_or(O::N, O::C);
+        let keys = (0x02..=0x56).filter_map(|scan| {
+            Some(FakeKey {
+                scan,
+                vk: layout.vk(scan)?,
+                normal: made(scan, false, false),
+                shift: made(scan, true, false),
+                altgr: O::N,
+                caps: layout.makes(scan, false, true) != layout.makes(scan, false, false)
+                    || layout.makes(scan, true, true) != layout.makes(scan, true, false),
+            })
+        });
+        Self {
+            hkl,
+            keys: keys.collect(),
+        }
+    }
+
     /// Another letter on the key at `scan`.
     pub(crate) fn set_letter(&mut self, scan: u16, c: char) {
         let key = self.key_mut(scan);
@@ -348,11 +369,13 @@ pub(crate) fn us() -> FakeLayout {
     FakeLayout { hkl: US, keys: k }
 }
 
-/// A second layout of US English (as US-International is): '£' on AltGr+3, which US lacks.
+/// A second layout of US English (as US-International is): '£' on AltGr+3 and 'ö' on AltGr+P,
+/// which US lacks.
 pub(crate) fn us_intl() -> FakeLayout {
     let mut layout = us();
     layout.hkl = US_INTL;
     layout.key_mut(0x04).altgr = O::C('£');
+    layout.key_mut(0x19).altgr = O::C('ö');
     layout
 }
 
@@ -461,12 +484,25 @@ pub(crate) fn fr() -> FakeLayout {
     layout
 }
 
+/// What a test has happen in the middle of a burst.
+pub(crate) type Happens = Box<dyn FnOnce(&mut World) + Send>;
+
 pub(crate) struct World {
     pub(crate) t0: Instant,
     pub(crate) now: Instant,
     pub(crate) log: Vec<(Duration, Out)>,
+    /// How long a write to the device takes: the clock goes on by it.
+    pub(crate) write_takes: Duration,
+    /// On the real clock, for tests with threads.
+    pub(crate) real: bool,
+    /// What happens right after this many more keyboard reports.
+    pub(crate) then: Option<(usize, Happens)>,
+    /// The same of its mouse reports.
+    pub(crate) then_mouse: Option<(usize, Happens)>,
     /// The next writes fail when `true`.
     pub(crate) failures: VecDeque<bool>,
+    /// `SendInput` fails.
+    pub(crate) sendinput_fails: bool,
     pub(crate) target: Target,
     /// Modifiers SendInput holds (HID bits) and keys it holds (DOM codes).
     pub(crate) sendinput_mods: u8,
@@ -475,6 +511,8 @@ pub(crate) struct World {
     pub(crate) sendinput_down: std::collections::BTreeSet<String>,
     /// The mouse buttons SendInput holds.
     pub(crate) sendinput_buttons: std::collections::BTreeSet<u8>,
+    /// Where Tab leads the focus.
+    pub(crate) tab_to: Option<usize>,
     /// `other_key_pressed` calls that stopped the emulated repeat.
     pub(crate) repeat_stops: u32,
     /// Installed layouts, in Windows' order.
@@ -491,9 +529,24 @@ pub(crate) struct World {
     pub(crate) hotkey: LanguageHotkey,
     /// The hotkey, pressed alone, moves to the next installed layout.
     pub(crate) hotkey_works: bool,
+    /// The window shows the hotkey's move this long after.
+    pub(crate) hotkey_delay: Duration,
+    /// How long the window does not know of a layout just put: until then the hotkey goes past it.
+    /// `None`: for good.
+    pub(crate) learns_after: Option<Duration>,
+    /// Those put, and when it knows them.
+    pub(crate) learning: Vec<(Hkl, Option<Instant>)>,
     chord: bool,
     /// The focused window reads a Caps Lock press at once (else never, in these tests).
     pub(crate) caps_follows_key: bool,
+    pub(crate) num: bool,
+    /// How long a read of the locks does not show a press.
+    pub(crate) lock_lag: Duration,
+    /// The last press, and Caps Lock and Num Lock before it.
+    locks_before: Option<(Instant, bool, bool)>,
+    pub(crate) locks_unknown: bool,
+    /// The typing keys' virtual keys as they went down (`true`) and up through the driver.
+    pub(crate) vks: Vec<(u8, bool)>,
     /// At this look at the desktop, the input has gone to this desktop (a UAC prompt appearing
     /// between two looks).
     pub(crate) flip_at_look: Option<(usize, Target)>,
@@ -518,8 +571,33 @@ pub(crate) struct World {
     pub(crate) queued_moves: Vec<u32>,
     /// A game hiding the cursor for its camera button (the button watch's tests).
     pub(crate) game: Option<FakeGame>,
-    /// The buttons of the last relative-mouse report: what Windows' async key state says.
+    /// The buttons of the last relative-mouse report (report 3).
     pub(crate) device_buttons: u8,
+    /// Those of the last absolute one (report 4): another mouse to Windows, let up by its own reports
+    /// alone.
+    pub(crate) absolute_buttons: u8,
+    /// This Windows drops a left press that comes in report 3 while a typing key the driver holds is
+    /// down or was within [`DROPS_WITHIN`], as Windows 10 does.
+    pub(crate) drops_left: bool,
+    /// When a report last let the last typing key up.
+    typing_let_up_at: Option<Instant>,
+    /// The left press report 3 holds was dropped: it never shows, however long it is held, nor does its
+    /// release. How many were.
+    left_lost: bool,
+    pub(crate) lefts_dropped: u32,
+    /// The device's button changes Windows took: `(ms, report id, HID bit, down)`.
+    pub(crate) button_edges: Vec<(u64, u8, u8, bool)>,
+    /// Windows takes a relative move that comes within [`HID_SETTLES`] of a left press in report 4 before
+    /// that press, as nothing orders the two mice.
+    pub(crate) moves_overtake: bool,
+    /// When that press came, until another one does.
+    left_by_absolute_at: Option<Instant>,
+    /// How late Windows takes the reports of each mouse, 3 and 4: each keeps its own order, nothing
+    /// orders the two. Those on their way: when, and the report.
+    pub(crate) late: [Duration; 2],
+    on_the_way: VecDeque<(Instant, Report)>,
+    /// A report the device refuses reaches Windows all the same.
+    pub(crate) refused_lands: bool,
     /// Windows' own state of the mouse buttons (HID bits), whoever changed them; and `SendInput`'s
     /// ups lost on the way (an administrator's window, the secure desktop), its book none the wiser.
     pub(crate) windows_buttons: u8,
@@ -571,6 +649,32 @@ pub(crate) struct World {
 }
 
 impl World {
+    /// A lock's key went down: the state turns round, and reads show it `lock_lag` later.
+    fn press_lock(&mut self, lock: LockKey) {
+        if !self.caps_follows_key {
+            return;
+        }
+        self.locks_before = Some((self.now, self.caps, self.num));
+        let state = match lock {
+            LockKey::Caps => &mut self.caps,
+            LockKey::Num => &mut self.num,
+        };
+        *state = !*state;
+    }
+
+    /// A person at the PC presses it.
+    pub(crate) fn person_presses(&mut self, lock: LockKey) {
+        self.press_lock(lock);
+        self.locks_before = None;
+        self.person_absent = Duration::ZERO;
+    }
+
+    /// The keypad key of an HID usage or a code's digit: a digit, or `¤` for what moves the caret.
+    fn note_keypad(&mut self, digit: char) {
+        let c = if self.num { digit } else { '¤' };
+        self.typed.push((self.foreground, c));
+    }
+
     /// The window at a pixel.
     pub(crate) fn window_at(&self, (x, y): (i32, i32)) -> WindowAt {
         let there = |&(l, t, r, b): &(i32, i32, i32, i32)| x >= l && x < r && y >= t && y < b;
@@ -600,12 +704,166 @@ impl World {
         };
         cursor.sim.now = cursor.sim.now.max(now);
         let at = cursor.sim.position_after_sent();
+        self.land_at(what, at);
+    }
+
+    fn land_at(&mut self, what: &'static str, at: (i32, i32)) {
         let at = self.window_at(at);
         // A release is no press: the tests of who lost what do not count it.
         if what != "release" {
             self.landed.push((what, at.root_pid));
         }
         self.landed_on.push((what, at.root));
+    }
+
+    /// The device's buttons as Windows took them.
+    fn taken(&self) -> u8 {
+        self.device_buttons & !u8::from(self.left_lost) | self.absolute_buttons
+    }
+
+    /// The buttons of the last report the device took from us for its mouse `id`, there yet or not.
+    fn sent_buttons(&self, id: u8) -> u8 {
+        let last = self.on_the_way.iter().rev().find(|r| r.1[2] == id);
+        last.map_or(
+            if id == 4 {
+                self.absolute_buttons
+            } else {
+                self.device_buttons
+            },
+            |r| r.1[3],
+        )
+    }
+
+    /// The device took a mouse report: Windows takes it now, or [`Self::late`].
+    fn send_mouse(&mut self, report: &Report) {
+        let due = self.now + self.late[usize::from(report[2] == 4)];
+        let at = self.on_the_way.partition_point(|r| r.0 <= due);
+        self.on_the_way.insert(at, (due, *report));
+        assert_eq!(
+            self.sent_buttons(3) & self.sent_buttons(4),
+            0,
+            "a button is never down on both mice"
+        );
+        self.arrive(self.now);
+    }
+
+    /// The clock goes to `now`: what is due by then reaches Windows, each report at its own time.
+    fn arrive(&mut self, now: Instant) {
+        while let Some((due, report)) = self.on_the_way.pop_front_if(|r| r.0 <= now) {
+            self.now = due;
+            self.take_mouse(&report);
+        }
+        self.now = now;
+    }
+
+    /// A mouse report reaches Windows.
+    fn take_mouse(&mut self, report: &Report) {
+        self.take_buttons(report[2], report[3]);
+        if report[2] == 3 && report[8] != 0 {
+            self.land_at_cursor("wheel");
+        }
+        self.step_cursor(|sim| match report[2] {
+            // The simulated Windows shows it a moment later.
+            3 => sim.send_counts(
+                i32::from(i16::from_le_bytes([report[4], report[5]])),
+                i32::from(i16::from_le_bytes([report[6], report[7]])),
+            ),
+            4 if names_a_place(report) => sim.send_absolute_wire(
+                u16::from_le_bytes([report[4], report[5]]),
+                u16::from_le_bytes([report[6], report[7]]),
+            ),
+            _ => {}
+        });
+        if report[2] == 3 && report[4..8] != [0; 4] {
+            self.overtake();
+        }
+    }
+
+    /// A mouse report's buttons reach Windows.
+    fn take_buttons(&mut self, id: u8, buttons: u8) {
+        let now = self.now;
+        let all_before = self.taken();
+        let (before, after) = if id == 4 {
+            (
+                std::mem::replace(&mut self.absolute_buttons, buttons),
+                buttons,
+            )
+        } else {
+            let lost = u8::from(self.left_lost);
+            let was = std::mem::replace(&mut self.device_buttons, buttons);
+            if buttons & !was & 1 != 0 {
+                let typing = self.last_keys.iter().any(|&k| is_typing(k))
+                    || self
+                        .typing_let_up_at
+                        .is_some_and(|at| now.saturating_duration_since(at) < DROPS_WITHIN);
+                self.left_lost = self.drops_left && typing;
+                self.lefts_dropped += u32::from(self.left_lost);
+            } else if buttons & 1 == 0 {
+                self.left_lost = false;
+            }
+            (was & !lost, buttons & !u8::from(self.left_lost))
+        };
+        // A button `SendInput` has let up already: the device's neutral report is no second release.
+        let released = before & !after & self.buttons_in_the_end();
+        let delay = self.cursor.as_ref().map_or(Duration::ZERO, |c| c.sim.delay);
+        self.button_reports
+            .push((now + delay, before & !after, after));
+        let at = ms(now.saturating_duration_since(self.t0));
+        for bit in [1, 2, 4] {
+            if (before ^ after) & bit != 0 {
+                self.button_edges.push((at, id, bit, after & bit != 0));
+            }
+        }
+        let all_after = self.taken();
+        if let Some(game) = self.game.as_mut() {
+            game.report(all_before, all_after, now);
+        }
+        for _ in 0..released.count_ones() {
+            self.land_button("release", id);
+        }
+        if after & !before != 0 {
+            self.left_by_absolute_at = (id == 4).then_some(now);
+            if let Some(at) = self.land_button("press", id) {
+                self.press_positions.push(at);
+            }
+        }
+    }
+
+    /// A relative move went: a left press of report 4 just before it lands where the move takes the
+    /// cursor, when Windows takes the move first ([`Self::moves_overtake`]).
+    fn overtake(&mut self) {
+        let just = |at: Instant| self.now.saturating_duration_since(at) < HID_SETTLES;
+        if !self.moves_overtake || !self.left_by_absolute_at.is_some_and(just) {
+            return;
+        }
+        if let Some(n) = self.landed.iter().rposition(|l| l.0 == "press") {
+            self.landed.remove(n);
+        }
+        if let Some(n) = self.landed_on.iter().rposition(|l| l.0 == "press") {
+            self.landed_on.remove(n);
+        }
+        self.press_positions.pop();
+        if let Some(at) = self.land_button("press", 3) {
+            self.press_positions.push(at);
+        }
+    }
+
+    /// A button of report `id` lands where the cursor is: with every move sent before it when they are
+    /// one mouse's (or its report 3 waited for them), as the device applies its reports in order; one of
+    /// report 4 may overtake the relative moves, so those not shown yet do not count (nor may it be
+    /// overtaken itself, but for [`Self::overtake`]).
+    fn land_button(&mut self, what: &'static str, id: u8) -> Option<(i32, i32)> {
+        let now = self.now;
+        let cursor = self.cursor.as_mut()?;
+        cursor.sim.now = cursor.sim.now.max(now);
+        let at = if id == 4 {
+            cursor.sim.advance(Duration::ZERO);
+            cursor.sim.position()
+        } else {
+            cursor.sim.position_after_sent()
+        };
+        self.land_at(what, at);
+        Some(at)
     }
 
     /// The buttons down as Windows shows them at `at`.
@@ -631,9 +889,8 @@ impl World {
     /// A button's up by `SendInput`, if it gets through.
     fn sendinput_up(&mut self, b: u8) {
         if !self.sendinput_ups_lost {
-            // The device's too: its next neutral report is no second release here.
+            // Windows' state alone: either mouse of the device holds what its last report said.
             self.show_button(super::button_bit(b).unwrap(), 0);
-            self.device_buttons &= !super::button_bit(b).unwrap();
             self.land_at_cursor("release");
         }
     }
@@ -707,6 +964,14 @@ impl World {
         there.map(|l| l.0).collect()
     }
 
+    fn clock(&self) -> Instant {
+        if self.real {
+            Instant::now()
+        } else {
+            self.now
+        }
+    }
+
     fn record(&mut self, out: Out) {
         let at = self.now.saturating_duration_since(self.t0);
         self.log.push((at, out));
@@ -744,7 +1009,7 @@ impl World {
             let state = KeyState {
                 shift,
                 altgr: false,
-                caps: false,
+                caps: self.caps,
             };
             match l.produces(vk, scan, state) {
                 Produced::Char(unit) => char::from_u32(u32::from(unit)),
@@ -761,11 +1026,34 @@ impl World {
         let Some((mods, keys)) = keyboard(report) else {
             return;
         };
-        for usage in keys {
-            let scan = (0x02..=0x56).find(|&s| scan_to_usage(s) == Some(usage));
-            if let (false, Some(scan)) = (self.last_keys.contains(&usage), scan) {
-                self.note_typed(scan, mods & LSHIFT != 0);
+        for &usage in &keys {
+            if self.last_keys.contains(&usage) {
+                continue;
             }
+            if usage == 0x2B {
+                self.focus_window = self.tab_to.unwrap_or(self.focus_window);
+            } else if (0x59..=0x61).contains(&usage) {
+                self.note_keypad(char::from(b'1' + usage - 0x59));
+            } else if let Some(scan) = usage_to_scan(usage) {
+                self.note_typed(scan, mods & LSHIFT != 0);
+                self.note_vk(scan, true);
+            }
+        }
+        for usage in self.last_keys.clone() {
+            if let (false, Some(scan)) = (keys.contains(&usage), usage_to_scan(usage)) {
+                self.note_vk(scan, false);
+            }
+        }
+    }
+
+    /// The virtual key Windows makes of a typing key as the layout is now.
+    fn note_vk(&mut self, scan: u16, down: bool) {
+        let hkl = self.pending.map_or(self.focused, |(hkl, _)| hkl);
+        let key = self
+            .layout(hkl)
+            .and_then(|l| l.keys.iter().find(|k| k.scan == scan));
+        if let Some(vk) = key.map(|k| k.vk) {
+            self.vks.push((vk, down));
         }
     }
 
@@ -774,13 +1062,15 @@ impl World {
         self.typed.iter().map(|&(_, c)| c).collect()
     }
 
-    /// A Caps Lock key going down toggles the focused window's Caps Lock, if it reads it at once.
-    fn watch_caps(&mut self, report: &Report) {
+    /// A lock key going down toggles it, if the focused window reads it.
+    fn watch_locks(&mut self, report: &Report) {
         let Some((_, keys)) = keyboard(report) else {
             return;
         };
-        if self.caps_follows_key && keys.contains(&0x39) && !self.last_keys.contains(&0x39) {
-            self.caps = !self.caps;
+        for (usage, lock) in [(0x39, LockKey::Caps), (0x53, LockKey::Num)] {
+            if keys.contains(&usage) && !self.last_keys.contains(&usage) {
+                self.press_lock(lock);
+            }
         }
         self.last_keys = keys;
     }
@@ -809,12 +1099,17 @@ impl World {
         } else if self.chord && mods == 0 && keys.is_empty() {
             self.chord = false;
             if self.hotkey_works {
-                let at = self
-                    .layouts
-                    .iter()
-                    .position(|l| l.hkl == self.focused)
-                    .unwrap_or(0);
-                self.focused = self.layouts[(at + 1) % self.layouts.len()].hkl;
+                let unknown = |hkl| {
+                    let learnt = self.learning.iter().find(|(new, _)| *new == hkl);
+                    learnt.is_some_and(|&(_, at)| at.is_none_or(|at| self.now < at))
+                };
+                let round: Vec<Hkl> = self.layouts.iter().map(|l| l.hkl).collect();
+                let at = round.iter().position(|&hkl| hkl == self.focused);
+                let after = (1..=round.len()).map(|n| round[(at.unwrap_or(0) + n) % round.len()]);
+                if let Some(next) = after.into_iter().find(|&hkl| !unknown(hkl)) {
+                    self.pending = Some((next, self.now + self.hotkey_delay));
+                    self.settle();
+                }
             }
         }
     }
@@ -849,7 +1144,8 @@ impl World {
 
     /// Everything the device got, in order, as `(ms, what)`: `k` for a keyboard report with its
     /// keys, `b` for a button change, `r` for a move, `w` for a wheel turn with the modifiers of the
-    /// keyboard report before it, `a` for an absolute report (report 4).
+    /// keyboard report before it, `a` for an absolute report (report 4) with the buttons it holds, if
+    /// any, `B` for one that names no place, with its buttons.
     pub(crate) fn device_timeline(&self) -> Vec<(u64, String)> {
         let mut mods = 0u8;
         let mut buttons = 0u8;
@@ -859,8 +1155,15 @@ impl World {
             if let Some((m, keys)) = keyboard(r) {
                 mods = m;
                 out.push((ms(*at), format!("k{m:02x}{keys:?}")));
+            } else if r[0] == 0x40 && r[2] == 4 && !names_a_place(r) {
+                out.push((ms(*at), format!("B{}", r[3])));
             } else if r[0] == 0x40 && r[2] == 4 {
-                out.push((ms(*at), "a".to_owned()));
+                let held = if r[3] == 0 {
+                    String::new()
+                } else {
+                    format!("{}", r[3])
+                };
+                out.push((ms(*at), format!("a{held}")));
             } else if r[0] == 0x40 && r[2] == 3 {
                 if r[3] != buttons {
                     buttons = r[3];
@@ -946,6 +1249,19 @@ pub(crate) fn keyboard(report: &Report) -> Option<(u8, Vec<u8>)> {
     })
 }
 
+/// Whether an absolute report names a place on the screen: past the descriptor's range it moves nothing.
+fn names_a_place(report: &Report) -> bool {
+    report[5] < 0x80 && report[7] < 0x80
+}
+
+/// How long after a typing key came up Windows 10 still drops a left press (742 ms measured).
+pub(crate) const DROPS_WITHIN: Duration = Duration::from_millis(750);
+
+/// The keys Windows 10 takes for typing: `1` and `W` measured; F5, Up, Shift and Ctrl are not.
+fn is_typing(usage: u8) -> bool {
+    matches!(usage, 0x04..=0x38 | 0x54..=0x64)
+}
+
 /// Is this a relative mouse report?
 pub(crate) fn is_mouse(out: &Out) -> bool {
     matches!(out, Out::Report(r) if r[0] == 0x40 && r[2] == 3)
@@ -961,6 +1277,16 @@ fn world(shared: &Shared) -> MutexGuard<'_, World> {
     shared.lock().unwrap()
 }
 
+/// One report more of those `then` counts: what happens now, if this was the last.
+fn count_down(then: &mut Option<(usize, Happens)>) -> Option<Happens> {
+    let (left, happens) = then.take()?;
+    if left == 1 {
+        return Some(happens);
+    }
+    *then = Some((left - 1, happens));
+    None
+}
+
 pub(crate) struct FakeDevice(Shared);
 
 impl Driver for FakeDevice {
@@ -970,11 +1296,21 @@ impl Driver for FakeDevice {
 
     fn write(&mut self, report: &Report) -> Result<()> {
         let mut w = world(&self.0);
-        if w.failures.pop_front().unwrap_or(false) {
-            w.record(Out::Refused(*report));
-            bail!("simulated driver refusal");
+        let takes = w.write_takes;
+        if w.real {
+            std::thread::sleep(takes);
         }
-        w.record(Out::Report(*report));
+        let now = w.clock() + if w.real { Duration::ZERO } else { takes };
+        w.arrive(now);
+        let refused = w.failures.pop_front().unwrap_or(false);
+        if refused {
+            w.record(Out::Refused(*report));
+            if !w.refused_lands {
+                bail!("simulated driver refusal");
+            }
+        } else {
+            w.record(Out::Report(*report));
+        }
         if let Some((mods, keys)) = keyboard(report) {
             let window = w.foreground;
             if keys.iter().any(|k| !w.last_keys.contains(k)) {
@@ -982,61 +1318,36 @@ impl Driver for FakeDevice {
             }
             w.reported.push((window, mods, keys));
             w.own_after = w.own_after.map(|left| left.saturating_sub(1));
+            if let Some(happens) = count_down(&mut w.then) {
+                happens(&mut w);
+            }
         }
         if let Some((_, keys)) = keyboard(report) {
             let (was, is) = (w.last_keys.contains(&NUMPAD6), keys.contains(&NUMPAD6));
             let step = w.mouse_key_step(was, is);
             w.step_cursor(|sim| sim.send_counts(step, 0));
         }
+        if let Some((_, keys)) = keyboard(report) {
+            let typing = |keys: &[u8]| keys.iter().any(|&k| is_typing(k));
+            if typing(&w.last_keys) && !typing(&keys) {
+                w.typing_let_up_at = Some(w.now);
+            }
+        }
         w.watch_hotkey(report);
         w.watch_typed(report);
-        w.watch_caps(report);
+        w.watch_locks(report);
         if w.own_after == Some(0) {
             w.own_after = None;
             w.foreground = OWN_WINDOW;
         }
-        let now = w.now;
-        if report[2] == 3 {
-            let before = std::mem::replace(&mut w.device_buttons, report[3]);
-            let delay = w.cursor.as_ref().map_or(Duration::ZERO, |c| c.sim.delay);
-            w.button_reports
-                .push((now + delay, before & !report[3], report[3]));
-            if let Some(game) = w.game.as_mut() {
-                game.report(before, report[3], now);
-            }
-            for _ in 0..(before & !report[3]).count_ones() {
-                w.land_at_cursor("release");
-            }
-            if report[3] & !before != 0 {
-                // The device applies its reports in order: the press lands after every move
-                // written before it.
-                let at = w.cursor.as_mut().map(|cursor| {
-                    cursor.sim.now = cursor.sim.now.max(now);
-                    cursor.sim.position_after_sent()
-                });
-                if let Some(at) = at {
-                    w.land_at_cursor("press");
-                    w.press_positions.push(at);
-                }
+        if matches!(report[2], 3 | 4) {
+            w.send_mouse(report);
+            if let Some(happens) = count_down(&mut w.then_mouse) {
+                happens(&mut w);
             }
         }
-        if report[2] == 3 && report[8] != 0 {
-            w.land_at_cursor("wheel");
-        }
-        if let Some(cursor) = w.cursor.as_mut() {
-            // The report reaches the simulated Windows, which shows it a moment later.
-            cursor.sim.now = cursor.sim.now.max(now);
-            match report[2] {
-                3 => cursor.sim.send_counts(
-                    i32::from(i16::from_le_bytes([report[4], report[5]])),
-                    i32::from(i16::from_le_bytes([report[6], report[7]])),
-                ),
-                4 => cursor.sim.send_absolute_wire(
-                    u16::from_le_bytes([report[4], report[5]]),
-                    u16::from_le_bytes([report[6], report[7]]),
-                ),
-                _ => {}
-            }
+        if refused {
+            bail!("simulated driver refusal, after the report went through");
         }
         Ok(())
     }
@@ -1050,22 +1361,43 @@ impl FakeSendInput {
     }
 }
 
+impl World {
+    /// The modifiers SendInput holds: a test's own, and those pressed through it.
+    fn sendinput_modifiers(&self) -> u8 {
+        let pressed = self
+            .sendinput_down
+            .iter()
+            .filter_map(|code| super::key(code));
+        pressed.fold(self.sendinput_mods, |held, key| match key {
+            super::Key::Modifier(bit) => held | bit,
+            _ => held,
+        })
+    }
+}
+
 impl SendInputPath for FakeSendInput {
-    /// Recorded; a wheel is counted as the real path counts its own.
+    /// Recorded; a wheel is counted as the real path counts its own. What is held is booked before
+    /// Windows is asked, as the real path books it: a refused press stays in the book.
     fn inject(&self, event: &InputMessage) -> Result<()> {
         let mut w = world(&self.0);
+        match event {
+            InputMessage::Down { b } => _ = w.sendinput_buttons.insert(*b),
+            InputMessage::Up { b } => _ = w.sendinput_buttons.remove(b),
+            InputMessage::Key { d: 0, code, .. } => _ = w.sendinput_down.remove(code),
+            InputMessage::Key { code, .. } => _ = w.sendinput_down.insert(code.clone()),
+            _ => {}
+        }
+        if w.sendinput_fails {
+            bail!("simulated SendInput refusal");
+        }
         w.record(Out::SendInput(event.clone()));
         let front = w.pid_in_front();
         match event {
             InputMessage::Down { b } => {
-                w.sendinput_buttons.insert(*b);
                 w.show_button(0, super::button_bit(*b).unwrap());
                 w.land_at_cursor("press");
             }
-            InputMessage::Up { b } => {
-                w.sendinput_buttons.remove(b);
-                w.sendinput_up(*b);
-            }
+            InputMessage::Up { b } => w.sendinput_up(*b),
             InputMessage::Wheel { .. } => w.land_at_cursor("wheel"),
             InputMessage::Move { .. } | InputMessage::Rel { .. } => w.move_by_sendinput(event),
             InputMessage::Key { d: 1, .. } => w.land_key(),
@@ -1073,10 +1405,8 @@ impl SendInputPath for FakeSendInput {
             _ => {}
         }
         if let InputMessage::Key { d, code, .. } = event {
-            if *d == 0 {
-                w.sendinput_down.remove(code);
-            } else {
-                w.sendinput_down.insert(code.clone());
+            if *d != 0 && code == "Tab" {
+                w.focus_window = w.tab_to.unwrap_or(w.focus_window);
             }
             if code == "Numpad6" {
                 let step = w.mouse_key_step(*d == 0, *d != 0);
@@ -1084,7 +1414,14 @@ impl SendInputPath for FakeSendInput {
             }
         }
         if let InputMessage::Key { d: 1, code, .. } = event {
-            let shift = w.sendinput_mods & LSHIFT != 0;
+            if let Some(lock) = LockKey::of(code) {
+                w.press_lock(lock);
+            }
+            let digit = code.strip_prefix("Numpad").and_then(|d| d.parse().ok());
+            if let Some(digit) = digit {
+                w.note_keypad(digit);
+            }
+            let shift = w.sendinput_modifiers() & LSHIFT != 0;
             if let Some(scan) = code_to_vk(code).and_then(|(vk, _)| vk_to_scan(vk)) {
                 w.note_typed(scan, shift);
             }
@@ -1115,7 +1452,8 @@ impl SendInputPath for FakeSendInput {
     }
 
     fn holds_key(&self, code: &str) -> bool {
-        world(&self.0).sendinput_keys.iter().any(|k| k == code)
+        let w = world(&self.0);
+        w.sendinput_down.contains(code) || w.sendinput_keys.iter().any(|k| k == code)
     }
 
     fn holds_button(&self, b: u8) -> bool {
@@ -1130,7 +1468,7 @@ impl SendInputPath for FakeSendInput {
 
     fn holds_any(&self) -> bool {
         let w = world(&self.0);
-        w.sendinput_mods != 0 || !w.sendinput_keys.is_empty()
+        w.sendinput_modifiers() != 0 || !w.sendinput_keys.is_empty()
     }
 
     fn other_key_pressed(&self, modifier: bool, was_held: bool) {
@@ -1140,7 +1478,13 @@ impl SendInputPath for FakeSendInput {
     }
 
     fn held_modifiers(&self) -> u8 {
-        world(&self.0).sendinput_mods
+        world(&self.0).sendinput_modifiers()
+    }
+
+    fn held_scans(&self) -> Vec<u16> {
+        let w = world(&self.0);
+        let vks = w.sendinput_keys.iter().filter_map(|code| code_to_vk(code));
+        vks.filter_map(|(vk, _)| vk_to_scan(vk)).collect()
     }
 
     fn plan_rel(&self, event: RelEvent, hid_held: bool, now: Instant) -> Plan {
@@ -1242,6 +1586,12 @@ impl SendInputPath for FakeSendInput {
 
 pub(crate) struct FakeKeyboard(Shared);
 
+impl FakeKeyboard {
+    pub(crate) fn of(h: &Harness) -> Self {
+        Self(h.shared.clone())
+    }
+}
+
 impl Keyboard for FakeKeyboard {
     fn focused_layout(&mut self) -> Option<Hkl> {
         let mut w = world(&self.0);
@@ -1288,6 +1638,18 @@ impl Keyboard for FakeKeyboard {
 
     fn caps_lock(&mut self) -> bool {
         world(&self.0).caps
+    }
+
+    fn lock_on(&mut self, lock: LockKey) -> Option<bool> {
+        let w = world(&self.0);
+        let before = w
+            .locks_before
+            .filter(|&(at, ..)| w.now.saturating_duration_since(at) < w.lock_lag);
+        let (caps, num) = before.map_or((w.caps, w.num), |(_, caps, num)| (caps, num));
+        (!w.locks_unknown).then_some(match lock {
+            LockKey::Caps => caps,
+            LockKey::Num => num,
+        })
     }
 
     fn request_layout(&mut self, hkl: Hkl) -> std::result::Result<(), String> {
@@ -1462,7 +1824,7 @@ impl GuardHost for FakeGuard {
         true
     }
     fn held_buttons(&mut self) -> u32 {
-        world(&self.0).device_buttons.count_ones()
+        world(&self.0).taken().count_ones()
     }
     fn gui_thread(&mut self, window: usize) -> std::result::Result<GuiThread, String> {
         Ok(GuiThread {
@@ -1517,7 +1879,7 @@ impl Host for FakeHost {
     }
 
     fn now(&mut self) -> Instant {
-        world(&self.world).now
+        world(&self.world).clock()
     }
 
     fn sendinput(&self) -> &dyn SendInputPath {
@@ -1559,14 +1921,14 @@ impl Host for FakeHost {
         }
     }
 
-    /// Windows' async key state is the device's buttons; the rest is canned. Recorded.
+    /// Windows' async key state is the device's buttons it took; the rest is canned. Recorded.
     fn button_probe(&mut self, game: usize, detail: bool) -> ButtonProbe {
         let mut w = world(&self.world);
         let at = ms(w.now.saturating_duration_since(w.t0));
         w.probes.push((at, game, detail));
         let foreground = w.foreground;
         ButtonProbe {
-            windows: w.device_buttons,
+            windows: w.taken(),
             capture: detail.then(|| "none".to_owned()),
             under: detail.then(|| format!("{game:#x} FakeGameWindow (the game's window)")),
             foreground: detail.then(|| format!("{foreground:#x} FakeGameWindow")),
@@ -1598,11 +1960,13 @@ impl Harness {
             now: t0,
             log: Vec::new(),
             failures: VecDeque::new(),
+            sendinput_fails: false,
             target: Target::Allowed,
             sendinput_mods: 0,
             sendinput_keys: Vec::new(),
             sendinput_down: std::collections::BTreeSet::new(),
             sendinput_buttons: std::collections::BTreeSet::new(),
+            tab_to: None,
             repeat_stops: 0,
             layouts,
             focused,
@@ -1614,8 +1978,16 @@ impl Harness {
             pending: None,
             hotkey: LanguageHotkey::AltShift,
             hotkey_works: true,
+            hotkey_delay: Duration::ZERO,
+            learns_after: Some(Duration::ZERO),
+            learning: Vec::new(),
             chord: false,
-            caps_follows_key: false,
+            caps_follows_key: true,
+            num: true,
+            lock_lag: Duration::ZERO,
+            locks_before: None,
+            locks_unknown: false,
+            vks: Vec::new(),
             flip_at_look: None,
             target_looks: 0,
             last_keys: Vec::new(),
@@ -1631,6 +2003,17 @@ impl Harness {
             queued_moves: Vec::new(),
             game: None,
             device_buttons: 0,
+            absolute_buttons: 0,
+            drops_left: false,
+            typing_let_up_at: None,
+            left_lost: false,
+            lefts_dropped: 0,
+            button_edges: Vec::new(),
+            moves_overtake: false,
+            left_by_absolute_at: None,
+            late: [Duration::ZERO; 2],
+            on_the_way: VecDeque::new(),
+            refused_lands: false,
             windows_buttons: 0,
             button_reports: Vec::new(),
             sendinput_ups_lost: false,
@@ -1640,6 +2023,10 @@ impl Harness {
             reported: Vec::new(),
             requested: Vec::new(),
             own_after: None,
+            write_takes: Duration::ZERO,
+            real: false,
+            then: None,
+            then_mouse: None,
             layout_unreadable: false,
             person_watched: false,
             person_absent: Duration::MAX,
@@ -1666,7 +2053,7 @@ impl Harness {
         state.motion = shared.lock().unwrap().motion.clone();
         let mut rt = HidRuntime::new(state, host);
         let mut follow = Follow::with(Box::new(FakePerson(shared.clone())));
-        follow.begin(&mut FakeKeyboard(shared.clone()));
+        follow.begin(&mut FakeKeyboard(shared.clone()), t0);
         rt.typist.follow = Arc::new(Mutex::new(follow));
         Self {
             rt,
@@ -1678,6 +2065,12 @@ impl Harness {
 
     pub(crate) fn world(&self) -> MutexGuard<'_, World> {
         world(&self.shared)
+    }
+
+    /// Windows 10: it drops the left button after typing keys, and the router knows.
+    pub(crate) fn windows_10(&mut self) {
+        self.world().drops_left = true;
+        self.rt.state.left_dropped_after_typing = true;
     }
 
     /// Plan moves with the real planner against a simulated 3600×2400 cursor at `dpi` (see
@@ -1759,10 +2152,16 @@ impl Harness {
         cursor.sim.position()
     }
 
-    fn sync(&self) {
+    pub(crate) fn sync(&mut self) {
+        let mut now = self.now;
         let mut w = self.world();
-        w.now = self.now;
+        if !w.write_takes.is_zero() {
+            now = now.max(w.now);
+        }
+        w.arrive(now);
         w.settle();
+        drop(w);
+        self.now = now;
     }
 
     /// Move the clock to `ms` after the start, working the queue on the way.

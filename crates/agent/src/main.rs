@@ -361,6 +361,8 @@ async fn run_agent(config: Config, opts: Options) -> Result<()> {
             ..Default::default()
         },
     };
+    // This process's from here too; after the run state, which keeps the writer's counts.
+    config.claim_saves();
     // Which way to the server — the configured address or the RU entry — remembered in the data
     // directory beside config.json, as the desktop app does (`afklink_core::entry`).
     let entry = Arc::new(afklink_core::entry::Entry::open_default(&config.server_url));

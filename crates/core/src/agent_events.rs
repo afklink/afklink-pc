@@ -782,13 +782,18 @@ fn props_line(e: &AgentEventKind) -> String {
             autostart,
             previous_record,
             pc_restarted,
+            settings_save,
         } => format!(
             "boot_id={boot_id} first_run={first_run} version={} last_exit={} autostart={autostart} \
-             previous_record={} pc_restarted={}",
+             previous_record={} pc_restarted={} settings_save={}",
             build.version,
             last_exit.kind.as_str(),
             previous_record.map_or("-", |r| r.as_str()),
-            pc_restarted.map_or_else(|| "-".to_string(), |r| r.to_string())
+            pc_restarted.map_or_else(|| "-".to_string(), |r| r.to_string()),
+            settings_save.map_or_else(
+                || "-".to_string(),
+                |s| format!("{}/{}/{}/{}", s.failed, s.recovered, s.left, s.why.as_str())
+            )
         ),
         AgentEventKind::AgentCrashed {
             version,
@@ -982,6 +987,7 @@ pub fn start_events(
                 autostart,
                 previous_record: Some(state.previous_record()),
                 pc_restarted: state.pc_restarted(),
+                settings_save: state.previous_settings_save(),
             },
         }),
         None => tracing::warn!(

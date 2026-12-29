@@ -123,7 +123,7 @@ impl Pc {
     async fn connected(&mut self, list: &[BindingInfo]) {
         let _ = self.c.agent.take_agent_ready(list, &self.c.tx);
         self.settle().await;
-        self.c.control.set_game_only(true).expect("game-only");
+        self.c.control.set_game_only(true);
         self.c.control.set_whole_screen(2, true).expect("chosen");
     }
 

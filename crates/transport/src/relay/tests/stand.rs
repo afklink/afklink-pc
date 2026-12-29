@@ -15,14 +15,29 @@ pub(crate) fn seen_as(n: usize) -> SocketAddr {
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Happened {
-    /// The PC connected.
+    /// The PC connected, the last time.
     pub(crate) accepted: Option<std::time::Instant>,
+    /// How many times it did.
+    pub(crate) openings: usize,
+    /// How its next connections are to fail, one each; the one after them is served.
+    pub(crate) fails: VecDeque<Fails>,
     /// The PC gave the allocation back.
     pub(crate) farewell: bool,
     /// The connection is over, and since when.
     pub(crate) closed: Option<std::time::Instant>,
     /// The PC's datagrams in their order, by what they are; `None` for the allocation given back.
     pub(crate) from_pc: Vec<Option<Kind>>,
+}
+
+/// How the relay fails a try to open it.
+#[derive(Debug, Clone)]
+pub(crate) enum Fails {
+    /// It takes the connection and never says a word.
+    Silent,
+    /// It hangs up at once, without a word.
+    HangsUp,
+    /// It asks for the credentials and hangs up.
+    Answers,
 }
 
 pub(crate) struct Stand {
@@ -104,9 +119,22 @@ async fn serve(
     happened: Arc<Mutex<Happened>>,
 ) {
     let udp = Arc::new(udp);
-    let (tcp, _) = listener.accept().await.unwrap();
-    happened.lock().unwrap().accepted = Some(std::time::Instant::now());
-    let mut server = Server::new(tcp);
+    let mut server = loop {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut server = Server::new(tcp);
+        let fails = {
+            let mut happened = happened.lock().unwrap();
+            happened.accepted = Some(std::time::Instant::now());
+            happened.openings += 1;
+            happened.fails.pop_front()
+        };
+        match fails {
+            None => break server,
+            Some(Fails::HangsUp) => {}
+            Some(Fails::Silent) => while server.incoming.next().await.is_ok() {},
+            Some(Fails::Answers) => drop(server.challenge().await),
+        }
+    };
     let relayed = v4(udp.local_addr().unwrap());
     let opened = async {
         let asked = server.challenge().await;

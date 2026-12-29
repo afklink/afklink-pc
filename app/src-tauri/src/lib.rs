@@ -38,6 +38,7 @@ mod display_power;
 mod driver_hint;
 mod fakerinput_setup;
 mod flight_recorder;
+mod forgotten_window;
 mod game_helper;
 mod game_only;
 mod guest_toast;
@@ -509,6 +510,11 @@ struct StatusDto {
     /// menu line and tooltip carry the same text (`tray_status`), worded here in the window's
     /// language.
     live_for: Option<String>,
+    /// A changed setting has been only in memory for `afklink_core::config::UNSAVED_SHOWN_AFTER`:
+    /// a restart now would lose it. Goes by itself once the file takes it.
+    settings_unsaved: bool,
+    /// With it: the drive that has no room for the settings («C:»), when that is why.
+    settings_full_drive: Option<String>,
     /// The main view's card — its rows «Управление в играх», «Только игра» and «Журнал» — the
     /// one-off autostart question, and what the zone under the hero shows, decided in Rust (`home`).
     home: home::HomeDto,
@@ -726,6 +732,7 @@ fn get_status(
                 }
             });
 
+    let unsaved = control.settings_unsaved();
     StatusDto {
         connected,
         offline,
@@ -754,6 +761,8 @@ fn get_status(
         held_pair,
         sessions,
         live_for,
+        settings_unsaved: unsaved.is_some(),
+        settings_full_drive: unsaved.and_then(|m| m.full_drive),
         home,
         // The window reads the list again when it moves: the list's own changes, and the keys of
         // live sessions (`in_session`).
@@ -765,9 +774,13 @@ fn get_status(
 ///
 /// The orchestrator logs what it does with each; this says where it came from, and warns when
 /// nobody is there to take it — an owner pressing the kill switch into a stopped agent must not be
-/// told nothing.
+/// told nothing. The end of the sessions and the pause also call off putting away the forgotten main
+/// window, if that is on its way.
 fn send_command(control: &AgentControl, cmd: AgentCommand, from: &'static str) {
     tracing::debug!(from, ?cmd, "owner command");
+    if matches!(cmd, AgentCommand::EndSessions | AgentCommand::KillSwitch(_)) {
+        forgotten_window::stopped();
+    }
     if let Err(e) = control.commands.send(cmd) {
         tracing::warn!(from, cmd = ?e.0, "command not delivered: the agent has stopped");
     }
@@ -1279,11 +1292,8 @@ fn answer_autostart_offer(control: State<'_, AgentControl>, enable: bool) -> Res
     if !cfg.settle_autostart_offer("«Не надо» on the main view") {
         return Ok(());
     }
-    cfg.save().map_err(|e| {
-        // In force for this run: the card stays gone until a restart shows it again.
-        tracing::warn!(target: SYSTEM_TARGET, "autostart card's answer not saved: {e:#}");
-        e.to_string()
-    })
+    cfg.save();
+    Ok(())
 }
 
 /// Turn autostart on or off — `from` Settings' switch or the main view's card — and save it. On, it
@@ -1297,24 +1307,15 @@ fn apply_autostart(
         tracing::warn!(target: SYSTEM_TARGET, enabled, from, "autostart entry not changed: {e}");
     })?;
     tracing::info!(target: SYSTEM_TARGET, enabled, from, "autostart changed");
-    let (changed, saved) = {
+    let changed = {
         let mut cfg = afklink_core::lock(&control.config);
         let changed = cfg.autostart != enabled;
         cfg.autostart = enabled;
         if enabled {
             cfg.settle_autostart_offer(from);
         }
-        let saved = cfg.save().map_err(|e| {
-            // The OS entry is already written; config.json disagreeing means the next launch
-            // reconciles it back to the old choice.
-            tracing::warn!(
-                target: SYSTEM_TARGET,
-                enabled,
-                "autostart choice not saved to config.json: {e:#}"
-            );
-            e.to_string()
-        });
-        (changed, saved)
+        cfg.save();
+        changed
     };
     // `pc_setting_changed` (`afklink_core::agent_events`): the entry is written, so the change is in
     // force whatever config.json did. Recorded with the config's lock let go: recording writes the
@@ -1325,7 +1326,7 @@ fn apply_autostart(
             afklink_protocol::metrics::PcSettingValue::Flag(enabled),
         );
     }
-    saved
+    Ok(())
 }
 
 /// Bring the main window forward: show, restore, focus.
@@ -1395,10 +1396,8 @@ fn set_lang(control: State<'_, AgentControl>, lang: String) -> Result<(), String
         "ui language changed (the tray follows on restart)"
     );
     cfg.lang = lang;
-    cfg.save().map_err(|e| {
-        tracing::warn!(target: SYSTEM_TARGET, "language choice not saved to config.json: {e:#}");
-        e.to_string()
-    })
+    cfg.save();
+    Ok(())
 }
 
 #[tauri::command]
@@ -1439,8 +1438,8 @@ fn build_info() -> BuildInfo {
 /// `log_level` — any pick, the build's own default included (there is no «Automatic»), so a level
 /// picked in the beta stays after it.
 ///
-/// Applied first, because the effect is what the person asked for: a failed write means the
-/// choice lasts this launch rather than that it did not happen. Anything else is rejected rather
+/// Applied first, because the effect is what the person asked for: a file that refuses is written
+/// later (`afklink_core::config::Keeper`). Anything else is rejected rather
 /// than stored, as in `set_lang`.
 #[tauri::command]
 fn set_log_level(
@@ -1455,26 +1454,18 @@ fn set_log_level(
         tracing::warn!(target: SYSTEM_TARGET, "log level not applied: {e}");
     })?;
     let stored = chosen.as_str().to_string();
-    let (changed, saved) = {
+    let changed = {
         let mut cfg = afklink_core::lock(&control.config);
         tracing::debug!(
             target: SYSTEM_TARGET,
             from = %cfg.log_level.as_deref().unwrap_or("- (none chosen: the channel's)"),
             to = %stored,
-            "log level choice saved to config.json"
+            "log level choice goes to config.json"
         );
         let changed = cfg.log_level.as_deref() != Some(stored.as_str());
         cfg.log_level = Some(stored.clone());
-        let saved = cfg.save().map_err(|e| {
-            // Applied for this run; the next one starts at the old level.
-            tracing::warn!(
-                target: SYSTEM_TARGET,
-                %level,
-                "log level not saved to config.json: {e:#}"
-            );
-            e.to_string()
-        });
-        (changed, saved)
+        cfg.save();
+        changed
     };
     // `pc_setting_changed` (`afklink_core::agent_events`): the level is applied already, saved or
     // not. Its value is one of the three words Settings offers — a short id. Recorded with the
@@ -1485,7 +1476,6 @@ fn set_log_level(
             afklink_protocol::metrics::PcSettingValue::Id(stored),
         );
     }
-    saved?;
     Ok(logging.dto())
 }
 
@@ -2406,23 +2396,22 @@ fn build_backends(injector: Arc<dyn InputInjector>, salt: Vec<u8>) -> Backends {
 /// `--paused` (`updater::Early::paused`, only ever with `--relaunched-from`): the process that
 /// relaunched this one was paused («Прервать все сеансы») and could not write it to config.json
 /// (`supervise`): this start is paused too — `config.paused`, which the agent's state starts from
-/// (`AgentState::paused`) — and tries the write again.
+/// (`AgentState::paused`) — and tries the write again: once here, then as `Config::claim_saves` says.
 fn take_relaunch_pause(paused: bool, config: &mut Config) {
     if !paused {
         return;
     }
     // Whom the pause let in is not known here: nobody (`--paused` says only that it stands).
     config.set_pause(true, afklink_core::config::PausePass::new());
-    match config.save_even_in_place() {
-        Ok(saved) => tracing::info!(
+    let saved = config.save();
+    if saved.durable() {
+        tracing::info!("started paused (--paused, from the process that relaunched this one)");
+    } else {
+        tracing::warn!(
             ?saved,
-            "started paused (--paused, from the process that relaunched this one); the pause \
-             written to config.json"
-        ),
-        Err(e) => tracing::warn!(
-            "started paused (--paused, from the process that relaunched this one); the pause \
-             not written to config.json ({e:#}): in force for this run"
-        ),
+            "started paused (--paused, from the process that relaunched this one); not in \
+             config.json yet, a crash now would end the pause"
+        );
     }
 }
 
@@ -2640,7 +2629,7 @@ pub fn run() {
         let bound = afklink_core::lock(&control.config).hotkeys.clone();
         hotkeys::Hotkeys::new(Arc::clone(&hotkey_guard), &bound)
     };
-    let agent = agent.with_owner_hotkeys(hotkey_guard);
+    input_backend.keep_hotkeys(hotkey_guard);
     // Subscribed before the agent runs, so the updater's health watcher cannot miss the first
     // connection to the server — what a new version on probation reports to the watchdog.
     let update_events = control.subscribe();
@@ -2728,9 +2717,16 @@ pub fn run() {
                     "run state: none to claim; the next start will not know how this one ended"
                 ),
             }
+            // The settings' file and what the last run left beside it are its own too.
+            afklink_core::lock(&app.state::<AgentControl>().config).claim_saves();
             // Past the lock too: a second launch must not give back a setting the running
             // instance's sessions hold switched off.
             afklink_input::repair_pointer_precision_at_startup();
+            // And only the one instance puts a language on the PC for a connection and takes one away.
+            // (That lock goes before the exit's own clean-up: an instance started right then may clean up
+            // beside it for a moment, by the same record.)
+            app.state::<afklink_input::InputBackendHandle>()
+                .keep_languages();
             // The event queue is this process's too, from here: this start — and the last one's
             // panic, when it ended in one — go into it first (`afklink_core::agent_events`).
             match &events {
@@ -2783,6 +2779,9 @@ pub fn run() {
             system_events::start(
                 app.state::<AgentControl>().inner().clone(),
                 Arc::clone(&display),
+                app.state::<afklink_input::InputBackendHandle>()
+                    .inner()
+                    .clone(),
             );
             display_power::start(&display);
             app.manage(Arc::clone(&display));
@@ -3177,6 +3176,12 @@ pub fn run() {
             {
                 tracing::debug!(?exit_code, "exit requested");
                 supervise::leaving("exit requested");
+                // Here already: on `RunEvent::Exit` the single-instance plugin lets its lock go
+                // before this callback runs, and a new start may read config.json at once. At most
+                // a second, when a file cannot be written; `leave_blocking` below tries again.
+                if let Some(control) = app.try_state::<AgentControl>() {
+                    control.hand_over_settings_blocking("exit requested");
+                }
             }
             // The event loop ends the process without unwinding, so this is the last point at
             // which the lines still queued for the file can be written.
@@ -3191,7 +3196,8 @@ pub fn run() {
                 // so «Мои ПК» shows this PC offline now rather than after the backend's heartbeat.
                 // `quit` for the owner's «Выход»; a shutdown (tao ends its loop on WM_ENDSESSION) or
                 // an update did both already and find nothing left. Bounded by the budgets
-                // (`EXIT_END_BUDGET`, `GOODBYE_BUDGET`), and logged.
+                // (`EXIT_END_BUDGET`, `GOODBYE_BUDGET`; a second for settings that cannot be written),
+                // and logged.
                 match app.try_state::<AgentControl>() {
                     Some(control) => {
                         let reason = system_events::exit_reason();
@@ -3205,6 +3211,10 @@ pub fn run() {
                     }
                     None => tracing::warn!("no agent at exit: no goodbye to the backend"),
                 }
+                // The sessions ended: a language put for them goes with the process. No lock held; this
+                // thread's windows answer meanwhile.
+                app.state::<afklink_input::InputBackendHandle>()
+                    .leave_languages(system_events::LANGUAGES_LEAVE);
                 // Sessions going on end with the process: «Приложение закрыто» in the journal, now
                 // rather than at the next start.
                 // The journal's file work is on its own writer thread: the exit waits for

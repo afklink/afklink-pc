@@ -473,7 +473,8 @@ pub struct InputCounts {
     pub text: u64,
 }
 
-/// The PC's layout following what the viewer types as keys (`layoutFollowCountsSchema`): counts only.
+/// The PC's layout following what the viewer types as keys (`layoutFollowCountsSchema`): in how many
+/// windows, never for how many keys.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutFollowCounts {
     pub by_request: u64,
@@ -481,6 +482,36 @@ pub struct LayoutFollowCounts {
     pub no_layout: u64,
     pub not_switched: u64,
     pub dropped: u64,
+    /// Caps Lock and Num Lock pressed for a key.
+    #[serde(default)]
+    pub caps_set: u64,
+    #[serde(default)]
+    pub num_set: u64,
+    /// Languages put on the PC for the connection.
+    #[serde(default)]
+    pub lang_put: u64,
+    /// Of those: by a guest's key, and where Windows carries the person's languages to their other PCs.
+    #[serde(default)]
+    pub lang_put_guest: u64,
+    #[serde(default)]
+    pub lang_put_synced: u64,
+    /// A character of a language the PC lacks, and none was put.
+    #[serde(default)]
+    pub lang_not_put: u64,
+    /// A key went before its language was there.
+    #[serde(default)]
+    pub lang_late: u64,
+    /// Not taken away after an earlier connection, and one the person made theirs.
+    #[serde(default)]
+    pub lang_left: u64,
+    #[serde(default)]
+    pub lang_persons: u64,
+    /// The one put did not have a character.
+    #[serde(default)]
+    pub lang_wrong: u64,
+    /// The languages that have it move the letters' keys.
+    #[serde(default)]
+    pub letters_move: u64,
 }
 
 impl LayoutFollowCounts {
@@ -492,6 +523,17 @@ impl LayoutFollowCounts {
             no_layout: self.no_layout.saturating_sub(start.no_layout),
             not_switched: self.not_switched.saturating_sub(start.not_switched),
             dropped: self.dropped.saturating_sub(start.dropped),
+            caps_set: self.caps_set.saturating_sub(start.caps_set),
+            num_set: self.num_set.saturating_sub(start.num_set),
+            lang_put: self.lang_put.saturating_sub(start.lang_put),
+            lang_put_guest: self.lang_put_guest.saturating_sub(start.lang_put_guest),
+            lang_put_synced: self.lang_put_synced.saturating_sub(start.lang_put_synced),
+            lang_not_put: self.lang_not_put.saturating_sub(start.lang_not_put),
+            lang_late: self.lang_late.saturating_sub(start.lang_late),
+            lang_left: self.lang_left.saturating_sub(start.lang_left),
+            lang_persons: self.lang_persons.saturating_sub(start.lang_persons),
+            lang_wrong: self.lang_wrong.saturating_sub(start.lang_wrong),
+            letters_move: self.letters_move.saturating_sub(start.letters_move),
         }
     }
 }
@@ -585,6 +627,10 @@ pub struct AgentSessionSummary {
     /// Absent when nothing was typed as keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_follow: Option<LayoutFollowCounts>,
+    /// The longest an event waited in the PC's input queue, as of the last heartbeat; absent when none
+    /// did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_queue_max_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_mode: Option<CaptureMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -739,12 +785,26 @@ impl AgentSessionSummary {
                 l.no_layout,
                 l.not_switched,
                 l.dropped,
+                l.caps_set,
+                l.num_set,
+                l.lang_put,
+                l.lang_put_guest,
+                l.lang_put_synced,
+                l.lang_not_put,
+                l.lang_late,
+                l.lang_left,
+                l.lang_persons,
+                l.lang_wrong,
+                l.letters_move,
             ]
             .iter()
             .any(|&n| n > COUNT_MAX)
             {
                 return err("summary.layout_follow");
             }
+        }
+        if self.input_queue_max_ms.is_some_and(|v| v > SESSION_MS_MAX) {
+            return err("summary.input_queue_max_ms");
         }
         if self
             .quality_profile
@@ -797,6 +857,10 @@ pub enum AgentEventKind {
         /// that cannot be told, a boot later than those three minutes included.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pc_restarted: Option<bool>,
+        /// The previous run's settings that did not reach the disk in time. Absent when all did, or
+        /// when its record does not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings_save: Option<SettingsSave>,
     },
     AgentCrashed {
         version: String,
@@ -852,6 +916,53 @@ pub enum AgentEventKind {
     GameLine { line: GameLine, act: GameLineAct },
 }
 
+/// Settings that did not reach the disk in time, in one run (`agent_started.settings_save`). Counts
+/// and the kind of refusal: never which setting, a path or the error.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsSave {
+    /// Changes still not written after a second, or at the exit; at least one.
+    pub failed: u32,
+    /// How many of them were written later in the run.
+    pub recovered: u32,
+    /// At the end of the run a change was only in memory, and went with the process.
+    pub left: bool,
+    /// What the disk refused the last of them for.
+    pub why: SettingsSaveWhy,
+}
+
+/// Why settings did not reach the disk (`SETTINGS_SAVE_REASONS`, `agent_started.settings_save.why`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsSaveWhy {
+    /// No room on the disk.
+    NoSpace,
+    /// Windows lets no new file into the folder: its rights, or a program that guards it.
+    NoAccess,
+    /// The file alone: another program holds it, or it is read-only.
+    Held,
+    /// Anything else: the folder is gone, the disk fails, or a write took over a second and passed.
+    #[default]
+    Other,
+}
+
+impl SettingsSaveWhy {
+    /// Every reason, in the contract's order.
+    pub const ALL: [Self; 4] = [Self::NoSpace, Self::NoAccess, Self::Held, Self::Other];
+
+    /// The wire word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoSpace => "no_space",
+            Self::NoAccess => "no_access",
+            Self::Held => "held",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// The ceiling of each count of [`SettingsSave`].
+pub const SETTINGS_SAVES_MAX: u32 = 1000;
+
 impl AgentEventKind {
     /// Every kind's wire word, in the contract's order (`AGENT_EVENT_KINDS`).
     pub const KINDS: [&'static str; 9] = [
@@ -896,6 +1007,7 @@ impl AgentEvent {
                 boot_id,
                 build,
                 last_exit,
+                settings_save,
                 ..
             } => {
                 if !crate::diagnostics::is_uuid(boot_id) {
@@ -904,6 +1016,14 @@ impl AgentEvent {
                 build.check()?;
                 if last_exit.at.is_some_and(|at| at > EPOCH_MS_MAX) {
                     return err("last_exit.at");
+                }
+                if let Some(counts) = settings_save {
+                    if !(1..=SETTINGS_SAVES_MAX).contains(&counts.failed) {
+                        return err("settings_save.failed");
+                    }
+                    if counts.recovered > SETTINGS_SAVES_MAX {
+                        return err("settings_save.recovered");
+                    }
                 }
             }
             AgentEventKind::AgentCrashed {

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
-use super::super::WHOLE_WRITES;
+use super::super::{Saved, WHOLE_WRITES};
 use super::*;
 use crate::game::CaptureMode;
 
@@ -175,7 +175,7 @@ fn the_list_round_trips_with_names_rules_windows_and_launch_exes() {
     assert_eq!(read[0].windows().len(), 2);
     assert_eq!(read[0].windows()[0].name(), Some("Бафер"));
     assert_eq!(read[1].rule(), GameRule::None);
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     assert_eq!(tmp.json()["games"], games, "written back as read");
     let (again, writes) = tmp.load();
     assert_eq!(writes, 0);
@@ -195,7 +195,7 @@ fn a_game_bound_and_changed_through_the_setters_round_trips() {
     assert_eq!(cfg.first_game().map(GameEntry::rule), Some(GameRule::None));
     assert!(cfg.set_game_helper(true));
     assert_eq!(cfg.set_game_launch_exe(Some(CHOSEN.into())), None);
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     assert_mirrors(&tmp, &cfg);
     let (again, writes) = tmp.load();
     assert_eq!(writes, 0);
@@ -308,7 +308,7 @@ fn no_game_migrates_to_an_empty_list_without_a_write() {
     assert_eq!(tmp.text(), text);
     assert_eq!(cfg.games(), GamesRead::List(&[]));
     assert!(!cfg.game_helper());
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     assert!(
         !tmp.text().contains("\"games\""),
         "an empty list is not written"
@@ -356,7 +356,7 @@ fn every_save_mirrors_the_first_game_for_an_older_build() {
     ];
     for step in steps {
         step(&mut cfg);
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         assert_mirrors(&tmp, &cfg);
     }
     let old = old_reader(&tmp);
@@ -367,7 +367,7 @@ fn every_save_mirrors_the_first_game_for_an_older_build() {
     assert_eq!((old.game_launch_exe, old.game_launch_learned), (None, None));
     // Cleared: an older build sees no game.
     cfg.set_game(None);
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     assert_eq!(old_reader(&tmp).game, None);
     assert!(!tmp.text().contains("\"games\""));
 }
@@ -420,7 +420,7 @@ fn with_a_list_the_keys_are_ignored_and_rewritten() {
         );
         assert!(!cfg.game_helper());
         assert_eq!(cfg.game_launch_exe(), None);
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         assert_mirrors(&tmp, &cfg);
         assert_eq!(
             tmp.json()["games"][0]["rule"],
@@ -463,7 +463,7 @@ fn removing_the_first_of_two_games_makes_the_second_first() {
     assert_eq!(list(&cfg).len(), 1);
     assert_eq!(list(&cfg)[0].id(), "g2");
     assert!(cfg.game_helper());
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     assert_mirrors(&tmp, &cfg);
     assert_eq!(
         old_reader(&tmp).game.map(|g| g.exe_path),
@@ -481,11 +481,11 @@ fn removing_the_only_game_leaves_no_key_of_it_in_the_file() {
     assert!(cfg.set_game_helper(true));
     cfg.set_game_launch_exe(Some(CHOSEN.into()));
     cfg.set_game_launch_learned(Some(LEARNED.into()));
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     assert!(tmp.text().contains("game_launch_learned"), "{}", tmp.text());
     let only = list(&cfg)[0].id().to_string();
     assert_eq!(cfg.edit_game(&only, GameEdit::Remove), Ok(true));
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     let file = tmp.json();
     for key in [
         "games",
@@ -576,7 +576,7 @@ fn assert_unreadable(value: Value) {
     );
     let policy = crate::game_access::GamePolicy::from_config(&cfg);
     assert_eq!(policy.binding(), None);
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     assert_eq!(tmp.json()["games"], value, "kept as written");
     assert_eq!(
         old_reader(&tmp).game,
@@ -661,7 +661,7 @@ fn what_is_past_the_caps_or_unknown_is_ignored() {
         GAME_WINDOWS_MAX
     );
     assert_eq!((read[0].windows().len(), read[3].windows().len()), (5, 1));
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     let written = tmp.json();
     assert_eq!(written["games"].as_array().map(Vec::len), Some(GAMES_MAX));
     assert!(written["games"][0].get("launcher").is_none());
@@ -682,7 +682,7 @@ fn the_owners_choice_replaces_an_unreadable_list() {
     assert_eq!(cfg.game(), Some(&other));
     assert_eq!(list(&cfg)[0].rule(), GameRule::None);
     assert!(!cfg.game_helper());
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     assert_mirrors(&tmp, &cfg);
     assert!(
         !old_reader(&tmp).game_helper,
@@ -817,7 +817,7 @@ fn a_game_is_added_last_and_game_1_stays() {
     assert_eq!(games[1].rule(), GameRule::None);
     assert_fresh_ids(&games[1]);
     assert_eq!(cfg.game(), Some(&binding()));
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     assert_mirrors(&tmp, &cfg);
     assert_eq!(old_reader(&tmp).game_launch_exe.as_deref(), Some(CHOSEN));
 }
@@ -983,7 +983,7 @@ fn windows_and_names_change_by_id_and_other_ids_stay() {
     );
     assert_eq!(ids(&cfg)[0], (first.clone(), vec![windows[1].clone()]));
     assert_eq!(ids(&cfg)[1], second_ids, "game 2 untouched");
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     let (again, writes) = tmp.load();
     assert_eq!(writes, 0);
     assert_eq!(list(&again), list(&cfg));
@@ -1019,7 +1019,7 @@ fn the_rule_and_the_launch_exe_change_by_id() {
         cfg.edit_game(&first, GameEdit::Rule(GameRule::None)),
         Ok(true)
     );
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     assert_mirrors(&tmp, &cfg);
     assert!(!old_reader(&tmp).game_helper);
 }
@@ -1033,7 +1033,7 @@ fn removing_game_1_by_id_makes_the_next_first() {
     assert_eq!(cfg.edit_game(&first, GameEdit::Remove), Ok(true));
     assert_eq!(ids(&cfg), vec![second]);
     assert_eq!(cfg.game().map(|g| g.exe_path.as_str()), Some(OTHER));
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     assert_mirrors(&tmp, &cfg);
     assert_eq!(old_reader(&tmp).game_launch_exe, None);
 }
@@ -1226,7 +1226,7 @@ fn the_launcher_rule_goes_only_with_its_launcher() {
         cfg.edit_game(&second, GameEdit::Rule(GameRule::Launcher)),
         Ok(true)
     );
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     let written = tmp.json();
     assert_eq!(written["games"][1]["rule"], "launcher");
     assert_eq!(written["games"][1]["launcher"]["title"], "Steam");
@@ -1245,7 +1245,7 @@ fn the_launcher_rule_goes_only_with_its_launcher() {
         Ok(true)
     );
     assert!(!cfg.game_helper());
-    cfg.save().expect("save");
+    assert_eq!(cfg.save(), Saved::Written);
     assert_mirrors(&tmp, &cfg);
     assert!(!old_reader(&tmp).game_helper, "launcher mirrors false");
 }
@@ -1348,7 +1348,7 @@ fn id_of(cfg: &Config, at: usize) -> String {
 fn the_mark_is_one_and_goes_with_its_games_rule() {
     let (tmp, mut cfg) = two_games();
     let (a, b) = (id_of(&cfg, 0), id_of(&cfg, 1));
-    cfg.save().unwrap();
+    assert_eq!(cfg.save(), Saved::Written);
     assert!(!tmp.text().contains("game_mark"), "nothing written without");
     assert!(!cfg.mark_game("nope", GameMarkKind::Closed, 7));
     assert!(cfg.mark_game(&a, GameMarkKind::Failed, 7));
@@ -1357,7 +1357,7 @@ fn the_mark_is_one_and_goes_with_its_games_rule() {
         "the same again"
     );
     assert!(cfg.mark_game(&b, GameMarkKind::Failed, 7), "the latest");
-    cfg.save().unwrap();
+    assert_eq!(cfg.save(), Saved::Written);
     let (mut again, writes) = tmp.load();
     assert_eq!(writes, 0);
     assert_eq!(
@@ -1435,7 +1435,7 @@ fn the_launch_is_offered_once_for_a_game_just_chosen() {
     assert!(!list(&cfg)[0].offers_launch(), "the same game");
     let b = cfg.add_game(GameBinding::new(r"C:\B\b.exe", "B")).unwrap();
     assert!(list(&cfg)[1].offers_launch());
-    cfg.save().unwrap();
+    assert_eq!(cfg.save(), Saved::Written);
     let (mut cfg, _) = tmp.load();
     assert!(list(&cfg)[1].offers_launch(), "kept across a restart");
     assert_eq!(cfg.games_loaded(), None, "a key this build knows");

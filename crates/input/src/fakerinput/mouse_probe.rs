@@ -4449,7 +4449,7 @@ mod hid_monitors {
                     continue;
                 }
                 let written = match self.hid.as_mut() {
-                    Some(hid) => hid.write(&absolute_mouse(wire[0], wire[1])),
+                    Some(hid) => hid.write(&absolute_mouse(0, wire[0], wire[1])),
                     None => Err(anyhow!("no FakerInput device")),
                 };
                 if let Err(error) = written {

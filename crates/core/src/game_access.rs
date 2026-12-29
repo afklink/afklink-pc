@@ -361,6 +361,8 @@ struct Entry {
     telegram_user_id: i64,
     role: ViewerRole,
     applies: bool,
+    /// When it was decided here, before its viewer is answered.
+    opened: Instant,
     /// The viewer receives (str0m's `Connected`): from then on, and only then, the game helper may
     /// act for this session ([`GameAccess::connected`]).
     connected: Option<Instant>,
@@ -407,6 +409,15 @@ pub struct HelperSessions {
     /// window the slot shows (`WindowTable::shown_window`) — (several: the first by id). `None`
     /// without places.
     pub front: Option<HelperFront>,
+    /// `front` is the game's own window, not its launcher's, and the windows could be read: a slot
+    /// keeps its window while they cannot.
+    pub front_is_game: bool,
+    /// A connected session is not armed on a game slot: it is on a monitor or a picked window, has
+    /// not chosen yet, or has no places.
+    pub elsewhere: bool,
+    /// When the first of the `live` sessions began here: before its viewer connected, so before
+    /// anybody at the PC could be told of it.
+    pub live_since: Option<Instant>,
     /// Positions in the settings' list of games with queued launches (sorted, each once).
     pub launch: Vec<usize>,
 }
@@ -721,6 +732,7 @@ impl GameAccess {
                 telegram_user_id,
                 role,
                 applies: decision.applies,
+                opened: Instant::now(),
                 connected: None,
                 cell: cell.clone(),
                 role_cell: Arc::new(RoleCell::with_key(role, pin.is_some_and(|p| p.owner_key))),
@@ -908,6 +920,7 @@ impl GameAccess {
             ..HelperSessions::default()
         };
         for (id, e) in &inner.sessions {
+            seen.live_since = Some(seen.live_since.map_or(e.opened, |old| old.min(e.opened)));
             if e.connected.is_some() {
                 seen.connected += 1;
             }
@@ -919,6 +932,7 @@ impl GameAccess {
         }
         seen.game_only.sort_unstable();
         seen.game_only_connecting.sort_unstable();
+        seen.elsewhere = seen.connected > 0;
         let Some((table, launches, launchable)) = inner.sessions.values().find_map(|e| {
             let cell = e.places.as_ref()?;
             let launch = cell.helper_launch()?;
@@ -945,14 +959,15 @@ impl GameAccess {
                 .filter_map(|(id, owner, slot, ..)| Some((*id, *owner, slot.as_ref()?)))
         };
         seen.game_only = armed().map(|(id, ..)| id.clone()).collect();
+        seen.elsewhere = seen.connected > seen.game_only.len();
         let mut owners_first = armed().filter(|(_, owner, _)| *owner).chain(armed());
-        seen.front = owners_first.find_map(|(.., a)| {
+        let front = owners_first.find_map(|(.., a)| {
             let (hwnd, pid) = a.window?;
-            Some(HelperFront {
-                hwnd: isize::try_from(hwnd).ok()?,
-                pid,
-            })
+            let hwnd = isize::try_from(hwnd).ok()?;
+            Some((HelperFront { hwnd, pid }, a.own_window))
         });
+        seen.front = front.map(|(front, _)| front);
+        seen.front_is_game = front.is_some_and(|(_, own)| own);
         let mut selected: Vec<_> = places
             .iter()
             .flat_map(|(id, .., selected)| {
@@ -1444,8 +1459,13 @@ mod tests {
         let access = GameAccess::new(policy(true, true));
         let list = [b(1, OWNER), b(2, GUEST)];
         access.set_roles(&list, "agent_ready");
+        let before = Instant::now();
         access.open("s-guest", 2, &list);
+        let guest_opened = Instant::now();
         access.open("s-owner", 1, &list);
+        // The first one's beginning, told while none has connected.
+        let live_since = access.helper_sessions().live_since;
+        assert!(live_since.is_some_and(|at| (before..=guest_opened).contains(&at)));
         assert_eq!(
             access.helper_sessions(),
             HelperSessions {
@@ -1453,8 +1473,8 @@ mod tests {
                 connected: 0,
                 game_only: Vec::new(),
                 game_only_connecting: vec!["s-guest".to_string()],
-                front: None,
-                launch: Vec::new(),
+                live_since,
+                ..HelperSessions::default()
             }
         );
         assert!(access.game_only_sessions().is_empty());
@@ -1470,9 +1490,11 @@ mod tests {
                 live: 2,
                 connected: 2,
                 game_only: vec!["s-guest".to_string()],
-                game_only_connecting: Vec::new(),
-                front: None,
-                launch: Vec::new(),
+                // Connecting does not move it.
+                live_since,
+                // Neither has places, so neither is on a game slot.
+                elsewhere: true,
+                ..HelperSessions::default()
             }
         );
         // An attempt that never connects, then ends: never one the helper acts for.

@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GUITHREADINFO, INPUTLANGCHANGE_SYSCHARSET, WM_INPUTLANGCHANGEREQUEST,
 };
 
+use super::locks::LockKey;
 use super::typing::{parse_hotkey, Hkl, KeyState, Keyboard, LanguageHotkey, Produced};
 
 /// Virtual keys the `ToUnicodeEx` state array marks (winuser.h).
@@ -30,6 +31,7 @@ const VK_SHIFT: usize = 0x10;
 const VK_CONTROL: usize = 0x11;
 const VK_MENU: usize = 0x12;
 const VK_CAPITAL: usize = 0x14;
+const VK_NUMLOCK: usize = 0x90;
 const VK_LSHIFT: usize = 0xA0;
 const VK_LCONTROL: usize = 0xA2;
 const VK_RMENU: usize = 0xA5;
@@ -119,11 +121,15 @@ pub(super) fn charset_flag(hkl: Hkl) -> usize {
     }
 }
 
-/// Caps Lock's toggle, as this thread's input state has it.
-fn own_caps() -> bool {
+/// A lock key's toggle, as this thread's input state has it.
+fn own_toggle(vk: usize) -> bool {
     // SAFETY: a plain virtual-key query; the low bit is the toggle.
-    let state = unsafe { GetKeyState(VK_CAPITAL as i32) };
+    let state = unsafe { GetKeyState(vk as i32) };
     state & 1 != 0
+}
+
+fn own_caps() -> bool {
+    own_toggle(VK_CAPITAL)
 }
 
 /// Undoes an `AttachThreadInput` when dropped — on every path out of the read.
@@ -206,6 +212,23 @@ pub(super) fn caps_for_window(window: Option<HWND>) -> bool {
     own_caps()
 }
 
+/// Windows' list of layouts. An error when there is none: then the list was not read.
+pub(super) fn listed() -> windows::core::Result<Vec<Hkl>> {
+    // SAFETY: the size query: no buffer.
+    let count = unsafe { GetKeyboardLayoutList(None) };
+    let count = usize::try_from(count).unwrap_or(0);
+    let mut list = vec![HKL(std::ptr::null_mut()); count];
+    if count > 0 {
+        // SAFETY: `list` is a live buffer of `count` handles.
+        let got = unsafe { GetKeyboardLayoutList(Some(&mut list)) };
+        list.truncate(usize::try_from(got).unwrap_or(0));
+    }
+    if list.is_empty() {
+        return Err(windows::core::Error::from_thread());
+    }
+    Ok(list.into_iter().map(from_handle).collect())
+}
+
 impl Keyboard for WinKeyboard {
     fn focused_layout(&mut self) -> Option<Hkl> {
         let window = focus_window()?;
@@ -244,31 +267,14 @@ impl Keyboard for WinKeyboard {
     }
 
     fn installed_layouts(&mut self) -> Vec<Hkl> {
-        // SAFETY: the size query: no buffer.
-        let count = unsafe { GetKeyboardLayoutList(None) };
-        let count = usize::try_from(count).unwrap_or(0);
-        if count == 0 {
+        listed().unwrap_or_else(|error| {
+            // None counted, or none listed of those counted a moment ago.
             tracing::debug!(
-                error = %windows::core::Error::from_thread(),
+                %error,
                 "no keyboard layouts listed: characters the current layout cannot type go by Unicode"
             );
-            return Vec::new();
-        }
-        let mut list = vec![HKL(std::ptr::null_mut()); count];
-        // SAFETY: `list` is a live buffer of `count` handles.
-        let got = unsafe { GetKeyboardLayoutList(Some(&mut list)) };
-        let got = usize::try_from(got).unwrap_or(0);
-        if got == 0 {
-            // Counted a moment ago, none listed now: a layout removed in between, or a failure.
-            tracing::debug!(
-                counted = count,
-                error = %windows::core::Error::from_thread(),
-                "keyboard layouts listed as none: characters the current layout cannot type go by \
-                 Unicode"
-            );
-        }
-        list.truncate(got);
-        list.into_iter().map(from_handle).collect()
+            Vec::new()
+        })
     }
 
     fn vk_for_char(&mut self, ch: u16, hkl: Hkl) -> Option<(u8, u8)> {
@@ -335,6 +341,18 @@ impl Keyboard for WinKeyboard {
     /// view is read, and said.
     fn caps_lock(&mut self) -> bool {
         caps_for_window(focus_window())
+    }
+
+    /// `GetKeyState` from the calling thread: measured right over an ordinary window and an
+    /// administrator's, up to some 60 ms behind a press. Attaching to the window's thread for each key
+    /// would reset its key state, and an administrator's refuses it.
+    fn lock_on(&mut self, lock: LockKey) -> Option<bool> {
+        // No window to type in: the secure desktop, whose keyboard state is not ours to read.
+        focus_window()?;
+        Some(own_toggle(match lock {
+            LockKey::Caps => VK_CAPITAL,
+            LockKey::Num => VK_NUMLOCK,
+        }))
     }
 
     fn request_layout(&mut self, hkl: Hkl) -> Result<(), String> {

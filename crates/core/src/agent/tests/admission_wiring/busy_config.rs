@@ -63,7 +63,7 @@ impl Held {
 fn chosen(strict: bool) -> (Ctx, Arc<crate::game::CaptureModeCell>) {
     let mut c = ctx(strict);
     let _ = c.agent.take_agent_ready(&everybody(), &c.tx);
-    c.control.set_game_only(true).unwrap();
+    c.control.set_game_only(true);
     c.control.set_whole_screen(2, true).unwrap();
     c.control.set_whole_screen(3, true).unwrap();
     let cell = c.agent.game_access.open("s-seen", 2, &everybody());
@@ -204,7 +204,7 @@ async fn the_servers_list_does_not_wait_for_the_config() {
     let policy = c.agent.game_access.policy();
     assert_eq!(policy.whole_screen, [3].into());
     held.with(|_, config| {
-        config.save().unwrap();
+        config.save();
     });
     held.let_go();
     listed_at_last(&c, &[3]).await;

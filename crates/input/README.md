@@ -111,8 +111,10 @@ and a release on the other would strand state.
   (report 4) onto the pixel's centre — the pixel and mapping of the cursor sync's point move
   (`cursor_sync::target_pixel`, `absolute_wire`) — also while a button is held (a drag: the button
   stays on the relative report's collection, the positions come on report 4 with its button field
-  0, and Windows keeps one button state for both). Where HID may not go (blocked, unknown), with the
-  device broken and without the driver it is today's SendInput event. A failed report is not
+  0, and Windows keeps one button state for both; a left button that went down in report 4, see
+  *The left button after typing keys*, is in every position's button field instead). Where HID may
+  not go (blocked, unknown), with the device broken and without the driver it is today's SendInput
+  event. A failed report is not
   replayed (the next `m` replaces it) but leaves the mouse dirty, so the recovery writes the
   relative report's neutral report and a device that takes neither sends the rest of the session to
   SendInput. See *The absolute position and its clicks* below.
@@ -254,14 +256,57 @@ the reason: the target, the device unusable, no driver), a wait that gave up at 
 numbers (`button after an absolute move: the cursor did not show the move in time`), each wait at
 `trace`, and the waits per second in the `cursor sync` line.
 
+**The left button after typing keys.** Windows 10 drops a left press of the relative report (report 3)
+while a typing key the driver holds is down, and for up to 743 ms after it came up: the press never
+reaches Windows' raw input, so neither a window nor a game sees it, and it does not show later either.
+Measured on build 19044, whether another mouse is attached or not; build 26100 drops nothing, and what
+lies between was not measured. The right and the middle button and the wheel go through, and so does the
+left in the absolute report (report 4), or with F5, an arrow, Shift or Ctrl held, or with a key pressed
+by `SendInput`. Why is not known; Windows' protection against accidental touch pad clicks is a guess.
+
+- *The rule* (`drops_left_after_typing`): on a build before 22000 (read as the device opens; unreadable
+  counts as later) a fresh left press goes in report 4 when a typing key is down in the driver's last
+  keyboard report or was let up less than a second ago. Typing keys are usages 0x04–0x38 and 0x54–0x64,
+  taken from the reports themselves, so typed text counts and `SendInput`'s keys do not. In every other
+  case the reports are byte for byte what they were, but for the opening neutrals. Nothing is tried out: a press is never repeated in
+  the other report, which would be a double click where Windows took both.
+- *The report* names no place: X and Y are 0xFFFF, past the logical range, and Windows leaves the cursor
+  where it is.
+- *The opening neutrals*: with the rule on, one neutral report 3 and one neutral report 4 go before the
+  first mouse report of an open device, whatever that is: an earlier run may have left its left button down
+  in either, and only the same report lets it up. They go before the event is judged where it lands: a
+  slow write must not come between that look and the press.
+- *Whose button it is* is chosen at the press and holds till the release: the release goes in the same
+  report, whatever the keys do meanwhile. Report 3 (moves, the wheel, the other buttons) leaves that left
+  out, every absolute move carries it. The planner, the button watch, the game guard and the logs see
+  one set of buttons.
+- *Order*: a left in report 4, down or up, right after an exact relative move could overtake it, so it
+  waits out the 8 ms settling time at the head of the queue; after a camera move it does not. In a
+  session something is kept from (a guest's), a move right behind a left press in report 4 waits as long
+  after it: it could overtake the press, which would land where nobody judged it. In a queue sent at once
+  such a move is dropped, and so is a press right behind it. Any other session's moves wait for nothing.
+  Two different buttons sent one right after the other, each in its own report, may reach Windows in
+  either order: nothing waits for that.
+- *Letting go*: each report's buttons are let go by its own neutral report. Both are tried even if one is
+  refused, and only the refused one is tried again.
+- *Logs* (`debug`): a line as the device opens, with the build and whether the rule is on, and the left
+  presses by report (`relative`, `absolute`) as it closes, with how many buttons waited for a move
+  (`waited`) and how many moves waited behind a press or were dropped there (`moves_waited`,
+  `moves_dropped`); the lines of a session's end have the presses since the device opened. No line of a
+  click says which report it went in, nor that anything waited for that, as it would tell when a typing key
+  was down. Three lines may still differ by it, none with a key: the `warn` on a failed write, which has the
+  report's id; `queued_moves` of the per-second `cursor sync` line; at `trace`, the typing worker's start and
+  exit.
+
 **Short taps.** A key or mouse button the viewer releases through HID sooner than `TAP_MIN_HOLD`
 (30 ms) after its press is released 30 ms after the press: a phone's Enter, Backspace or Delete tap,
 or a tap on the trackpad, sends the down and the up back to back, and a game that polls once a frame
 never saw it. The release waits at the head of the typing queue (below), so everything that comes
 after it — keys, buttons, text, and moves and the wheel too — waits behind it: the next key cannot
 overtake it, and a move cannot drag with the button still down. Each deferral of a button or of the
-viewer's own keys is a `trace` line with a running count, and each burst's total is in its `debug`
-line; a tap of the viewer's keyboard is only counted (below). `ra` drops a waiting release together
+viewer's own keys is a `trace` line with a running count; the burst's `debug` line has those that did
+not wait in the queue first, whose hold is the viewer's. A tap of the viewer's keyboard is a yes or no
+in the layout's line (below). `ra` drops a waiting release together
 with everything it releases.
 
 **Game text on HID** (`src/fakerinput/typing.rs`, `src/fakerinput/layouts.rs`).
@@ -303,11 +348,12 @@ with everything it releases.
   character at a time — modifiers `MODIFIER_LEAD` (10 ms) ahead, the key held `KEY_HOLD` (30 ms),
   `KEY_GAP` (20 ms) before the next; Shift stays down across consecutive capitals. All are named
   constants to tune live. `inject` only queues and returns: the session's event task, which also
-  carries WebRTC, never sleeps. The worker sleeps with the lock released, so a camera turn waits for
-  at most one report.
+  carries WebRTC, never sleeps. The worker sleeps with the lock released; of a
+  long burst about 5 ms goes under one hold of it, then it is free for 1 ms. A full queue sent at
+  once and held wheels go whole, however long they take.
 - *The desktop, before every report*: the worker types unattended, so before every report it writes
-  — a typed key, a hotkey press, a queued event, a held wheel — it looks at the desktop afresh, not
-  from the 100 ms cache. If a UAC prompt, the lock screen, another session or a desktop it cannot
+  — a typed key, a hotkey press, a queued event — it looks at the desktop afresh, not from the 100 ms
+  cache; held wheels go together, on one look. If a UAC prompt, the lock screen, another session or a desktop it cannot
   confirm has the input, everything queued is dropped and everything held released (a key that was
   down gets its release, so it cannot auto-repeat into the prompt); nothing else is written, and a
   queued Enter never confirms a prompt.
@@ -317,9 +363,18 @@ with everything it releases.
   click, a key or a combo waits, everything after it waits too, in order: a click lands where the
   pointer was, and a queued button release is not outrun by a drag. A wheel that comes while the
   typing holds a modifier down (a capital's Shift) would be a Shift+wheel: it waits for the modifier
-  to go up, and the typing lets it up at the next character for it. Queued input is replayed with the
-  gaps it came with, each capped at `MAX_REPLAY_GAP` (1 s): a queued tap stays a tap, a key held
-  900 ms stays held 900 ms. A layout switch pauses the queue, never reorders it.
+  to go up, and the typing lets it up at the next character for it. What waited goes as soon as
+  its turn comes, without the gaps it came with: a tap, or a key held while a line was typed, is held
+  30 ms, and the same key's next press may follow its release at once. Kept gaps would let every wait
+  add up under a stream of moves. A key behind a language chord of the viewer's own waits 30 ms for
+  the layout; behind a typed line, or keys that wait for a layout or a language, one after an Alt or
+  Win release, a click or a Tab waits 150 ms for the window that comes to the front, or the field,
+  though the queue drained meanwhile. So does a phone's text, or the next typed line. Only what goes
+  within 500 ms of the last typed thing (a line, a text, a key that waited for its layout or language)
+  brings that wait: the keys and clicks of a fight do not renew it. While the queue is still behind
+  later than that, the first key after such a release, click or Tab goes as long after it as it came,
+  150 ms at most, once per typed thing: gaps kept behind every click of a fight would keep it late to
+  its end. A layout switch pauses the queue, never reorders it.
 - *Held keys*: every typed report carries the keys and modifiers the panel holds plus the typed key,
   and the held state is restored afterwards; a Shift the panel holds is lifted for a lowercase
   character. Ctrl, Alt or Win held on either path — or Shift held through SendInput, which HID cannot
@@ -336,33 +391,54 @@ with everything it releases.
   it off while the viewer is alive. If the worker thread cannot start, or the queue overflows (1024
   entries; 256 characters — about 13 s of typing — past which a text goes by Unicode in its turn),
   everything queued is sent at once, in order, text by Unicode (after the typing's modifiers go up,
-  and 10 ms later).
+  and 10 ms later). Nothing waits then, so a key or text that would have to wait for a window or field
+  is dropped with all behind it (the wait itself stays for what comes next), and so is the rest once the
+  game's window lost the front in game-only mode.
 - *Logs* never name a character, virtual key, scan code or usage, and say nothing per character or
   per report: which characters were capitals, needed AltGr or a switch is the shape of a password.
   Tests capture every level while typing and check that no typed character appears, and that two
   passwords of one length with capitals and AltGr in different places log the same lines. `debug`:
   the path game text takes when it changes (`game text path`), Caps Lock once per message, each
   layout switch with its method, time and the layouts' language ids (`keyboard layout switched for
-  game text`, or why not), drops, and one `game text typed` line per burst — messages, characters as
-  keys and by Unicode with the reasons, switches and their time, short taps held (the taps are `k`
-  and button releases, never text: `tap_keys` names the viewer's own keys, `k.src`, and
-  `tap_keys_other` counts the rest, with `tap_buttons` and `tap_shortest_ms`). `trace`: per message
+  game text`, or why not; a layout put for the connection is `the connection's`), drops, and one `game text typed` line per burst — messages, characters as
+  keys and by Unicode with the reasons, switches and their time, short taps held (`tap_keys` names
+  the viewer's own keys, `k.src`, with `tap_buttons` and `tap_shortest_ms`; none that waited behind the
+  line, nor a key of its keyboard: their number may be a password's length). `trace`: per message
   and per queued event, never per character.
 
-**The PC's layout follows the viewer's keys** (`src/fakerinput/follow.rs`). A letter that comes as a
+**The PC's layout and locks follow the viewer's keys** (`src/fakerinput/follow.rs`, `locks.rs`). A letter that comes as a
 key (`k`) is chosen by the PC's layout, and the viewer's own may be another. So before a fresh press of
 a printable key, on either path, one decision (`Follow::before_press`): does this physical key, with
-Shift as it is held, make the viewer's character (`k.key`, letter case ignored) on the front window's
-layout? If not, and an installed layout makes it on the same key (the most recently used first), the
-window is asked for that layout and the key goes at once, since Windows hands over the request first.
+Shift as it is held, make the viewer's character (`k.key`, its case too) with the front window's layout
+and Caps Lock? If not, the first of these that makes it is set, and the same key goes: the other Caps
+Lock; an installed layout (the most recently used first); a layout with the other Caps Lock. The window
+is asked for the layout and the key goes at once, since Windows hands over the request first.
 
-- *Not judged*: keys with Ctrl, Alt or Win, the keypad, the viewer's own keys (`k.src`), a repeat, a
-  `key` that is absent or not one character, a window whose layout cannot be read (a console).
+- *Not judged*: keys with Ctrl, Alt or Win, the viewer's own keys (`k.src`), a repeat, a `key` that is
+  absent or not one character, a window whose layout cannot be read (a console).
+- *Caps Lock* goes down and up by the key's own path right before it, with no wait. Its state is a plain
+  `GetKeyState` (right over an administrator's window, up to some 60 ms behind); for `LOCK_SETTLE`
+  (200 ms) after our press the press is believed instead. Not pressed, the case then being let go: the
+  state unknown; a press this window did not take; the state chosen with the viewer's own Caps Lock key,
+  until it is pressed again; a change somebody else made, for `THEIRS_FOR` (60 s) after it and while a
+  person is at the PC. The state the session finds is changed whoever is there, as the layout is. For
+  the same 200 ms no reading is taken for somebody's change (threads read it at different times), and a
+  press shown within 1 s (`LATE_WITHIN`) is still ours. Shift with Caps Lock makes a capital on a Mac and a small letter on Windows: once
+  a letter without Shift has shown the viewer's Caps Lock on, a capital with Shift does not turn the PC's
+  off and back, and comes out small. That is forgotten with any key but a letter or Shift, a click,
+  another window, or 3 s without a letter (`CAPS_KNOWN_FOR`): a password typed again begins with nothing
+  known. Case is let go, and nothing learnt, under a Shift of the viewer's own keys (the keyboard's
+  letters come without it) and when `k.mods` and the PC disagree on Shift.
+- *The keypad*: a digit or the decimal point wants Num Lock on, by the same rules, and no layout. Not
+  under a held keypad digit, which would go up as another key.
+- *A key held* whose virtual key the other layout changes: the layout stays, or the key would go up as
+  another one.
+- *No installed layout has the character on that key*: the viewer's language is put on the PC for the
+  connection (below) and the key waits for it; if none may be put, the key goes as it is.
 - *The request refused* (the game, an administrator's window) or not taken within `REQUEST_SETTLE`
   (300 ms): the language hotkey through the driver, pressed and confirmed as for game text, with the
   key and all that follows waiting in the typing queue. Moves pass meanwhile unless a click or a wheel
-  waits; what waited is replayed without its gaps, but for 30 ms after a language chord of the
-  viewer's own. The viewer's Shift is lifted for the hotkey and put back; with any other key or button
+  waits. The viewer's Shift is lifted for the hotkey and put back; with any other key or button
   held there is no hotkey and the key goes as it is, as it does with no driver.
 - *Another window* takes the front while keys wait, the queue overflows or a write fails: they are
   dropped and everything held is released.
@@ -371,18 +447,63 @@ window is asked for that layout and the key goes at once, since Windows hands ov
   does not count. A layout the hotkey cannot choose (another of the same language) stops only itself.
 - *Put back* at the last session's end by one request, if the window shows the layout we set last,
   or the one before it (our last switch did not land), and nobody was at the PC since our first change
-  (`person_at_pc`, asked before our share of its watch is let go). A switch still on its way at that moment is not put back, nor is anything with a window of
-  AFKLink's own in front.
+  (`person_at_pc`, asked before our share of its watch is let go). A switch still on its way at that
+  moment is not put back, nor is anything with a window of AFKLink's own in front. Caps Lock and Num
+  Lock go back by the same rule, before the driver is closed. **Limit:** a session that ends on the lock
+  screen or an elevation prompt, where neither can be read or pressed, or by a crash, leaves the layout,
+  Caps Lock and Num Lock as they are then: Caps Lock may be on at the PC's password prompt.
 - *AFKLink's own windows*: the core holds input back from them and drops the queue when one comes
   forward (`own_windows`, `release_all`), keys that wait for a layout included. A key that waited in the
   queue and meets one before that drop asks it for no layout; the owner's keys, let through there, are
   followed as anywhere.
-- *Logs*: one line for a window when it loses the front (its first switch, counts by reason) and one
-  for the session; the server gets five of the counts (`layout_follow` in the session's summary).
+- *Logs*: one line for a window when it loses the front (its first switch, and yes or no for each thing
+  that happened there) and one for the session, which counts windows. No count of keys, which would be the
+  length of a password. Neither names a layout. The server gets sixteen of the session's counts (`layout_follow` in the session's summary).
   The language hotkey's setting is said once, at the first session's start; it is read again for each
   switch, silently. Nothing at the moment of a switch or a key, at any level: where a line switches
   shows where a password has its symbols. For the same reason a short tap of the viewer's own keyboard
   has no line of its own, only a count there.
+
+**The viewer's language on the PC** (`src/fakerinput/language.rs` and `language/`). A letter (or two
+different signs) that no installed layout makes on its key has Windows given a language that does, until
+the last session ends. Which one: `table.rs` over `layouts.tsv` (what Windows' own layouts make, written
+by `scripts/layout-table.ts`), by the characters typed in the connection that the PC lacks; never one
+that moves the letters' virtual keys, nor another layout of a language the person has.
+
+- *Where*: for the PC's owner and for guests (`FOR_GUESTS`; a guest's key first passes every check of a
+  guest's input, and is counted apart), on Windows 10 (`ON_WINDOWS_10`) and 11, whether the person has one
+  language (`WITH_ONE_LANGUAGE`) or more; the desktop app alone (`keep_languages`), never the CLI.
+- *The key waits* up to 1.2 s (`PUT_LIMIT`), the window's move to the language included, in the typing
+  queue or, with no driver, in `waiting.rs`; what follows waits behind it. Another window or field, or a
+  release of everything, drops them: nothing of it is sent once that release has returned. Late, they go
+  as they are. A key that was down before the wait goes up at once, or it would repeat, also
+  while the key that has its language waits for the window a click brings; a modifier waits.
+- *A window that refuses the request* learns of the new layout 0.3 to 1.0 s after it is put, and until then
+  the language hotkey goes past it: it is pressed every 120 ms (`LEARN_GAP`) for as long as a press can be
+  seen through in the 1.2 s. In vain, the window is pressed back to the layout it had, the key goes as it
+  is. The window remembers one miss of the connection's language, by such a switch or an ordinary one: the
+  next letter that no other layout has is pressed for once more, by the same rule and with 1.2 s of its
+  own. A second miss, and the window is not taken to that language again until it loses the front; the
+  person's own layouts are switched to there all along. The session's end says how many presses, how long
+  and what came of it.
+- *One a connection*, and one replacement of it by a better one.
+- *Put and taken away* by `InstallLayoutOrTip` of System32's `input.dll` (`keeper.rs`, `system.rs`), on a
+  thread of its own, `afklink-typing-language`. What the call leaves in the person's settings goes back
+  by readings from before and after; what the person changed meanwhile stays, and so does the language
+  if the person made something of it. What each call also writes beside the languages (`record::OUTSIDE`:
+  the display language of the next sign-in, the languages web pages are asked for in) goes back right
+  after the call.
+- *The record* (`record.rs`, `%LOCALAPPDATA%\AFKLink\typing-language.json`) is on the disk before
+  anything changes, the taking away included; the next start finishes a clean-up that was cut short. A
+  language whose key was written at another time than the call the record tells of is the person's, the
+  clock set back included. A file that is not a record of ours, or another account's: nothing is touched and nothing put.
+- *At the end* the window in front goes back first, to its layout from before our first change of it,
+  whoever is at the PC, if we moved it to the language; then the driver is closed, then
+  the language goes. The program's exit and `WM_ENDSESSION` wait for that up to 2 s (`leave_languages`).
+- **Limits:** an edit of the person's in the instant of the call that takes the language away may be
+  undone. Any edit of the list by the person writes our language's key as well, and it stays then as
+  theirs. Languages whose own input is an input method (Japanese, Vietnamese...) are not put.
+- *Logs*: numbers, kinds and reasons at the connection's end; the languages are never named.
 
 **The wheel on HID** (`src/wheel.rs`, `State::wheel_scaled`). The delta is read in notches exactly as
 on the SendInput path — pixels at `HID_PIXELS_PER_NOTCH` for the game wheel (100, the same as
@@ -671,7 +792,9 @@ through the queue a short tap's release waits in, so moves that come meanwhile w
 when that button made at least 3 normal pairs, the release is not a re-send itself, no re-send in
 the last 300 ms, the button was not given up on, the game's window has the front, nothing is held on
 either path (buttons, keys, modifiers), nothing waits in the queue, HID may drive the desktop and the
-device works. Still hidden 250 ms after the re-sent release: a `warn`, and the button is left alone
+device works. A left that went in the absolute report, or would go there now, a typing key pressed since,
+is never sent again: it would be a new click (the
+line says only that this press is not one to send again). Still hidden 250 ms after the re-sent release: a `warn`, and the button is left alone
 until the viewer presses it again. A **missed press** (a button with 3 normal pairs pressed while the
 cursor showed, still held 250 ms later, the cursor never hid) is only logged. «Держать ПКМ» is a
 press with no release: nothing to re-send. `ra`, the game losing the front, a blocked desktop and a
@@ -750,7 +873,7 @@ a Caps Lock press the worker sent), dead keys, AltGr, automatic switching (messa
 then Unicode; the grave hotkey never pressed; a dead hotkey remembered; a same-language layout out of
 reach), held panel keys, rollover, Ctrl/Alt/Win held, mixed Latin and Cyrillic in order, pacing
 timestamps, the barrier (moves behind a queued click, a held button's release before a drag, a wheel
-during a capital), replay with the original gaps, `ra`, a failed write, the desktop turning secure
+during a capital), no lag left behind short taps, `ra`, a failed write, the desktop turning secure
 mid-line (between two reports, too), the repeat stopped once, the key and button tap deferral, the
 non-game routing as before, and log captures showing no typed character and no per-character
 pattern reaches the log. The cursor-sync planner runs against a simulated Windows
@@ -788,7 +911,12 @@ more 250 ms after it (the release 30 ms after the press, moves meanwhile behind 
 helped; nothing with fewer than 3 normal pairs, outside game-only mode, with the game's window not
 in front, a blocked desktop, another button held, «Держать ПКМ» or after `ra`; a re-send that does not
 help warns once and nothing more until the viewer's next press; a missed press is only logged; one
-probe line per change. It never opens a device, calls `SendInput` or moves the real cursor.
+probe line per change. The left button after typing keys (`src/fakerinput/tests/held_key.rs`) runs on a
+fake Windows that keeps the buttons of the two mouse reports apart, drops a left press as Windows 10
+does and stops a test that has the left down in both: which keys count and for how long, drags, both
+buttons in every order, refused reports of either kind, every way of letting go, what an earlier run left
+down, the activation click, the wait behind a relative move, the same log with a typing key and with F5,
+unchanged reports where the rule is off, and random sequences. It never opens a device, calls `SendInput` or moves the real cursor.
 `the_us_layout_answers_as_typing_expects` (ignored; run with `--ignored`) checks the real user32 on
 this PC's English (US) layout, read-only.
 

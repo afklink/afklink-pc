@@ -262,6 +262,7 @@ impl ReachWatch {
             delivered: self.delivered,
             episodes: self.episodes,
             layout: None,
+            queue_max_ms: None,
         }
     }
 

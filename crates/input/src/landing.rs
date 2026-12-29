@@ -16,8 +16,11 @@
 //! the driver sleeps it out, the repeat skips a turn, and a queue sent at once drops it. Only for a
 //! session something is kept from, and only right behind a motion: ours, or one Windows makes itself
 //! of a key under Mouse Keys ([`moved_by_key`]). What this cannot see: a report Windows takes longer
-//! than that to apply, and the step Mouse Keys may make between the look and the press while such a
-//! key is held.
+//! than that to apply, the step Mouse Keys may make between the look and the press while such a key is
+//! held, and, in a session nothing is kept from, a relative move that overtakes the left press before it
+//! when that went in the driver's absolute report; and in any session an absolute move that overtakes the
+//! press before it in the relative report. Where something is kept from the session, a move right
+//! behind such a press waits a settling time too (`fakerinput::HidRuntime::waits_for_left`).
 //!
 //! **The wheel** waits for nothing — the camera and the wheel must not hold each other up, and in our
 //! windows it can only scroll. It is judged at once by the cursor as it shows and by the planner's
@@ -60,7 +63,7 @@ pub(crate) struct Own {
 
 impl Own {
     /// Whether anything is kept from the session: only then is it judged here, and waits.
-    fn applies(&self) -> bool {
+    pub(crate) fn applies(&self) -> bool {
         self.guard.as_ref().is_some_and(|guard| guard.applies())
     }
 }

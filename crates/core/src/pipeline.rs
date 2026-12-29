@@ -128,6 +128,10 @@ pub const CAPTURE_START_FATAL_AFTER: Duration = Duration::from_secs(40);
 /// Nothing captured for this long, with the pipeline healthy, is reported as a still screen.
 pub const STILL_AFTER_MS: u64 = 1_000;
 
+/// The heartbeat's `cursor_hold`. True only in a build whose SCTP library limits its acknowledgements to
+/// the packet: with another, many lost moves outgrow it and the connection fails.
+const ACKS_FIT_A_PACKET: bool = false;
+
 /// How long after a background hold's end the capture started again has to deliver its first
 /// frame before that is worth a warning.
 ///
@@ -521,6 +525,7 @@ impl PipelineHealth {
                 // This build's input moves a visible cursor by exactly the `r` fraction and honours
                 // `r.x`/`r.y` (`afklink_input`'s cursor sync): the viewer steers it 1:1.
                 rel_exact: true,
+                cursor_hold: ACKS_FIT_A_PACKET,
                 // The pipeline knows nothing of the game window; the heartbeat task sets it from
                 // the session's `crate::game::GameStatus`.
                 game: None,
@@ -2933,6 +2938,17 @@ mod tests {
         r.places.input_opened();
         assert_eq!(r.places.take_outbox().len(), 1);
         r
+    }
+
+    /// On the wire only from a build whose acknowledgements fit a packet.
+    #[test]
+    fn cursor_hold_is_on_the_wire_as_the_library_allows() {
+        let health = PipelineHealth::new(Instant::now());
+        let (hb, _) = health.heartbeat(Instant::now(), 0, 1080, 30);
+        let json = afklink_protocol::AgentDataMessage::Heartbeat(hb).to_json();
+        let json: serde_json::Value = serde_json::from_str(&json.unwrap()).unwrap();
+        let said = ACKS_FIT_A_PACKET.then_some(serde_json::Value::Bool(true));
+        assert_eq!(json.get("cursor_hold"), said.as_ref(), "{json}");
     }
 
     /// What the heartbeat says of the pipeline at `ms`: the fields the viewer reads as trouble.

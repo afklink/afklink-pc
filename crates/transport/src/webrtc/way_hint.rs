@@ -5,8 +5,8 @@
 
 use super::*;
 
-/// From the first answer. By then the PC's own relay has had its nine seconds, and the viewer still
-/// waits: its own limit is thirty.
+/// From the first answer. By then the PC's own relay has had both its tries, fourteen seconds, and the
+/// viewer still waits: its own limit is thirty.
 pub(super) const HINT_AFTER: Duration = Duration::from_secs(15);
 /// STUN servers that must be silent, so that one that is down blames nobody.
 const SILENT_SERVERS: usize = 2;

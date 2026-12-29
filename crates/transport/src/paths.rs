@@ -849,6 +849,17 @@ impl PathBook {
         self.paths.iter().find(|p| p.remote == remote)
     }
 
+    /// Whether a datagram just counted from `remote` may be the viewer's: a check has come from there,
+    /// or the book is full and has no room to know. Entries are never dropped, so after several ICE
+    /// restarts the viewer itself may be past [`MAX_PATHS`]. It keeps out a stray packet, not somebody
+    /// who tries: neither a check's header nor the filling of the book is authenticated.
+    pub(crate) fn may_be_viewer(&self, remote: SocketAddr) -> bool {
+        match self.path(remote) {
+            Some(p) => p.evidence().first_heard.is_some(),
+            None => self.paths.len() >= MAX_PATHS,
+        }
+    }
+
     /// Where the viewer's latest DTLS or RTP/RTCP datagram came from, and when.
     pub(crate) fn last_data(&self) -> Option<(SocketAddr, Instant)> {
         self.last_data
@@ -1376,6 +1387,29 @@ mod tests {
     }
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    /// An address no check has come from is not the viewer's, unless the book is full: then the viewer
+    /// itself may be past its end.
+    #[test]
+    fn an_address_past_a_full_book_may_be_the_viewers() {
+        let t0 = Instant::now();
+        let mut book = PathBook::default();
+        let data = record(23, 1, &[0; 32]);
+        let stranger = addr("192.0.2.1:9");
+        book.note(Dir::In, None, stranger, &data, t0);
+        assert!(!book.may_be_viewer(stranger), "no check from there");
+        assert!(!book.may_be_viewer(addr("192.0.2.2:9")), "room left");
+        for port in 1..MAX_PATHS as u16 {
+            let from = SocketAddr::from(([198, 51, 100, 7], port));
+            book.note(Dir::In, None, from, &data, t0);
+        }
+        assert_eq!(book.paths().len(), MAX_PATHS);
+        let late = addr("203.0.113.5:9");
+        book.note(Dir::In, None, late, &data, t0);
+        assert!(book.path(late).is_none());
+        assert!(book.may_be_viewer(late));
+        assert!(!book.may_be_viewer(stranger), "listed, and still no check");
+    }
 
     /// A DTLS 1.2 record: content type, version 1.2, epoch, sequence number 0, then `body`.
     fn record(content_type: u8, epoch: u16, body: &[u8]) -> Vec<u8> {

@@ -288,6 +288,9 @@ pub struct ArmedSlot {
     /// The window it shows: the one filling it, else its game's launcher window under the launcher
     /// rule — handle and process (`WindowTable::shown_window`).
     pub window: Option<(usize, u32)>,
+    /// `window` is the game's own, not its launcher's, and the windows could be read
+    /// (`WindowTable::verdict`).
+    pub own_window: bool,
     /// No window and no process of its own: what the closed-window rule acts on (`starting` is not).
     pub closed: bool,
 }
@@ -1944,8 +1947,12 @@ impl PlacesCell {
         let Target::Slot(slot) = st.target.clone() else {
             return None;
         };
+        let window = table.shown_window(&slot);
+        let seen = table.verdict(&slot);
+        let own = seen.window.filter(|_| !seen.launcher);
         Some(ArmedSlot {
-            window: table.shown_window(&slot),
+            window,
+            own_window: window.is_some() && window == own.map(|w| (w.hwnd, w.pid)),
             closed: table.state(&slot, &[]) == Some(SlotState::Closed),
             slot,
         })

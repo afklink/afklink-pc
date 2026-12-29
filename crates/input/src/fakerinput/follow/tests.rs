@@ -12,6 +12,9 @@ use super::super::typing::{LanguageHotkey, LSHIFT, MAX_QUEUED_JOBS};
 use super::super::{Host, Target};
 use super::*;
 
+mod language;
+mod locks;
+
 const UK: Hkl = Hkl(0x0422_0422);
 /// The harness's first foreground window.
 const WINDOW: usize = 0x10;
@@ -68,7 +71,7 @@ fn asked(h: &Harness) -> usize {
     h.world().requests().len()
 }
 
-fn totals(h: &Harness) -> Totals {
+fn totals(h: &Harness) -> Marks<u32> {
     lock(&h.rt.typist.follow).totals()
 }
 
@@ -260,7 +263,7 @@ fn a_request_that_did_not_take_gets_one_hotkey_try() {
     h.run();
     assert_eq!(typed(&h), "зззз", "nothing is lost");
     assert_eq!((asked(&h), hotkeys(&h)), (1, 1), "then it is left alone");
-    assert_eq!(totals(&h).unchanged, 3);
+    assert_eq!(totals(&h).unchanged, 1);
     assert_eq!(totals(&h).requests_ignored, 1);
 }
 
@@ -311,7 +314,7 @@ fn another_window_during_the_wait_gets_nothing_and_nothing_stays_held() {
     h.world().foreground = 0;
     h.run();
     assert!(h.world().usages().is_empty(), "no window has the focus");
-    assert_eq!(totals(&h).dropped, 2);
+    assert_eq!(totals(&h).dropped, 1);
 }
 
 #[test]
@@ -516,9 +519,18 @@ fn without_the_driver_the_request_works_and_a_refusal_changes_nothing() {
         let follow = Arc::clone(&h.rt.typist.follow);
         let now = h.now;
         let sendinput = super::super::fake::FakeSendInput::of(h);
-        without_driver(&follow, h.rt.host.keyboard(), &sendinput, &event, now);
+        without_driver(
+            &follow,
+            h.rt.host.keyboard(),
+            &sendinput,
+            &event,
+            Asker::Nobody,
+            now,
+        );
         sendinput.inject(&event).unwrap();
         wait(h, 310);
+        // Let go of.
+        h.world().sendinput_down.clear();
     };
     let mut h = on(RU);
     press(&mut h, "KeyP", "p");
@@ -531,7 +543,7 @@ fn without_the_driver_the_request_works_and_a_refusal_changes_nothing() {
     press(&mut h, "KeyP", "p");
     press(&mut h, "KeyA", "a");
     assert_eq!(typed(&h), "зф");
-    assert_eq!(totals(&h).no_driver, 2);
+    assert_eq!(totals(&h).no_driver, 1);
 
     let mut h = on(RU);
     h.world().takes_request = false;
@@ -539,7 +551,7 @@ fn without_the_driver_the_request_works_and_a_refusal_changes_nothing() {
         press(&mut h, "KeyP", "p");
     }
     assert_eq!(typed(&h), "ззз");
-    assert_eq!((asked(&h), totals(&h).unchanged), (1, 2));
+    assert_eq!((asked(&h), totals(&h).unchanged), (1, 1));
 }
 
 /// Types one letter that switches Russian to US, and lets 5 s pass.
@@ -757,7 +769,7 @@ fn another_layout_of_the_language_does_not_stop_the_other_languages() {
     tap(&mut h, "Digit3", "£");
     up(&mut h, "ShiftLeft");
     h.run();
-    assert_eq!((totals(&h).same_language, hotkeys(&h)), (2, 0));
+    assert_eq!((totals(&h).same_language, hotkeys(&h)), (1, 0));
     tap(&mut h, "KeyA", "ф");
     h.run();
     assert_eq!((typed(&h).as_str(), hotkeys(&h)), ("##ф", 1));
@@ -884,7 +896,7 @@ fn the_servers_counts_are_whole_and_absent_without_keys() {
     tap(&mut h, "KeyP", "p");
     h.run();
     let expected = LayoutFollowCounts {
-        not_switched: 2,
+        not_switched: 1,
         ..LayoutFollowCounts::default()
     };
     assert_eq!(counts(&h), Some(expected));
@@ -1126,7 +1138,14 @@ fn without_the_driver_our_window_is_not_asked_for_a_layout_either() {
         let event = event("KeyA", Some("ф"), true);
         let sendinput = fake::FakeSendInput::of(&h);
         let now = h.now;
-        without_driver(&follow, h.rt.host.keyboard(), &sendinput, &event, now);
+        without_driver(
+            &follow,
+            h.rt.host.keyboard(),
+            &sendinput,
+            &event,
+            Asker::Nobody,
+            now,
+        );
         let asked: &[usize] = if front == OWN_WINDOW { &[] } else { &[OTHER] };
         assert_eq!(h.world().requested, asked);
     }

@@ -2,21 +2,23 @@
 //! UDP does not reach the viewer.
 //!
 //! The direct way starts alone. At a deadline ([`Ways::due`]) the relay is opened beside it, and its
-//! candidate trickled; from then both are open to the viewer, and the first to connect wins. The
-//! other's socket and candidate go at once. A direct way that is silent while the viewer is heard
-//! through the relay is withdrawn before that: str0m prefers it, and would send DTLS into it.
+//! candidate trickled; from then both are open to the viewer, and the first to connect wins. A relay
+//! that did not open is tried once more, [`OPEN_LIMIT`] after the first try began. The loser's socket
+//! and candidate go at once. A direct way that is silent while the viewer is heard through the relay is
+//! withdrawn before that: str0m prefers it, and would send DTLS into it.
 //!
 //! [`PeerLoop::judge_ways`] is the one place that decides any of this. What the viewer's ICE says of
 //! itself, `failed` included, is not asked: a late candidate brings it back.
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 
 use afklink_protocol::PcRelay;
 use str0m::net::Transmit;
 
 use super::*;
-use crate::relay::{Datagram, Relay, RelayEnd};
+use crate::relay::{Datagram, Relay, RelayEnd, OPEN_LIMIT};
 
 /// From our first answer to the relay, with no ICE.
 pub(super) const NO_ICE: Duration = Duration::from_secs(4);
@@ -31,15 +33,26 @@ enum Own {
     #[default]
     Off,
     /// The direct way has until the deadline.
-    Waiting(PcRelay),
-    /// At most the relay's own five seconds.
+    Waiting(Try),
+    /// At most [`OPEN_LIMIT`].
     Opening(Pin<Box<dyn Future<Output = Opened> + Send>>),
     /// Offered to the viewer.
     Open(Offered),
 }
 
-/// The relay, and its address if nothing there answered.
-type Opened = (Result<Relay>, Option<Ipv4Addr>);
+/// One of the two tries to open the relay.
+pub(super) struct Try {
+    named: PcRelay,
+    /// 1 or 2.
+    attempt: u8,
+    /// When the first one began.
+    began: Option<Instant>,
+    /// The relay answered something, in this try or the one before.
+    answered: Arc<AtomicBool>,
+}
+
+/// The relay, and the try that has ended.
+type Opened = (Result<Relay>, Try);
 
 struct Offered {
     relay: Relay,
@@ -70,7 +83,7 @@ pub(super) struct Ways {
     pub(super) direct_dtls: bool,
     /// The direct candidates are withdrawn: nothing may bring one back.
     pub(super) direct_withdrawn: bool,
-    /// The relay was tried and nothing there ever answered: its address.
+    /// The relay was tried, no try is going on, and nothing there answered in any: its address.
     pub(super) unreached: Option<Ipv4Addr>,
     /// The local address of str0m's last DTLS or media datagram.
     pub(super) sent_from: Option<SocketAddr>,
@@ -78,8 +91,14 @@ pub(super) struct Ways {
 
 impl Ways {
     pub(super) fn new(named: Option<PcRelay>, mid: Option<String>) -> Self {
+        let first = |named| Try {
+            named,
+            attempt: 1,
+            began: None,
+            answered: Arc::default(),
+        };
         Self {
-            own: named.map_or(Own::Off, Own::Waiting),
+            own: named.map_or(Own::Off, |named| Own::Waiting(first(named))),
             mid,
             ..Self::default()
         }
@@ -120,9 +139,11 @@ impl Ways {
         ice: Option<Instant>,
     ) -> Option<(Instant, &'static str)> {
         match &self.own {
-            Own::Waiting(_) => Some(match ice {
-                Some(ice) => (ice + NO_DTLS, "no_dtls"),
-                None => (from + NO_ICE, "no_ice"),
+            Own::Waiting(next) => Some(match (next.began, ice) {
+                // From the first one's start: a relay that refused at once gets time to recover.
+                (Some(began), _) => (began + OPEN_LIMIT, "second_try"),
+                (None, Some(ice)) => (ice + NO_DTLS, "no_dtls"),
+                (None, None) => (from + NO_ICE, "no_ice"),
             }),
             Own::Open(it) if !self.direct_dtls && !self.direct_withdrawn => {
                 let heard = it.heard?;
@@ -166,12 +187,16 @@ impl PeerLoop {
             return false;
         };
         match std::mem::take(&mut self.ways.own) {
-            Own::Waiting(named) => {
-                tracing::info!(elapsed_ms, why, id = %named.id, "own relay: opening");
+            Own::Waiting(mut this) => {
+                let (attempt, id) = (this.attempt, &this.named.id);
+                tracing::info!(elapsed_ms, attempt, why, %id, "own relay: opening");
+                this.began.get_or_insert(now);
+                // The hint does not go by the first try while the second is going on.
+                self.ways.unreached = None;
                 let opening = async move {
-                    let (ip, answered) = (named.relay_ip, Arc::default());
-                    let opened = Relay::open(&named.creds, ip, &answered).await;
-                    (opened, (!answered.load(Ordering::Relaxed)).then_some(ip))
+                    let (creds, ip) = (&this.named.creds, this.named.relay_ip);
+                    let opened = Relay::open(creds, ip, &this.answered).await;
+                    (opened, this)
                 };
                 self.ways.own = Own::Opening(Box::pin(opening));
                 false
@@ -282,14 +307,22 @@ impl PeerLoop {
         Ok(None)
     }
 
-    /// The opening came to its end: offer the relay to the viewer, unless it is too late for it.
-    async fn offer_relay(&mut self, (opened, unreached): Opened) {
+    /// The opening came to its end: offer the relay to the viewer, unless it is too late for it. Not
+    /// opened the first time, it gets its second try.
+    async fn offer_relay(&mut self, (opened, this): Opened) {
         self.ways.own = Own::Off;
-        self.ways.unreached = unreached;
-        let elapsed_ms = self.elapsed_ms();
+        let silent = !this.answered.load(Ordering::Relaxed);
+        self.ways.unreached = silent.then_some(this.named.relay_ip);
+        let (elapsed_ms, attempt) = (self.elapsed_ms(), this.attempt);
         let relay = match opened {
             Ok(relay) => relay,
-            Err(e) => return tracing::warn!(elapsed_ms, "own relay: not opened: {e:#}"),
+            Err(e) => {
+                tracing::warn!(elapsed_ms, attempt, "own relay: not opened: {e:#}");
+                if attempt == 1 {
+                    self.ways.own = Own::Waiting(Try { attempt: 2, ..this });
+                }
+                return;
+            }
         };
         let (address, way, connected) = (relay.address(), relay.way, self.connected);
         relay.set_ufrag(&self.rtc.direct_api().local_ice_credentials().ufrag);
@@ -308,7 +341,7 @@ impl PeerLoop {
         };
         // First: the candidate names that answer's ufrag, and is what the answer waited for.
         self.release_held_answer("relay_opened").await;
-        tracing::info!(elapsed_ms, %address, ?way, "own relay: open and offered");
+        tracing::info!(elapsed_ms, attempt, %address, ?way, "own relay: open and offered");
         let ice = trickled(&candidate, self.ways.mid.clone());
         self.ways.relayed = Some(address);
         self.ways.own = Own::Open(Offered {

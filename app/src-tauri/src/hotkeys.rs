@@ -1,7 +1,7 @@
-//! The owner's hotkeys on this PC: «Прервать сеанс» (Ctrl+F3 by default) ends every session
-//! without pausing, «Приостановить доступ» (Ctrl+Shift+F3) is the kill switch. They work whether
-//! the window is open, hidden or in the tray: registered with Windows (`RegisterHotKey`), not with
-//! the window.
+//! The owner's hotkeys on this PC: «Прервать сеанс» (Ctrl+Alt+Backspace by default) ends every
+//! session without pausing, «Приостановить доступ» (Ctrl+Alt+P) is the kill switch.
+//! They work whether the window is open, hidden or in the tray: registered with Windows
+//! (`RegisterHotKey`), not with the window.
 //!
 //! One thread of its own holds the registrations — they belong to the thread that made them — and
 //! runs a message loop: `WM_HOTKEY` from Windows, and an "apply" message from the window's commands
@@ -100,6 +100,15 @@ impl Hotkeys {
                  used until the owner sets one"
             );
         }
+        for action in HotkeyAction::ALL {
+            if cfg.displaced(action) {
+                tracing::info!(
+                    action = action.as_str(),
+                    "hotkeys: the other action's own combination is this one's default; this one \
+                     takes the other's default"
+                );
+            }
+        }
         let combos = combos_of(cfg);
         Self {
             guard,
@@ -195,10 +204,19 @@ impl Hotkeys {
         }
     }
 
+    /// A capture in Settings begins or ends.
+    pub(crate) fn capture(&self, active: bool) {
+        self.apply(None, Some(active), "capture", true);
+    }
+
+    /// Whether Settings is recording a hotkey now.
+    pub(crate) fn capturing(&self) -> bool {
+        lock(&self.shared.want).capture
+    }
+
     /// The window was hidden: a capture still on ends here (the owner cannot finish it).
     pub(crate) fn window_hidden(&self) {
-        let capturing = lock(&self.shared.want).capture;
-        if capturing {
+        if self.capturing() {
             tracing::debug!("hotkeys: capture ended by itself: the window was hidden");
             self.apply(None, Some(false), "window hidden during a capture", false);
         }
@@ -253,7 +271,9 @@ fn key_label(code: &str) -> String {
 }
 
 /// Every check a combination from the window passes before it is bound: the rules of
-/// [`Combo::check`], a key Windows has, and not the other action's combination.
+/// [`Combo::check`], a key Windows has, and not the other action's combination. An action standing
+/// on this one's default only because this one holds its own (`HotkeysConfig::displaced`) moves
+/// with the change, so it is judged by where it ends up: «По умолчанию» here frees both.
 fn validate(
     action: HotkeyAction,
     combo: &Combo,
@@ -264,7 +284,14 @@ fn validate(
     let Some(vk) = probe.vk(&combo.code) else {
         return Err(Invalid::UnknownKey.as_str());
     };
-    if let Some(other) = cfg.binding(action.other()) {
+    let other = if cfg.displaced(action.other()) {
+        let mut next = cfg.clone();
+        next.set(action, Some(combo));
+        next.binding(action.other())
+    } else {
+        cfg.binding(action.other())
+    };
+    if let Some(other) = other {
         let same_key = probe.vk(&other.code) == Some(vk);
         if same_key && other.mods() == combo.mods() {
             return Err("duplicate");
@@ -304,7 +331,7 @@ fn parse_action(action: &str) -> Result<HotkeyAction, String> {
 }
 
 /// Bind `action` to `combo` (`None`: off) after the checks, save config.json and register it.
-/// Refused: nothing changes. Saved or not, the change holds for this run (a failed save is warned).
+/// Refused: nothing changes. The change holds from now on, whenever the file takes it.
 fn change(
     control: &AgentControl,
     hotkeys: &Hotkeys,
@@ -331,17 +358,14 @@ fn change(
         }
         let off = cfg.hotkeys.binding(action).is_none();
         let default = cfg.hotkeys.is_default_for(action);
-        if let Err(e) = cfg.save() {
-            tracing::warn!(
-                action = action.as_str(),
-                "hotkeys: the change holds for this run but was not saved to config.json: {e:#}"
-            );
-        }
+        let other_default = cfg.hotkeys.is_default_for(action.other());
+        cfg.save();
         tracing::info!(
             action = action.as_str(),
             why,
             off,
             default,
+            other_default,
             "hotkeys: the owner changed a combination"
         );
         combos_of(&cfg.hotkeys)
@@ -441,7 +465,7 @@ pub(crate) async fn hotkey_capture(app: AppHandle, active: bool) -> Result<Hotke
                 "ends: registrations back"
             }
         );
-        hotkeys.apply(None, Some(active), "capture", true);
+        hotkeys.capture(active);
         let cfg = lock(&control.config).hotkeys.clone();
         Ok(hotkeys.dto(&cfg))
     })
@@ -800,6 +824,14 @@ mod tests {
     fn labels_say_the_keys_as_printed() {
         assert_eq!(label(&combo("Ctrl+Shift+F3"), &UsKeyboard), "Ctrl+Shift+F3");
         assert_eq!(label(&combo("Ctrl+Alt+KeyQ"), &UsKeyboard), "Ctrl+Alt+Q");
+        assert_eq!(
+            label(&HotkeyAction::EndSession.default_combo(), &UsKeyboard),
+            "Ctrl+Alt+Backspace"
+        );
+        assert_eq!(
+            label(&HotkeyAction::Pause.default_combo(), &UsKeyboard),
+            "Ctrl+Alt+P"
+        );
         assert_eq!(label(&combo("Win+Digit1"), &UsKeyboard), "Win+1");
         assert_eq!(label(&combo("Ctrl+ArrowUp"), &UsKeyboard), "Ctrl+Up");
         assert_eq!(label(&combo("Alt+Numpad5"), &UsKeyboard), "Alt+Num 5");
@@ -811,7 +843,8 @@ mod tests {
         let ok = |text: &str| validate(HotkeyAction::EndSession, &combo(text), &cfg, &UsKeyboard);
         assert_eq!(ok("Ctrl+Alt+KeyQ"), Ok(()));
         assert_eq!(ok("F9"), Ok(()));
-        assert_eq!(ok("Ctrl+Shift+F3"), Err("duplicate"), "the pause's default");
+        assert_eq!(ok("Ctrl+F3"), Ok(()), "free for the owner to choose");
+        assert_eq!(ok("Ctrl+Alt+KeyP"), Err("duplicate"), "the pause's default");
         let shift_q = Combo {
             ctrl: false,
             alt: false,
@@ -838,6 +871,51 @@ mod tests {
         assert_eq!(
             validate(HotkeyAction::Pause, &modifier, &cfg, &UsKeyboard),
             Err("unknown_key")
+        );
+    }
+
+    /// «Прервать сеанс» was set to what is the pause's default now, so the pause stands on the
+    /// free one. From there: recording the same again and «По умолчанию» are taken (the pause goes
+    /// back to its own); the pause cannot go back while its default is held.
+    #[test]
+    fn an_action_moved_by_the_others_choice_does_not_block_the_way_back() {
+        let mut cfg = HotkeysConfig::default();
+        cfg.set(
+            HotkeyAction::EndSession,
+            Some(&HotkeyAction::Pause.default_combo()),
+        );
+        assert_eq!(
+            combos_of(&cfg),
+            [
+                Some(HotkeyAction::Pause.default_combo()),
+                Some(HotkeyAction::EndSession.default_combo())
+            ]
+        );
+        let ok = |action, combo: &Combo| validate(action, combo, &cfg, &UsKeyboard);
+        assert_eq!(
+            ok(
+                HotkeyAction::EndSession,
+                &HotkeyAction::Pause.default_combo()
+            ),
+            Ok(()),
+            "what it has already"
+        );
+        assert_eq!(
+            ok(
+                HotkeyAction::EndSession,
+                &HotkeyAction::EndSession.default_combo()
+            ),
+            Ok(()),
+            "back to its default"
+        );
+        assert_eq!(
+            ok(HotkeyAction::Pause, &HotkeyAction::Pause.default_combo()),
+            Err("duplicate")
+        );
+        cfg.reset(HotkeyAction::EndSession);
+        assert_eq!(
+            combos_of(&cfg),
+            HotkeyAction::ALL.map(|a| Some(a.default_combo()))
         );
     }
 
@@ -888,7 +966,7 @@ mod tests {
         assert_eq!(
             dto.end_session,
             HotkeyDto {
-                label: Some("Ctrl+F3".into()),
+                label: Some("Ctrl+Alt+Backspace".into()),
                 is_default: true,
                 state: "ok"
             }

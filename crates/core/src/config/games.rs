@@ -678,12 +678,7 @@ pub fn change_game_line(
         "config: the main view's line about a game: its mark"
     );
     if changed {
-        if let Err(e) = c.save() {
-            tracing::warn!(
-                "the main view's line about a game not saved to config.json: {e:#}; in force until \
-                 exit"
-            );
-        }
+        c.save();
     }
     changed
 }
@@ -1096,10 +1091,7 @@ impl Config {
         }
         self.mirror();
         if changed {
-            // In force for this run either way; not saved only means the migration repeats.
-            if let Err(e) = self.save() {
-                tracing::warn!("config: the settled game list not saved: {e:#}");
-            }
+            self.save();
         }
     }
 }

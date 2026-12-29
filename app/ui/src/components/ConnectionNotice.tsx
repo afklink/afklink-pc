@@ -34,17 +34,46 @@ export const WAY_HINT_TEXT: Record<WayHint, { text: TranslationKey; hint: Transl
   pc_network: { text: "app.statusPcNetwork", hint: "app.statusPcNetworkAbout" },
 };
 
+/** What the toast says: one thing at a time. */
+export type Notice =
+  | { says: "refusal"; refusal: Refusal }
+  | { says: "offline" }
+  | { says: "unsaved" }
+  | { says: "way"; hint: WayHint };
+
+type NoticeStatus = Pick<StatusDto, "refusal" | "offline" | "settings_unsaved" | "way_hint">;
+
 /**
- * The line under the toast's words, or undefined: only while the toast itself says the refusal
- * (`ConnectionNotice` stands down for the zone's), or what keeps people out, which is said after a
- * refusal and after no link. The hero makes room by it (`StatusHero`).
+ * Which of them wins on the main view, or null: a refusal, settings not on the disk yet — the pause
+ * is pressed here, and a missing link is said under the monitor as well — no link, then what keeps
+ * people out. A refusal the zone is showing leaves no toast at all.
  */
+export function noticeOf(
+  { refusal, offline, settings_unsaved, way_hint }: NoticeStatus,
+  refusalInZone: boolean,
+): Notice | null {
+  if (refusal !== null) return refusalInZone ? null : { says: "refusal", refusal };
+  if (settings_unsaved) return { says: "unsaved" };
+  if (offline) return { says: "offline" };
+  return way_hint ? { says: "way", hint: way_hint } : null;
+}
+
+/** The line under the toast's words, or undefined. The hero makes room by it (`StatusHero`). */
 export function noticeHint(
-  { refusal, offline, way_hint }: Pick<StatusDto, "refusal" | "offline" | "way_hint">,
+  status: NoticeStatus,
   refusalInZone: boolean,
 ): TranslationKey | undefined {
-  if (refusal !== null) return refusalInZone ? undefined : REFUSAL_HINT[refusal];
-  return way_hint && !offline ? WAY_HINT_TEXT[way_hint].hint : undefined;
+  const notice = noticeOf(status, refusalInZone);
+  switch (notice?.says) {
+    case "refusal":
+      return REFUSAL_HINT[notice.refusal];
+    case "unsaved":
+      return "app.statusUnsavedAbout";
+    case "way":
+      return WAY_HINT_TEXT[notice.hint].hint;
+    default:
+      return undefined;
+  }
 }
 
 /**
@@ -97,12 +126,18 @@ const PRESS_HOLD_MS = 500;
  * (`refusalInZone`), rather than say it twice with two buttons (the owner's call). Once the list is
  * known, from wherever, the zone shows it, and a refusal is the toast's again.
  *
- * Last, with the link up and no refusal: why nobody could reach this PC (`StatusDto.way_hint`), with
- * what to do under it and no press. The agent takes it back.
+ * Without a refusal: settings that are not on the disk yet (`StatusDto.settings_unsaved`), before
+ * «Нет связи»; with the link up, why nobody could reach this PC (`StatusDto.way_hint`). Each of the
+ * two has a line under it and no press. The agent takes them back.
+ *
+ * The screens behind the main view, where settings are changed, show the unsaved one alone, whatever
+ * the link is (`UnsavedNotice`).
  */
 export function ConnectionNotice({
   offline,
   refusal,
+  unsaved,
+  fullDrive,
   wayHint,
   refusalInZone,
   onRetried,
@@ -112,6 +147,10 @@ export function ConnectionNotice({
   /** The link has been down long enough to say so (`StatusDto.offline`). */
   offline: boolean;
   refusal: Refusal | null;
+  /** A changed setting is only in memory (`StatusDto.settings_unsaved`). */
+  unsaved: boolean;
+  /** The drive that has no room for it (`StatusDto.settings_full_drive`). */
+  fullDrive: string | null;
   /** Why nobody could reach this PC (`StatusDto.way_hint`). */
   wayHint: WayHint | null;
   /** The zone under the hero is showing this refusal: no toast for it. */
@@ -165,15 +204,18 @@ export function ConnectionNotice({
 
   // Amber belongs to the pairing request's countdown alone: a link that is down is an Ash mark (it
   // heals by itself), a refusal a Cut one (it waits for the owner).
-  // A refusal the zone is showing leaves no toast at all (not the offline one either).
+  const notice = noticeOf(
+    { refusal, offline, settings_unsaved: unsaved, way_hint: wayHint },
+    refusalInZone,
+  );
   let toast: ToastSpec | null = null;
-  if (refusal !== null && !standDown) {
-    const action = refusalAction(refusal);
-    const hint = REFUSAL_HINT[refusal];
+  if (notice?.says === "refusal") {
+    const action = refusalAction(notice.refusal);
+    const hint = REFUSAL_HINT[notice.refusal];
     toast = {
-      id: refusal,
+      id: notice.refusal,
       icon: <TriangleAlert className="text-danger" />,
-      text: t(REFUSAL_TEXT[refusal]),
+      text: t(REFUSAL_TEXT[notice.refusal]),
       hint: hint && t(hint),
       // Words alone on the buttons: with an icon in «Повторить» the refusal's own words are cut in
       // the 340 px window. «Обновить» for `outdated`: the server does not speak this build's
@@ -191,24 +233,60 @@ export function ConnectionNotice({
           </Button>
         ) : undefined,
     };
-  } else if (refusal === null && offline) {
+  } else if (notice?.says === "offline") {
     toast = {
       id: "offline",
       icon: <CloudOff className="text-muted" />,
       text: t("app.statusDisconnected"),
     };
-  } else if (refusal === null && wayHint !== null) {
+  } else if (notice?.says === "unsaved") {
+    toast = unsavedToast(t, fullDrive);
+  } else if (notice?.says === "way") {
     toast = {
-      id: wayHint,
+      id: notice.hint,
       icon: <TriangleAlert className="text-muted" />,
-      text: t(WAY_HINT_TEXT[wayHint].text),
-      hint: t(WAY_HINT_TEXT[wayHint].hint),
+      text: t(WAY_HINT_TEXT[notice.hint].text),
+      hint: t(WAY_HINT_TEXT[notice.hint].hint),
     };
   }
 
   return (
     <ToastViewport className={className}>
       <Toast toast={toast} />
+    </ToastViewport>
+  );
+}
+
+/**
+ * Settings not on the disk yet, on the main view and on the screens behind it alike. Under it what to
+ * do when that is known for certain, a full drive; otherwise what a restart would cost.
+ */
+function unsavedToast(t: ReturnType<typeof useT>, fullDrive: string | null): ToastSpec {
+  return {
+    id: "unsaved",
+    icon: <TriangleAlert className="text-muted" />,
+    text: t("app.statusUnsaved"),
+    hint: fullDrive
+      ? t("app.statusUnsavedFull", { drive: fullDrive })
+      : t("app.statusUnsavedAbout"),
+  };
+}
+
+/**
+ * That toast on a screen behind the main view: a row between the top row and the scrolling content,
+ * as wide as the content, and no room at all while there is nothing to say.
+ */
+export function UnsavedNotice({
+  unsaved,
+  fullDrive,
+}: {
+  unsaved: boolean;
+  fullDrive: string | null;
+}) {
+  const t = useT();
+  return (
+    <ToastViewport className="shrink-0 px-5 not-empty:pb-3">
+      <Toast toast={unsaved ? unsavedToast(t, fullDrive) : null} />
     </ToastViewport>
   );
 }

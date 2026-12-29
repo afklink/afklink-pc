@@ -102,7 +102,8 @@ impl Viewer {
         assert!(held.keys.is_empty() && held.modifiers == 0, "{what}");
         assert_eq!(self.h.rt.state.mouse.buttons(), 0, "{what}");
         let w = self.h.world();
-        assert_eq!(w.device_buttons, 0, "{what}: the device's buttons");
+        let device = (w.device_buttons, w.absolute_buttons);
+        assert_eq!(device, (0, 0), "{what}: the device's buttons, by report");
         if let Some((_, mods, keys)) = w.keyboard_reports().last() {
             assert!(*mods == 0 && keys.is_empty(), "{what}: the device's keys");
         }
@@ -1017,10 +1018,10 @@ fn the_camera_and_the_wheel_keep_going_while_a_line_is_typed() {
     assert_eq!(timeline, play(false));
 }
 
-/// A press that waited to settle must not shorten what is held after it: not at all once a text was
-/// typed in between, and otherwise by no more than that wait.
+/// A key pressed behind a press that settled is let go when the viewer lets it go: its hold is shorter
+/// by what it waited, never longer, and never under the minimum.
 #[test]
-fn a_hold_behind_a_press_that_settled_keeps_its_length() {
+fn a_hold_behind_a_press_that_settled_ends_on_time() {
     for typed in [true, false] {
         let mut v = Viewer::guest(false);
         v.h.world().cursor.as_mut().unwrap().sim.showing = false;
@@ -1042,9 +1043,13 @@ fn a_hold_behind_a_press_that_settled_keeps_its_length() {
         v.h.run();
         let reports = v.h.world().keyboard_reports();
         let w = reports.iter().find(|r| r.2 == [0x1a]).unwrap().0;
-        let held = reports.last().unwrap().0 - w;
-        let least = if typed { 250 } else { 242 };
-        assert!((least..=250).contains(&held), "typed {typed}: {held} ms");
+        let up = reports.last().unwrap().0;
+        if typed {
+            assert_eq!(up - w, 30, "both waited behind the line");
+        } else {
+            assert_eq!(up, 250);
+            assert!(w <= 38, "after the settling and the click's hold: {w} ms");
+        }
     }
 }
 
@@ -1155,8 +1160,11 @@ fn a_click_after_a_named_move_and_a_hands_way_back_goes() {
 /// wait for nothing at all.
 #[test]
 fn a_stream_of_moves_with_clicks_loses_none() {
-    let play = |v: &mut Viewer, moving: bool| {
+    let play = |v: &mut Viewer, moving: bool, typing: bool| {
         v.h.world().cursor.as_mut().unwrap().sim.showing = false;
+        if typing {
+            v.windows_10_typing();
+        }
         let mut button = false;
         for n in 0..408_u64 {
             v.h.at(100 + n * 8);
@@ -1172,20 +1180,24 @@ fn a_stream_of_moves_with_clicks_loses_none() {
         }
         v.h.at(100 + 408 * 8 + 10);
         assert!(!v.h.rt.typist.has_work(), "it kept up");
+        if typing {
+            v.route(key("Digit1", 0)).unwrap();
+        }
         v.all_up("the stream");
         let timeline = v.h.world().device_timeline();
         let order: Vec<_> = timeline.iter().map(|t| t.1.clone()).collect();
         (timeline, order)
     };
-    for moving in [true, false] {
+    for (moving, typing) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut free = Viewer::guest(false);
         free.own = Own::default();
-        let (timeline, order) = play(&mut free, moving);
+        let (timeline, order) = play(&mut free, moving, typing);
         let mut owner = Viewer::new(ViewerRole::Owner, true);
-        assert_eq!(play(&mut owner, moving).0, timeline, "the owner: no wait");
+        let owners = play(&mut owner, moving, typing).0;
+        assert_eq!(owners, timeline, "the owner: no wait");
         let mut guest = Viewer::guest(false);
-        let (late, kept) = play(&mut guest, moving);
-        assert_eq!(kept, order, "a guest, moving {moving}");
+        let (late, kept) = play(&mut guest, moving, typing);
+        assert_eq!(kept, order, "a guest, moving {moving}, typing {typing}");
         if !moving {
             assert_eq!(late, timeline, "nothing of ours moved: no wait");
         }
@@ -1276,6 +1288,148 @@ fn a_press_behind_a_move_in_a_queue_sent_at_once_is_dropped() {
     }
 }
 
+impl Viewer {
+    /// Windows 10, a typing key held: the left button goes in report 4, and a relative move right behind
+    /// a press may overtake it.
+    fn windows_10_typing(&mut self) {
+        self.h.windows_10();
+        self.h.world().moves_overtake = true;
+        self.route(key("Digit1", 1)).unwrap();
+        self.h.at(50);
+        self.h.world().landed.clear();
+    }
+
+    /// The key comes up, and [`Self::ends`].
+    fn ends_typing(&mut self, elsewhere: &[&str], what: &str) {
+        self.route(key("Digit1", 0)).unwrap();
+        self.ends(elsewhere, what);
+        assert_eq!(self.h.world().lefts_dropped, 0, "{what}");
+    }
+
+    /// The left presses Windows took: the report each came in.
+    fn lefts(&self) -> Vec<u8> {
+        let w = self.h.world();
+        let presses = w.button_edges.iter().filter(|e| e.2 == 1 && e.3);
+        presses.map(|e| e.1).collect()
+    }
+
+    /// `events` in a queue that is full, so all of it is sent at once.
+    fn flood(&mut self, events: &[InputMessage]) {
+        self.queue_opens();
+        for event in events {
+            self.route(event.clone()).unwrap();
+        }
+        while self.h.rt.typist.queue.len() < MAX_QUEUED_JOBS {
+            self.route(UP).unwrap();
+        }
+        self.route(UP).unwrap();
+    }
+}
+
+/// The ways from beside our window onto it: by hand, in two steps, and by name.
+fn onto_it() -> [Vec<InputMessage>; 3] {
+    let half = rel(HAND / 2.0, None);
+    [vec![rel(HAND, None)], vec![half.clone(), half], vec![OVER]]
+}
+
+/// A left in report 4 is judged as any other press: right behind a move onto our window it is dropped,
+/// with no window of ours there it lands.
+#[test]
+fn a_left_after_typing_keys_behind_a_move_onto_our_window_does_not_land_in_it() {
+    for way in [Way::Driver, Way::Queued] {
+        for moves in onto_it() {
+            for ours in [true, false] {
+                let what = format!("{way:?}, {moves:?}, ours {ours}");
+                let mut v = Viewer::guest(ours);
+                v.windows_10_typing();
+                let mut burst = moves.clone();
+                burst.extend([DOWN, UP]);
+                v.burst(way, &burst);
+                let (x, _) = v.h.cursor_at();
+                assert!((2000..3000).contains(&x), "{what}: {x}");
+                let gone: &[&str] = if ours { &[] } else { &["press"] };
+                v.ends_typing(gone, &what);
+                let by: &[u8] = if ours { &[] } else { &[4] };
+                assert_eq!(v.lefts(), by, "{what}");
+            }
+        }
+    }
+}
+
+/// The other way round: a press beside our window, and right behind it the move onto it, which could
+/// overtake a press of the other report. It waits, so the press lands where it was judged; and it still
+/// goes. Where nothing is kept from the session nothing waits.
+#[test]
+fn a_move_onto_our_window_does_not_overtake_the_left_before_it() {
+    for way in [Way::Driver, Way::Queued] {
+        for moves in onto_it() {
+            let what = format!("{way:?}, {moves:?}");
+            let play = |v: &mut Viewer| {
+                v.windows_10_typing();
+                let mut burst = vec![DOWN];
+                burst.extend(moves.clone());
+                burst.push(UP);
+                v.burst(way, &burst);
+                let (x, _) = v.h.cursor_at();
+                assert!((2000..3000).contains(&x), "{what}: {x}");
+                let w = v.h.world();
+                let press = w.button_edges.iter().find(|e| e.2 == 1).unwrap().0;
+                let line = w.device_timeline();
+                let moved = line
+                    .iter()
+                    .find(|t| t.0 >= press && (t.1 == "r" || t.1 == "a1"));
+                moved.unwrap().0 - press
+            };
+            let mut v = Viewer::guest(true);
+            assert_eq!(play(&mut v), 8, "{what}: the settling time");
+            v.ends_typing(&["press"], &what);
+            assert_eq!(v.lefts(), [4], "{what}");
+
+            let mut owner = Viewer::new(ViewerRole::Owner, true);
+            assert_eq!(play(&mut owner), 0, "{what}: the owner");
+        }
+    }
+    // A numbered one is not said to show before it goes.
+    let mut v = Viewer::guest(true);
+    v.windows_10_typing();
+    let numbered = InputMessage::Rel {
+        dx: 0.001,
+        dy: 0.0,
+        s: Some(7),
+        x: None,
+        y: None,
+    };
+    v.burst(Way::Driver, &[DOWN, numbered]);
+    assert_eq!(v.h.world().queued_moves, [7], "once");
+}
+
+/// A queue sent at once can wait for nothing: a left behind a move goes nowhere, whoever's the window
+/// is; nor does a move behind a left, nor what was pressed behind that move.
+#[test]
+fn a_left_after_typing_keys_in_a_queue_sent_at_once_lands_nowhere() {
+    for moves in onto_it() {
+        for ours in [true, false] {
+            let what = format!("{moves:?}, ours {ours}");
+            let mut v = Viewer::guest(ours);
+            v.windows_10_typing();
+            let mut burst = moves.clone();
+            burst.extend([DOWN, UP]);
+            v.flood(&burst);
+            v.ends_typing(&[], &what);
+
+            let mut v = Viewer::guest(ours);
+            v.windows_10_typing();
+            let mut burst = vec![DOWN];
+            burst.extend(moves.clone());
+            burst.extend([UP, DOWN, UP]);
+            v.flood(&burst);
+            v.ends_typing(&["press"], &format!("{what}, the press first"));
+            assert_eq!(v.h.cursor_at(), (1000, 1000), "{what}: the move is dropped");
+            assert_eq!(v.lefts(), [4], "{what}");
+        }
+    }
+}
+
 /// An activation click right behind a camera move: a motion not shown yet would carry it off its
 /// pixel. It waits that out.
 #[test]
@@ -1350,6 +1504,89 @@ fn a_bare_release_over_our_window_is_not_sent() {
             v.burst(way, &[BESIDE, down, OVER, up]);
             assert_eq!(released(&v), [OWN_WINDOW], "{way:?}, button {b}: a drag's");
             v.all_up("a drag");
+        }
+    }
+}
+
+/// Behind a typed line, keys that came 20 ms apart go in one step. What changes right after the first
+/// of them is seen before the second: it does not go, and the first is let go.
+#[test]
+fn a_change_in_the_middle_of_one_step_stops_the_rest_of_it() {
+    use super::fake::{Happens, World};
+    let burst = |mut v: Viewer, happens: Happens, stops: bool, what: &str| {
+        v.send(text("ab", Some(true)));
+        for (n, code) in ["KeyQ", "KeyE", "KeyR"].into_iter().enumerate() {
+            v.h.at(10 + 20 * n as u64);
+            v.send(key(code, 1));
+        }
+        v.h.at(70);
+        v.send(DOWN);
+        // The line has one report to come; then the first key.
+        v.h.world().then = Some((2, happens));
+        v.h.at(100);
+        let w = v.h.world();
+        let downs: Vec<_> = w.key_downs().into_iter().skip(2).collect();
+        let all = [(100, 0, 0x14), (100, 0, 0x08), (100, 0, 0x15)];
+        assert_eq!(downs, all[..if stops { 1 } else { 3 }], "{what}");
+        assert_eq!(w.landed.contains(&("press", OTHERS)), !stops, "{what}");
+        assert_eq!(w.device_buttons, u8::from(!stops), "{what}");
+        drop(w);
+        assert!(!v.h.rt.typist.has_work(), "{what}");
+        if stops {
+            v.nothing_held(what);
+        }
+    };
+    let guest = || Viewer::guest(false);
+    burst(guest(), Box::new(|_| ()), false, "nothing changes");
+    let blocked = |w: &mut World| w.target = Target::Blocked;
+    burst(guest(), Box::new(blocked), true, "the desktop is blocked");
+    let ours = |w: &mut World| w.foreground = OWN_WINDOW;
+    burst(guest(), Box::new(ours), true, "our window comes forward");
+    let fails = |w: &mut World| w.failures.push_back(true);
+    burst(guest(), Box::new(fails), true, "a write fails");
+    for drops in [false, true] {
+        let v = Viewer::new(ViewerRole::Owner, true);
+        v.h.world().foreground = OWN_WINDOW;
+        let role = v.role.clone();
+        let happens = move |w: &mut super::fake::World| {
+            if drops {
+                role.put(ViewerRole::Guest);
+            } else {
+                w.foreground = 0x10;
+            }
+        };
+        burst(v, Box::new(happens), drops, "the role");
+    }
+    let v = Viewer::new(ViewerRole::Owner, true);
+    let trust = v.trust.clone();
+    let opens = move |_: &mut World| trust.open_question();
+    burst(v, Box::new(opens), true, "the reset question");
+}
+
+/// The first press of an open device sends the opening neutrals, and the driver may take its time: what is
+/// under the cursor by then is what counts. Our window comes there meanwhile: the press is dropped. Nothing
+/// comes: it lands.
+#[test]
+fn the_first_press_is_judged_after_the_opening_neutrals() {
+    for neutral in [1, 2] {
+        for comes in [true, false] {
+            let what = format!("neutral {neutral}, comes {comes}");
+            let mut v = Viewer::guest(false);
+            v.windows_10_typing();
+            {
+                let mut w = v.h.world();
+                w.write_takes = std::time::Duration::from_millis(40);
+                let over = move |w: &mut super::fake::World| {
+                    if comes {
+                        w.ours_at = vec![(0, 0, 3600, 2400)];
+                    }
+                };
+                w.then_mouse = Some((neutral, Box::new(over)));
+            }
+            v.burst(Way::Driver, &[DOWN, UP]);
+            let gone: &[&str] = if comes { &[] } else { &["press"] };
+            v.ends_typing(gone, &what);
+            assert_eq!(v.lefts().len(), gone.len(), "{what}");
         }
     }
 }

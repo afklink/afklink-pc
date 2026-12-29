@@ -81,6 +81,14 @@ export const AGENT_CRASH_EXITS: readonly AgentExitKind[] = ["panic", "crash"];
 export const PREVIOUS_RECORD_STATES = ["found", "missing", "unreadable"] as const;
 export type PreviousRecordState = (typeof PREVIOUS_RECORD_STATES)[number];
 
+/**
+ * Why settings did not reach the disk (`agent_started.settings_save.why`): no room on it; Windows lets
+ * no new file into the folder (its rights, or a program that guards it); the file alone is held by
+ * another program or read-only; anything else, a write that only took long included.
+ */
+export const SETTINGS_SAVE_REASONS = ["no_space", "no_access", "held", "other"] as const;
+export type SettingsSaveReason = (typeof SETTINGS_SAVE_REASONS)[number];
+
 /* --- the viewer's client ------------------------------------------------------------------- */
 
 /**
@@ -169,6 +177,99 @@ export type ViewerInputMode = (typeof VIEWER_INPUT_MODES)[number];
 /** The viewer's keyboard (`usage.keyboard_ms`): hidden, the system keyboard with the strip, the sheet. */
 export const KEYBOARD_STATES = ["hidden", "typing", "full"] as const;
 export type KeyboardState = (typeof KEYBOARD_STATES)[number];
+
+/**
+ * What a press of an on-screen game key is counted under (`usage.cell_presses`): the preset the keys'
+ * profile was made from (`none`: from none) and the touch mode, as `l2.pads`. A new preset is added
+ * here in the change that brings it: a server that does not know a group drops it.
+ */
+export const CELL_PRESETS = ["l2", "l2w", "l2e", "mmo", "arpg", "none"] as const;
+export type CellPreset = (typeof CELL_PRESETS)[number];
+export const CELL_MODES = ["direct", "trackpad", "pads"] as const;
+export type CellMode = (typeof CELL_MODES)[number];
+export type CellGroup = `${CellPreset}.${CellMode}`;
+
+/** How the phone is held, for what is counted apart by it (`usage.cells_ms`, `usage.jump_key_ms`). */
+export const PHONE_HOLDS = ["upright", "side"] as const;
+export type PhoneHold = (typeof PHONE_HOLDS)[number];
+
+/**
+ * What the phone's jump key is, for `usage.jump_key_ms`: `jump` goes back to the previous place, `plus`
+ * (one place in quick access) opens the overview, at the same spot.
+ */
+export const JUMP_KEYS = ["jump", "plus"] as const;
+export type JumpKeyKind = (typeof JUMP_KEYS)[number];
+export type JumpKeyGroup = `${JumpKeyKind}.${PhoneHold}`;
+
+/**
+ * Why the app did not take a touch of the jump key as a switch (`usage.jump_refused`): `blocked` — the
+ * input is closed, a switch is under way (a second tap while the first one's goes on too), or the place
+ * it goes to is not ready yet; `moved` — that place changed under the finger; `gesture` — another gesture
+ * is under way; `trouble` — the place is in trouble, the overview opened instead; `deck` — the switch was
+ * asked for and not taken. Not here: a finger that slid off the key (the person's own change of mind), a
+ * key that went from under it (no place left to go to), and a switch taken that the PC then refused
+ * (`place_switch_fails`).
+ */
+export const JUMP_REFUSALS = ["blocked", "moved", "gesture", "trouble", "deck"] as const;
+export type JumpRefusal = (typeof JUMP_REFUSALS)[number];
+
+/**
+ * The keys of the viewer's own keyboard (`usage.sheet_keys`), by name: its keys and modifiers, its
+ * shortcuts as the PC gets them («Alt+Tab» is `Ctrl+Alt+Tab`), «Вставить» (`Paste`), «⋯» (`Pages`)
+ * and the key between it and the system keyboard (`Keyboard`). No key that types a letter or a digit
+ * has a name here: one would be `letter` or `digit`, never which (a password may be typed there);
+ * anything else unknown is `other`.
+ */
+export const SHEET_KEYS = [
+  "Escape",
+  "Tab",
+  "Ctrl",
+  "Alt",
+  "Shift",
+  "Win",
+  "ArrowLeft",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowRight",
+  "Enter",
+  "Backspace",
+  "Delete",
+  "Space",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F5",
+  "F6",
+  "F7",
+  "F8",
+  "F9",
+  "F10",
+  "F11",
+  "F12",
+  "Ctrl+C",
+  "Ctrl+V",
+  "Ctrl+X",
+  "Ctrl+Z",
+  "Ctrl+A",
+  "Ctrl+S",
+  "Ctrl+Alt+Tab",
+  "Alt+F4",
+  "Win+D",
+  "Win+R",
+  "Ctrl+Shift+Escape",
+  "Paste",
+  "Pages",
+  "Keyboard",
+  "letter",
+  "digit",
+  "other",
+] as const;
+export type SheetKey = (typeof SHEET_KEYS)[number];
 
 /**
  * The card over a black picture that says what became of the game (`usage.game_cards`): which one was
@@ -449,8 +550,9 @@ export type ConnectRowHolder = (typeof CONNECT_ROW_HOLDERS)[number];
  *
  *   overview  a PC's row in the open viewer's overview, or the busy PC's question that answers such
  *             a connect
+ *   strip     a PC's row in the computer's strip beside the picture («Ещё ПК»), or that question after it
  */
-export const CONNECT_VIAS = ["overview"] as const;
+export const CONNECT_VIAS = ["overview", "strip"] as const;
 export type ConnectVia = (typeof CONNECT_VIAS)[number];
 
 /** Where «Подключить все» was pressed: the list of PCs, or the bot's button. */
@@ -747,8 +849,12 @@ export const TELEMETRY_LIMITS = {
   episodes: 100,
   /** Rungs in `summary.rung_s` (keyed by encoded height). */
   rungs: 16,
+  /** Different cells in one session's `usage.cell_presses`, all its groups together. */
+  cellSpots: 200,
   /** Milliseconds within a session (an episode's `at_ms`, `dur_ms`, a usage counter): 30 days. */
   sessionMs: 2_592_000_000,
+  /** Milliseconds from a relative move sent to the cursor report that shows it (`usage.move_ack`). */
+  moveAckMs: 60_000,
   /** Seconds a summary counts (`rung_s`, `freeze_s`): 30 days. */
   sessionSeconds: 2_592_000,
   /** Milliseconds of an attempt from the tap (`marks`, `outcome_ms`, `first_presented_ms`): an hour. */

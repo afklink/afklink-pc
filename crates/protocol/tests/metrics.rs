@@ -18,10 +18,11 @@ use afklink_protocol::metrics::{
     ended_detail, is_end_detail_code, AgentEvent, AgentEventKind, AgentExitKind,
     AgentSessionSummary, CaptureMode, DriverInstallOutcome, DriverState, GameLine, GameLineAct,
     InputPath, LayoutFollowCounts, PairingPanelCode, PairingPanelEnd, PauseSource, PcSettingKey,
-    PeerStage, PreviousRecord, QualityProfileSource, SessionEpisodeKind, UpdateOutcome,
-    CANDIDATE_KINDS, COUNT_MAX, DRIVER_CODE_MAX, DRIVER_CODE_MIN, DTLS_VERDICTS, ENCODE_MS_P95_MAX,
-    END_DETAIL_CODE_MAX, EPOCH_MS_MAX, QUALITY_PROFILE_LABEL_MAX, RELAY_TRANSPORTS, SESSION_MS_MAX,
-    SESSION_SECONDS_MAX, SHORT_ID_MAX, SUMMARY_EPISODES_MAX, UPTIME_SECONDS_MAX,
+    PeerStage, PreviousRecord, QualityProfileSource, SessionEpisodeKind, SettingsSave,
+    SettingsSaveWhy, UpdateOutcome, CANDIDATE_KINDS, COUNT_MAX, DRIVER_CODE_MAX, DRIVER_CODE_MIN,
+    DTLS_VERDICTS, ENCODE_MS_P95_MAX, END_DETAIL_CODE_MAX, EPOCH_MS_MAX, QUALITY_PROFILE_LABEL_MAX,
+    RELAY_TRANSPORTS, SESSION_MS_MAX, SESSION_SECONDS_MAX, SETTINGS_SAVES_MAX, SHORT_ID_MAX,
+    SUMMARY_EPISODES_MAX, UPTIME_SECONDS_MAX,
 };
 use afklink_protocol::AgentToServer;
 use serde_json::Value;
@@ -348,11 +349,11 @@ fn the_summary_bounds_are_the_contracts() {
     let layout = summary["layout_follow"]["properties"]
         .as_object()
         .expect("layout_follow's fields");
-    assert_eq!(layout.len(), 5);
+    assert_eq!(layout.len(), 16);
     for (name, field) in layout {
         assert_eq!(field["maximum"], COUNT_MAX, "{name}");
     }
-    for bad in 0..5 {
+    for bad in 0..16 {
         let n = |i| if i == bad { COUNT_MAX + 1 } else { COUNT_MAX };
         let refused = AgentSessionSummary {
             layout_follow: Some(LayoutFollowCounts {
@@ -361,6 +362,17 @@ fn the_summary_bounds_are_the_contracts() {
                 no_layout: n(2),
                 not_switched: n(3),
                 dropped: n(4),
+                caps_set: n(5),
+                num_set: n(6),
+                lang_put: n(7),
+                lang_not_put: n(8),
+                lang_late: n(9),
+                lang_left: n(10),
+                lang_persons: n(11),
+                lang_wrong: n(12),
+                letters_move: n(13),
+                lang_put_guest: n(14),
+                lang_put_synced: n(15),
             }),
             ..AgentSessionSummary::default()
         };
@@ -404,9 +416,10 @@ fn the_summary_bounds_are_the_contracts() {
     use afklink_protocol::metrics::PcRelayWay::{Tcp, Tls, Udp};
     let ways = [Udp, Tcp, Tls].map(|way| serde_json::json!(way));
     assert_eq!(summary["pc_relay"]["enum"], serde_json::json!(ways));
+    assert_eq!(summary["input_queue_max_ms"]["maximum"], SESSION_MS_MAX);
     let fields = summary.as_object().expect("the summary's properties").len();
     assert_eq!(
-        fields, 24,
+        fields, 25,
         "the summary grew a field: mirror it in AgentSessionSummary"
     );
 
@@ -527,6 +540,18 @@ fn the_agent_event_shapes_are_the_contracts() {
         records
     );
     assert_eq!(started["properties"]["pc_restarted"]["type"], "boolean");
+    let reasons: Vec<String> = SettingsSaveWhy::ALL
+        .iter()
+        .map(|r| r.as_str().into())
+        .collect();
+    assert_eq!(ts_list(&metrics, "SETTINGS_SAVE_REASONS"), reasons);
+    assert_eq!(
+        schema_enum(&started["properties"]["settings_save"]["properties"]["why"]),
+        reasons
+    );
+    for why in SettingsSaveWhy::ALL {
+        assert_eq!(serde_json::to_value(why).unwrap(), why.as_str());
+    }
     // Both optional: a build before them, and a start that cannot tell, leave them out.
     let required = started["required"].to_string();
     assert!(!required.contains("previous_record"), "{required}");
@@ -590,6 +615,51 @@ fn agent_started_previous_record_and_restart_on_the_wire() {
         o.remove("previous_record");
         o.remove("pc_restarted");
         o.remove("type");
+    }
+    let older: AgentEvent = serde_json::from_value(wire).expect("an older entry");
+    assert_eq!(older, bare);
+}
+
+/// `agent_started.settings_save`: the wire's names, left out when there is nothing to say, its counts
+/// held to the contract's bounds, and an entry written before it still reads.
+#[test]
+fn agent_started_settings_save_on_the_wire() {
+    let text = read(&["fixtures", "agent-to-server", "agent_event_started.json"]);
+    let AgentToServer::AgentEvent(fixture) = serde_json::from_str(&text).expect("an agent_event")
+    else {
+        panic!("agent_event_started.json is not an agent_event");
+    };
+    let with = |counts: Option<(u32, u32, bool)>| {
+        let mut e = fixture.clone();
+        if let AgentEventKind::AgentStarted { settings_save, .. } = &mut e.event {
+            *settings_save = counts.map(|(failed, recovered, left)| SettingsSave {
+                failed,
+                recovered,
+                left,
+                why: SettingsSaveWhy::NoSpace,
+            });
+        }
+        e
+    };
+    let said = with(Some((2, 1, true)));
+    let mut wire = serde_json::to_value(&said).unwrap();
+    assert_eq!(
+        wire["settings_save"],
+        serde_json::json!({ "failed": 2, "recovered": 1, "left": true, "why": "no_space" })
+    );
+    assert_eq!(said.check(), Ok(()));
+    let max = SETTINGS_SAVES_MAX;
+    assert_eq!(with(Some((max, max, false))).check(), Ok(()));
+    for bad in [(0, 0, true), (max + 1, 0, true), (1, max + 1, false)] {
+        assert!(with(Some(bad)).check().is_err(), "{bad:?}");
+    }
+    let bare = with(None);
+    assert!(serde_json::to_value(&bare)
+        .unwrap()
+        .get("settings_save")
+        .is_none());
+    if let Some(o) = wire.as_object_mut() {
+        o.remove("settings_save");
     }
     let older: AgentEvent = serde_json::from_value(wire).expect("an older entry");
     assert_eq!(older, bare);

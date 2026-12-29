@@ -78,6 +78,7 @@ use afklink_game_helper::{
 use afklink_i18n::{Locale, NativeText};
 use afklink_protocol::PlaceGaveUp;
 
+use crate::forgotten_window::{self, Forgotten};
 use crate::game_only::{self, GameOnlyDto, PickedWindow};
 
 mod setup;
@@ -1538,6 +1539,8 @@ impl Platform for Native {
 /// its record names; a learned launcher is offered after it: the update first, the file then.
 struct Watch {
     on: bool,
+    /// The signal is really set: the last write of it was to set it, and succeeded.
+    set: bool,
     reason: String,
     off_since: Option<Instant>,
     sessions: Vec<String>,
@@ -1576,10 +1579,20 @@ impl Drop for Held {
 /// `None`: the event was not made — said once, not tried again until another window is wanted.
 struct Named {
     front: HelperFront,
-    _event: Option<platform::Signal>,
+    event: Option<platform::Signal>,
 }
 
 impl Watch {
+    /// The window the helper is really told to bring forward: the signal is set, nothing holds it
+    /// off, and the event that names the window was made.
+    fn signalled(&self) -> Option<HelperFront> {
+        let named = self
+            .front
+            .as_ref()
+            .filter(|_| self.set && self.held.is_none())?;
+        named.event.as_ref().map(|_| named.front)
+    }
+
     /// The one decision on the name: the window `front` (`HelperSessions::front`) is named to the
     /// helper whatever the signal is — the helper looks at names only while the signal is set —
     /// the old name closed before the new one is made. The helper follows a name only for a window
@@ -1612,10 +1625,7 @@ impl Watch {
                 None
             }
         };
-        self.front = Some(Named {
-            front: new,
-            _event: event,
-        });
+        self.front = Some(Named { front: new, event });
     }
 
     /// The one decision on the launch events: `Launch.<i>` ([`launch_name`]) is held for exactly
@@ -1863,11 +1873,16 @@ impl GameHelper {
                 None
             }
         };
-        let helper = Self::new(control, sid, dir, signal, Arc::new(Native));
+        let helper = Self::new(control.clone(), sid, dir, signal, Arc::new(Native));
         let watcher = helper.clone();
+        let forgotten = Forgotten::new(Box::new(forgotten_window::App {
+            app: app.handle().clone(),
+            control,
+            helper: helper.clone(),
+        }));
         if let Err(e) = std::thread::Builder::new()
             .name("afklink-game-helper".into())
-            .spawn(move || watcher.watch())
+            .spawn(move || watcher.watch(forgotten))
         {
             tracing::error!(
                 "game helper: its thread did not start ({e}); the signal stays off in this run"
@@ -1916,6 +1931,7 @@ impl GameHelper {
             }),
             watch: Mutex::new(Watch {
                 on: false,
+                set: false,
                 reason: "not decided yet".into(),
                 off_since: None,
                 sessions: Vec::new(),
@@ -1935,7 +1951,8 @@ impl GameHelper {
         }))
     }
 
-    fn watch(self) {
+    /// `forgotten`: our main window forgotten in front of the game, looked at after each decision.
+    fn watch(self, mut forgotten: Forgotten) {
         self.mirror();
         self.refresh("the app started");
         let (fit, game_only) = self.fit_with(|c| c.game_only);
@@ -1978,7 +1995,8 @@ impl GameHelper {
             // Every look (half a second): Scryde's loader lives about 3.5 s after the game starts.
             self.learn(&mut learner);
             self.check_pending();
-            self.evaluate("");
+            let seen = self.evaluate("");
+            forgotten.look(seen.as_ref());
             std::thread::sleep(WATCH_EVERY);
         }
     }
@@ -2151,12 +2169,7 @@ impl GameHelper {
                 ""
             }
         );
-        if let Err(e) = config.save() {
-            tracing::warn!(
-                "game helper: the learned launcher not saved to config.json: {e:#}; in force until \
-                 exit"
-            );
-        }
+        config.save();
     }
 
     /// The helper's new lines into this app's log.
@@ -2673,8 +2686,10 @@ impl GameHelper {
     }
 
     /// Decide the signal now and set it; log a change with its reason (`why`: what asked). Then what
-    /// the sessions' heartbeats say of the helper's launch ([`launch_at`]).
-    pub(crate) fn evaluate(&self, why: &str) {
+    /// the sessions' heartbeats say of the helper's launch ([`launch_at`]). The sessions it was
+    /// decided from — reading them again would take the launches queued since — or `None` when
+    /// nothing was decided here.
+    pub(crate) fn evaluate(&self, why: &str) -> Option<HelperSessions> {
         let now = Instant::now();
         // One look at the sessions — the count of live ones and the lists from the same snapshot,
         // so the reason never says «0 live» beside a session in game-only. Only connected
@@ -2698,7 +2713,7 @@ impl GameHelper {
         if watch.turn != turn {
             // Decided from the record or the list as they were: the hold's own decision stands.
             tracing::debug!("game helper: a hold began or ended meanwhile: not decided from here");
-            return;
+            return None;
         }
         let new_session = sessions.iter().any(|id| !watch.sessions.contains(id));
         let held = watch.held;
@@ -2738,6 +2753,7 @@ impl GameHelper {
                 Some(signal) => signal.set(on),
                 None => Err("no signal in this run".to_string()),
             };
+            watch.set = on && applied.is_ok();
             match applied {
                 Ok(()) => tracing::info!(
                     sessions = ?sessions,
@@ -2817,6 +2833,12 @@ impl GameHelper {
         }
         watch.reason = reason;
         watch.sessions = sessions;
+        Some(seen)
+    }
+
+    /// The window the helper is told to bring forward now ([`Watch::signalled`]). A short lock.
+    pub(crate) fn signalled(&self) -> Option<HelperFront> {
+        lock(&self.0.watch).signalled()
     }
 
     /// Start the task if it is installed and not running: the owner may run it, no prompt.
@@ -2933,11 +2955,7 @@ impl GameHelper {
         if afklink_core::places::PLACES_ENABLED {
             self.0.control.take_game_policy(&config, what);
         }
-        if let Err(e) = config.save() {
-            tracing::warn!(
-                "game helper: {what} not saved to config.json: {e:#}; in force until exit"
-            );
-        }
+        config.save();
     }
 
     fn run_setup(&self, action: &setup::Action, owner: Option<usize>) -> Outcome {
@@ -3378,7 +3396,9 @@ impl GameHelper {
             .edit_game(game, GameEdit::Remove, &programs_apart);
         match held {
             Some(held) => drop(held),
-            None => self.evaluate("a game was removed"),
+            None => {
+                self.evaluate("a game was removed");
+            }
         }
         // The config's lock let go before the event is written.
         let after = rule_flags(&lock(&self.0.control.config));
@@ -4873,6 +4893,7 @@ mod tests {
     fn a_launch_event_is_held_exactly_while_wanted() {
         let mut watch = Watch {
             on: false,
+            set: false,
             reason: String::new(),
             off_since: None,
             sessions: Vec::new(),
@@ -5216,9 +5237,7 @@ mod tests {
             live,
             connected: live,
             game_only: (0..n).map(|i| format!("s{i}")).collect(),
-            game_only_connecting: Vec::new(),
-            front: None,
-            launch: Vec::new(),
+            ..HelperSessions::default()
         }
     }
 
@@ -5399,8 +5418,7 @@ mod tests {
             connected: 1,
             game_only: Vec::new(),
             game_only_connecting: vec!["guest".to_string()],
-            front: None,
-            launch: Vec::new(),
+            ..HelperSessions::default()
         };
         let why = decide(&connecting, true, true, None).unwrap_err();
         assert!(
@@ -5441,6 +5459,7 @@ mod tests {
         let named = |f: HelperFront| front_named(f.pid, f.hwnd as usize).unwrap();
         let mut watch = Watch {
             on: false,
+            set: false,
             reason: String::new(),
             off_since: None,
             sessions: Vec::new(),
@@ -5464,7 +5483,7 @@ mod tests {
         // SAFETY: a named mutex with the default security, not owned; closed below.
         let squat = unsafe { CreateMutexW(None, false, &name) }.unwrap();
         watch.name(Some(a), &Native);
-        assert!(watch.front.as_ref().is_some_and(|n| n._event.is_none()));
+        assert!(watch.front.as_ref().is_some_and(|n| n.event.is_none()));
         // SAFETY: the test's own handle.
         unsafe { CloseHandle(squat) }.unwrap();
         watch.name(Some(a), &Native);
@@ -6715,8 +6734,7 @@ mod tests {
             assert_eq!(answers, [0, 1, 2].map(|_| (refused(), refused())));
             assert_eq!(config_bytes(&rig), before);
             rig.control
-                .set_game_binding(Some(GameBinding::new(r"Games\Third.exe", "W\nX")))
-                .unwrap();
+                .set_game_binding(Some(GameBinding::new(r"Games\Third.exe", "W\nX")));
             let config = lock(&rig.control.config);
             assert_eq!(config.game().unwrap().exe_path, r"Games\Third.exe");
         }
@@ -7092,6 +7110,44 @@ mod tests {
             lock(&helper.0.watch).off_since = None;
             helper.evaluate("a test's look");
             told(helper)
+        }
+
+        /// Wanted on is not set: only a write that succeeded, with the window's name made and no
+        /// hold, says the helper brings that window forward; one that turned it off
+        /// does not, though the window is still named. The sessions come back from the look.
+        #[test]
+        fn the_helper_is_signalled_only_by_a_write_that_succeeded() {
+            let rig = both(GameRule::Launch);
+            live(&rig);
+            let helper = rig.helper.clone();
+            // No signal in this run: every write of it fails.
+            assert!(told_anew(&helper).0, "wanted on");
+            assert_eq!(helper.signalled(), None);
+            let seen = helper.evaluate("a test's look").expect("decided");
+            assert_eq!(seen.front, Some(HelperFront { hwnd: 1, pid: 1 }));
+
+            // The same over a signal, under a name of its own that no helper looks at.
+            let name = format!(r"Local\AFKLink.Test.{}", uuid::Uuid::new_v4());
+            let (signal, _) = platform::Signal::hold(&name).unwrap();
+            let helper = GameHelper::new(
+                rig.control.clone(),
+                Ok(SID.into()),
+                Ok(rig.fake.dir.clone()),
+                Some(signal),
+                rig.fake.clone(),
+            );
+            helper.refresh("a test's start");
+            assert!(told_anew(&helper).0, "wanted on");
+            assert_eq!(helper.signalled(), Some(HelperFront { hwnd: 1, pid: 1 }));
+            lock(&helper.0.watch).held = Some("a test's hold");
+            assert_eq!(helper.signalled(), None);
+            lock(&helper.0.watch).held = None;
+            *lock(&rig.fake.sessions) = HelperSessions {
+                front: Some(HelperFront { hwnd: 1, pid: 1 }),
+                ..HelperSessions::default()
+            };
+            assert_eq!(told_anew(&helper), (false, Vec::new(), true));
+            assert_eq!(helper.signalled(), None);
         }
 
         /// What the helper is told at the next prompt: as it opens, and after another look.
@@ -7871,7 +7927,7 @@ mod tests {
                             for round in 0..ROUNDS {
                                 settings.refresh_unless_changing("a test's Settings");
                                 let _ = game_only::dto(&control, &settings);
-                                let _ = control.set_game_only(round % 2 == 0);
+                                control.set_game_only(round % 2 == 0);
                                 settings.evaluate("a test's game-only switch");
                             }
                         }),

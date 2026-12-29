@@ -63,7 +63,7 @@
 //! holding a guest back whenever a read fails would freeze sessions on the lock screen or a UAC
 //! prompt, which are not ours anyway. The first such event of a session is said.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -105,6 +105,10 @@ pub struct TrustWindows {
     /// The question of the access reset is open until then: no session's input goes anywhere
     /// ([`Self::open_question`]). Open is `> Some(now)`: `None`, no question, is less than any time.
     question_until: Mutex<Option<Instant>>,
+    /// How often the app took its forgotten main window out of the front in this run
+    /// ([`Self::put_away`]): by yielding the front to the desktop, and by minimising the window.
+    yielded: AtomicU32,
+    minimised: AtomicU32,
 }
 
 impl TrustWindows {
@@ -170,8 +174,7 @@ impl TrustWindows {
 
     /// Whether the open question stops `event`: everything but a release.
     fn question_stops(&self, event: &InputMessage, now: Instant) -> bool {
-        let moves = matches!(event, InputMessage::Move { .. } | InputMessage::Rel { .. });
-        (moves || Kind::of(event).is_some()) && *lock(&self.question_until) > Some(now)
+        !Kind::releases(event) && *lock(&self.question_until) > Some(now)
     }
 
     /// The question closed; whether it was open (one past its limit was not).
@@ -181,8 +184,35 @@ impl TrustWindows {
         was
     }
 
-    #[cfg(test)]
-    pub(crate) fn question_is_open(&self) -> bool {
+    /// The main window's `HWND`; 0: not known.
+    pub fn main(&self) -> usize {
+        self.main.load(Ordering::Relaxed)
+    }
+
+    /// Whether the pairing panel is open in the main window.
+    pub fn panel_is_open(&self) -> bool {
+        self.panel_open.load(Ordering::Relaxed)
+    }
+
+    /// The app's forgotten main window yielded the front to the desktop: counted for the log line
+    /// of a session's summary.
+    pub fn note_yielded(&self) {
+        self.yielded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The app minimised its forgotten main window; as [`Self::note_yielded`].
+    pub fn note_minimised(&self) {
+        self.minimised.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The forgotten main window's counts in this run: yielded, minimised.
+    pub(crate) fn put_away(&self) -> (u32, u32) {
+        let count = |c: &AtomicU32| c.load(Ordering::Relaxed);
+        (count(&self.yielded), count(&self.minimised))
+    }
+
+    /// Whether the question of the access reset is open: past its limit it is not.
+    pub fn question_is_open(&self) -> bool {
         *lock(&self.question_until) > Some(Instant::now())
     }
 
@@ -223,6 +253,12 @@ enum Kind {
 }
 
 impl Kind {
+    /// What always goes: releases, and everything not input.
+    fn releases(event: &InputMessage) -> bool {
+        let moves = matches!(event, InputMessage::Move { .. } | InputMessage::Rel { .. });
+        !moves && Self::of(event).is_none()
+    }
+
     /// What `event` is; `None` for what always goes — moves, releases, everything not input.
     fn of(event: &InputMessage) -> Option<Self> {
         match event {
@@ -383,6 +419,8 @@ pub(crate) struct OwnWindowGuard {
     state: Mutex<State>,
     /// Which of ours are the trust windows ([`TrustWindows::global`] but in tests).
     trust: Arc<TrustWindows>,
+    /// The session's end is decided: nothing of it that waits in the injector lands any more.
+    refused: AtomicBool,
 }
 
 impl OwnWindowGuard {
@@ -403,7 +441,13 @@ impl OwnWindowGuard {
             sid: sid.to_string(),
             state: Mutex::new(State::default()),
             trust,
+            refused: AtomicBool::new(false),
         }
+    }
+
+    /// The session is refused ([`crate::input_session::InputSession`]). No lock, no wait.
+    pub(crate) fn refuse(&self) {
+        self.refused.store(true, Ordering::SeqCst);
     }
 
     /// What the viewer's role keeps the session from now.
@@ -762,7 +806,18 @@ impl OwnWindows for OwnWindowGuard {
         self.role_scope() != Scope::Nothing
     }
 
+    fn is_guest(&self) -> bool {
+        !self.role.get().is_owner()
+    }
+
     fn may_land(&self, event: &InputMessage, windows: &mut dyn LandingWindows) -> bool {
+        if self.refused.load(Ordering::SeqCst) && !Kind::releases(event) {
+            tracing::trace!(
+                session = %self.sid,
+                "own windows: the session is refused: its input that waited goes nowhere"
+            );
+            return false;
+        }
         let now = Instant::now();
         if self.trust.question_stops(event, now) {
             tracing::trace!(
@@ -1795,7 +1850,9 @@ pub(crate) mod tests {
                 assert_eq!(admit(before + limit - Duration::from_millis(1)), held);
                 assert_eq!(admit(after + limit), Admit::Pass, "{e:?}");
             }
+            assert!(trust.question_is_open());
             trust.expire_question();
+            assert!(!trust.question_is_open(), "past its limit it is over");
             assert!(!trust.close_question(), "a press finds no question");
         }
         trust.open_question();
@@ -1921,6 +1978,26 @@ pub(crate) mod tests {
         }
         trust.close_question();
         assert!(guard.may_land(&down(), &mut now));
+    }
+
+    /// The session's end is decided while its input waits in the injector: nothing of it lands from that
+    /// moment, whoever's session it is, but its releases.
+    #[test]
+    fn nothing_of_a_refused_session_lands_at_the_last_instant() {
+        for who in [ViewerRole::Guest, ViewerRole::Owner] {
+            let guard = Arc::new(OwnWindowGuard::for_process(OURS, role(who), "s1"));
+            let session =
+                InputSession::new(Arc::new(Desk::default())).with_own_window_guard(guard.clone());
+            let mut now = Now::new(window(OTHER), [window(OTHER), None]);
+            assert!(guard.may_land(&key(1), &mut now));
+            session.refuse("test: the session's end is decided");
+            for event in [down(), key(1), InputMessage::Move { x: 0.5, y: 0.5 }] {
+                assert!(!guard.may_land(&event, &mut now), "{event:?}");
+            }
+            for event in [key(0), InputMessage::Up { b: 0 }] {
+                assert!(guard.may_land(&event, &mut now), "{event:?}");
+            }
+        }
     }
 
     /// A flood held back at its last instant is one line, and what it did not say comes at the end;

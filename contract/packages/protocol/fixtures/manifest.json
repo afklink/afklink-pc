@@ -854,6 +854,10 @@
           "variant": "hb"
         },
         {
+          "file": "agent-to-viewer/heartbeat_cursor_hold.json",
+          "variant": "hb"
+        },
+        {
           "file": "agent-to-viewer/heartbeat_game.json",
           "variant": "hb"
         },

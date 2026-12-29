@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use afklink_protocol::metrics::{PreviousRecord, EPOCH_MS_MAX};
+use afklink_protocol::metrics::{PreviousRecord, SettingsSave, EPOCH_MS_MAX, SETTINGS_SAVES_MAX};
 use afklink_protocol::{AgentExitKind, AgentLastExit};
 use afklink_transport::HelloInfo;
 
@@ -169,6 +169,10 @@ struct Record {
     /// With a `panic` exit: the panic's summary. Absent from records of builds before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     panic: Option<PanicMark>,
+    /// This run's settings that did not reach the disk in time (`crate::config::Keeper`): the next
+    /// start's `agent_started.settings_save`. Absent when all did, and from builds before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings_save: Option<SettingsSave>,
 }
 
 /// The version this build writes in its record.
@@ -178,13 +182,17 @@ const THIS_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (`PLACE_HASH_PATTERN`). A stable name for the place, not a secret: the same place in the same
 /// build hashes the same, so one bug is one row.
 pub fn place_hash(file: &str, line: u32, column: u32) -> String {
+    let text = format!("{file}:{line}:{column}");
+    format!("{:016x}", fnv1a(text.as_bytes()))
+}
+
+/// FNV-1a 64: the same in every build, unlike the standard library's hasher.
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let text = format!("{file}:{line}:{column}");
-    let hash = text
-        .bytes()
-        .fold(OFFSET, |h, b| (h ^ u64::from(b)).wrapping_mul(PRIME));
-    format!("{hash:016x}")
+    bytes
+        .iter()
+        .fold(OFFSET, |h, &b| (h ^ u64::from(b)).wrapping_mul(PRIME))
 }
 
 /// A thread's name as the contract takes it (`THREAD_NAME_PATTERN`): itself when it fits, else
@@ -587,6 +595,7 @@ impl RunState {
             alive_at: now,
             exit: None,
             panic: None,
+            settings_save: None,
         };
         Self {
             path,
@@ -664,6 +673,29 @@ impl RunState {
             boot_id: Some(record.boot_id.clone())
                 .filter(|b| afklink_protocol::diagnostics::is_uuid(b)),
         })
+    }
+
+    /// The previous run's settings that did not reach the disk in time, held to the contract's
+    /// bounds; `None` when all did, or its record does not say.
+    pub fn previous_settings_save(&self) -> Option<SettingsSave> {
+        let Previous::Found(record) = &self.previous else {
+            return None;
+        };
+        let counts = record.settings_save.filter(|c| c.failed > 0)?;
+        Some(SettingsSave {
+            failed: counts.failed.min(SETTINGS_SAVES_MAX),
+            recovered: counts.recovered.min(SETTINGS_SAVES_MAX),
+            left: counts.left,
+            why: counts.why,
+        })
+    }
+
+    /// This run's counts of settings that did not reach the disk in time.
+    fn settings_save(&self, counts: SettingsSave) {
+        let mut record = lock(&self.record);
+        record.settings_save = Some(counts);
+        tracing::debug!(?counts, "run state: settings not written in time counted");
+        self.write(&record, "settings");
     }
 
     /// What `agent_hello` says beyond the device: `build` (left out when the build's own values
@@ -876,6 +908,7 @@ impl RunState {
             alive_at: now,
             exit: Some(mark),
             panic: Some(summary),
+            settings_save: None,
         };
         tracing::info!(
             thread,
@@ -1121,6 +1154,17 @@ static CURRENT: OnceLock<Arc<RunState>> = OnceLock::new();
 /// This process's run state, once claimed.
 pub fn current() -> Option<&'static Arc<RunState>> {
     CURRENT.get()
+}
+
+/// The settings' writer's counts for this run, into the claimed record.
+pub(crate) fn record_settings_save(counts: SettingsSave) {
+    match current() {
+        Some(state) => state.settings_save(counts),
+        None => tracing::debug!(
+            ?counts,
+            "run state: none claimed; the settings' counts not kept"
+        ),
+    }
 }
 
 /// Record this process's exit as `kind` (`why`, for the log) in the claimed record. Before a claim
@@ -1680,6 +1724,47 @@ mod tests {
         );
     }
 
+    /// The run's counts of settings not written in time are the next start's, beside its exit and
+    /// held to the contract's bounds; a record without them, or with nothing failed, says nothing.
+    #[test]
+    fn the_settings_counts_reach_the_next_start() {
+        let d = dir("settings");
+        let counts = |failed, recovered, left| SettingsSave {
+            failed,
+            recovered,
+            left,
+            why: afklink_protocol::metrics::SettingsSaveWhy::NoSpace,
+        };
+        let state = RunState::open_at(&d, 10);
+        state.claim_record();
+        state.settings_save(counts(1, 0, true));
+        state.settings_save(counts(2000, 1, true));
+        state.exiting_at(ExitKind::App, "a test", 20);
+        let next = RunState::open_at(&d, 30);
+        assert_eq!(
+            next.previous_settings_save(),
+            Some(counts(SETTINGS_SAVES_MAX, 1, true))
+        );
+        assert_eq!(next.last_exit().kind, AgentExitKind::AppExit);
+        next.claim_record();
+        assert_eq!(
+            RunState::open_at(&d, 40).previous_settings_save(),
+            None,
+            "its own run had none"
+        );
+        next.settings_save(counts(0, 0, false));
+        assert_eq!(RunState::open_at(&d, 50).previous_settings_save(), None);
+        // A record of a build before the counts.
+        std::fs::write(
+            d.join(FILE_NAME),
+            r#"{"v":1,"boot_id":"b","pid":7,"started_at":1,"alive_at":2}"#,
+        )
+        .expect("write");
+        let older = RunState::open_at(&d, 60);
+        assert_eq!(older.previous_record(), PreviousRecord::Found);
+        assert_eq!(older.previous_settings_save(), None);
+    }
+
     /// The more specific exit stands: an update's or a shutdown's is not overwritten by the app's
     /// exit that follows; the app's is replaced by either; a panic replaces anything.
     #[test]
@@ -1895,6 +1980,7 @@ mod tests {
                 started_at: 0,
                 alive_at,
                 exit: None,
+                settings_save: None,
                 panic: None,
             })
         };

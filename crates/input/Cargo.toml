@@ -42,6 +42,12 @@ windows = { workspace = true, features = [
     # Cursor sync: the primary monitor's DPI (the display scale Windows applies to relative
     # moves) and the injecting thread's DPI awareness.
     "Win32_UI_HiDpi",
+    # The viewer's language on the PC: `InstallLayoutOrTip` from input.dll on a thread with its own
+    # apartment, and whose desktop it is.
+    "Win32_Security_Authorization",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
 ] }
 
 [dev-dependencies]
@@ -58,8 +64,6 @@ tracing-subscriber = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Media",
     "Win32_UI_Input",
-    "Win32_System_LibraryLoader",
-    "Win32_System_SystemInformation",
     "Win32_System_Diagnostics_ToolHelp",
 ] }
 

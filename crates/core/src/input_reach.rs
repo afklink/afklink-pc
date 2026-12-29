@@ -138,13 +138,7 @@ pub(crate) fn set_highlight(
     );
     let mut c = lock(config);
     c.input_not_reaching = on;
-    if let Err(e) = c.save() {
-        tracing::warn!(
-            highlight = on,
-            "the «Управление не доходит» highlight not saved to config.json: {e:#}; in force until \
-             exit"
-        );
-    }
+    c.save();
     true
 }
 
@@ -370,6 +364,7 @@ pub(crate) mod tests {
         delivered: 0,
         episodes: 0,
         layout: None,
+        queue_max_ms: None,
     };
 
     /// Blocked sets the highlight, in memory and in config.json, and the live flag; neither is

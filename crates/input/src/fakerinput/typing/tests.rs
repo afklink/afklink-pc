@@ -5,11 +5,13 @@
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
+use afklink_core::owner_hotkeys::{MOD_ALT, MOD_CONTROL};
 use afklink_protocol::InputMessage;
 
 use super::super::fake::{self, is_keyboard, is_mouse, Harness, Out, DE, FR, RU, US, US_INTL};
 use super::super::{key as dom_key, Key, Target};
 use super::*;
+use crate::hotkey_mods;
 use crate::keymap::{code_to_vk, vk_to_scan};
 
 // The usages the tests name.
@@ -26,6 +28,7 @@ const K: u8 = 0x0E;
 const L: u8 = 0x0F;
 const N: u8 = 0x11;
 const O: u8 = 0x12;
+const P: u8 = 0x13;
 const Q: u8 = 0x14;
 const T: u8 = 0x17;
 const W: u8 = 0x1A;
@@ -405,6 +408,98 @@ fn altgr_is_left_ctrl_and_right_alt() {
     );
 }
 
+/// The PC's modifiers, as the hotkeys' guard reads them.
+struct HeldAtPc(u8);
+
+impl afklink_core::owner_hotkeys::KeyboardProbe for HeldAtPc {
+    fn modifiers(&self) -> u8 {
+        self.0
+    }
+    fn vk(&self, _: &str) -> Option<u16> {
+        unreachable!("typing judges by the virtual key it presses")
+    }
+}
+
+/// `text` typed with Ctrl+Alt+`vk` registered as the owner's hotkey and `held` down at the PC: the
+/// letters pressed as keys, and what went by Unicode.
+fn typed_beside_a_hotkey(
+    layout: fake::FakeLayout,
+    vk: u8,
+    held: u8,
+    text: &str,
+) -> (Vec<u8>, String) {
+    use afklink_core::owner_hotkeys::HotkeyAction;
+    let hkl = layout.hkl;
+    let mut h = Harness::with(vec![layout], hkl);
+    let guard = HotkeyGuard::new(Box::new(HeldAtPc(held)));
+    guard.set(vec![(
+        HotkeyAction::Pause,
+        MOD_CONTROL | MOD_ALT,
+        u16::from(vk),
+    )]);
+    h.rt.typist.hotkeys = Some(Arc::new(guard));
+    h.game_text(text);
+    h.run();
+    let w = h.world();
+    for (_, mods, keys) in w.keyboard_reports() {
+        assert!(
+            keys.is_empty()
+                || !keys.contains(&P)
+                || (hotkey_mods(mods) | held) != MOD_CONTROL | MOD_ALT,
+            "the hotkey was pressed"
+        );
+    }
+    let last = w.keyboard_reports().last().map(|r| (r.1, r.2.len()));
+    assert!(matches!(last, None | Some((0, 0))), "nothing stays down");
+    (w.usages(), w.unicode())
+}
+
+/// Negative: a character on AltGr+P is Ctrl+Alt+P to Windows, the owner's pause: it goes by Unicode
+/// in its place. The letters on P itself, and AltGr on other keys, are typed as keys.
+#[test]
+fn text_never_presses_the_owners_hotkey_and_loses_no_letter() {
+    let typed = |layout, text| typed_beside_a_hotkey(layout, b'P', 0, text);
+    assert_eq!(
+        typed(fake::us_intl(), "pöP£p"),
+        (vec![P, P, 0x20, P], "ö".to_string())
+    );
+    assert_eq!(typed(fake::ru(), "зЗ"), (vec![P, P], String::new()));
+    // The owner's own choice, on a German keyboard's '@' (AltGr+Q).
+    assert_eq!(
+        typed_beside_a_hotkey(fake::de(), b'Q', 0, "q@€"),
+        (vec![Q, E], "@".to_string())
+    );
+}
+
+/// Negative: with Ctrl+Alt held at the PC itself, a plain letter of the text would press the hotkey.
+#[test]
+fn text_typed_while_ctrl_alt_is_held_at_the_pc_does_not_press_the_hotkey() {
+    assert_eq!(
+        typed_beside_a_hotkey(fake::us(), b'P', MOD_CONTROL | MOD_ALT, "opo"),
+        (vec![O, O], "p".to_string())
+    );
+    assert_eq!(
+        typed_beside_a_hotkey(fake::us(), b'P', MOD_CONTROL, "opo"),
+        (vec![O, P, O], String::new()),
+        "Ctrl alone: not the combination"
+    );
+}
+
+/// Negative: a key whose virtual key cannot be read as it is about to go might be the hotkey's: the
+/// character goes by Unicode.
+#[test]
+fn a_key_of_an_unreadable_layout_goes_by_unicode() {
+    let mut h = Harness::with(vec![fake::de()], fake::de().hkl);
+    h.rt.typist.hotkeys = Some(Arc::new(HotkeyGuard::new(Box::new(HeldAtPc(0)))));
+    h.game_text("€");
+    h.at(5);
+    assert_eq!(h.world().keyboard_reports().len(), 1, "AltGr is down");
+    h.world().layout_unreadable = true;
+    h.run();
+    let w = h.world();
+    assert_eq!((w.usages(), w.unicode()), (vec![], "€".to_string()));
+}
+
 #[test]
 fn mixed_text_switches_the_layout_once_and_keeps_its_order() {
     let mut h = Harness::new();
@@ -567,8 +662,8 @@ fn the_enter_after_a_line_waits_for_it_and_moves_wait_only_behind_a_key() {
         .filter(|(_, o)| is_mouse(o))
         .map(|(at, _)| fake::ms(*at))
         .collect();
-    // The second move came 15 ms after the Enter: it keeps that gap after the Enter went.
-    assert_eq!(moves, [20, 145]);
+    // The second move goes right after the Enter came up.
+    assert_eq!(moves, [20, 130]);
 }
 
 #[test]
@@ -827,13 +922,13 @@ fn a_quick_tap_is_held_for_the_minimum_and_keeps_its_order() {
         let w = h.world();
         assert_eq!(
             w.keyboard_reports(),
-            [(0, 0, vec![ENTER]), (30, 0, vec![]), (33, 0, vec![A])],
-            "the release waits until the key was down 30 ms; the next key waits behind it, 3 ms \
-             after it as it came"
+            [(0, 0, vec![ENTER]), (30, 0, vec![]), (30, 0, vec![A])],
+            "the release waits until the key was down 30 ms; the next key goes right \
+             after it"
         );
         assert_eq!(
             w.last_at(is_mouse),
-            Some(33),
+            Some(30),
             "the move waits behind the release too"
         );
     }
@@ -860,8 +955,8 @@ fn a_quick_tap_is_held_for_the_minimum_and_keeps_its_order() {
     );
 }
 
-/// The line for taps held to the minimum names the viewer's own keys (`k.src`), counts the buttons, and says the shortest hold the viewer gave one — never a key of
-/// its keyboard by name.
+/// The line for taps held to the minimum names the viewer's own keys (`k.src`), counts the buttons, and
+/// says the hold the viewer gave: not of what waited in the queue, nor a key of its keyboard by name.
 #[test]
 fn the_tap_line_names_our_keys_counts_the_buttons_and_says_the_shortest_hold() {
     use afklink_protocol::KeySource;
@@ -870,7 +965,8 @@ fn the_tap_line_names_our_keys_counts_the_buttons_and_says_the_shortest_hold() {
         h.key_from("F1", true, Some(KeySource::Cell)).unwrap();
         h.at(4);
         h.key_from("F1", false, Some(KeySource::Cell)).unwrap();
-        // Behind the waiting release: a tap of the viewer's own keyboard, and a click.
+        // Behind the waiting release, their holds the queue's: a tap of the viewer's own keyboard, and
+        // a click.
         h.at(5);
         h.key("KeyX", true).unwrap();
         h.at(6);
@@ -880,25 +976,34 @@ fn the_tap_line_names_our_keys_counts_the_buttons_and_says_the_shortest_hold() {
         h.at(8);
         h.button(0, false).unwrap();
         h.run();
+        // And a click by itself.
+        h.at(500);
+        h.button(0, true).unwrap();
+        h.at(503);
+        h.button(0, false).unwrap();
+        h.run();
     });
+    let click = log.lines().rfind(|l| l.contains("tap_deferrals="));
+    let click = click.unwrap_or_default();
+    assert!(click.contains("tap_buttons=1 tap_shortest_ms=3"), "{click}");
     let line = log
         .lines()
         .find(|l| l.contains("short taps held to the minimum"))
         .unwrap_or_else(|| panic!("no tap line:\n{log}"));
-    assert!(line.contains("tap_deferrals=2"), "{line}");
+    assert!(line.contains("tap_deferrals=1"), "{line}");
     assert!(line.contains("tap_keys=F1 "), "{line}");
     assert!(
         !line.contains("tap_keys_other"),
         "its keyboard's are counted in the layout line: {line}"
     );
-    assert!(line.contains("tap_buttons=1"), "{line}");
+    assert!(line.contains("tap_buttons=0"), "{line}");
     let shortest: u64 = line
         .split("tap_shortest_ms=")
         .nth(1)
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|n| n.parse().ok())
         .unwrap_or_else(|| panic!("no shortest hold: {line}"));
-    assert!(shortest <= 4, "{line}");
+    assert_eq!(shortest, 4, "{line}");
     assert!(
         !log.contains("KeyX"),
         "a key of the viewer's keyboard named:\n{log}"
@@ -1147,11 +1252,10 @@ fn a_tap_during_typing_lands_where_the_pointer_was_before_the_move_after_it() {
         "the move waits behind the click"
     );
     h.run();
-    // The line ends at 150; the click goes, held its minimum; then the move, 3 ms after the
-    // release as it came.
+    // The line ends at 150; the click goes, held its minimum; then the move, right after it.
     assert_eq!(
         mouse_timeline(&h),
-        line(&[(150, "b1"), (180, "b0"), (183, "r")])
+        line(&[(150, "b1"), (180, "b0"), (180, "r")])
     );
 }
 
@@ -1172,7 +1276,7 @@ fn a_queued_button_release_is_not_outrun_by_a_drag() {
     // no camera turn with the button still down.
     assert_eq!(
         mouse_timeline(&h),
-        line(&[(0, "b2"), (105, "b0"), (110, "r"), (115, "r")])
+        line(&[(0, "b2"), (105, "b0"), (105, "r"), (105, "r")])
     );
 }
 
@@ -1224,36 +1328,24 @@ fn a_wheel_during_a_capital_waits_for_the_shift_to_go_up() {
     );
 }
 
-// Queued input keeps its timing (review finding 2).
+// What waited behind a line does not take the time it took on the phone once more.
 
 #[test]
-fn a_queued_tap_keeps_its_length() {
-    let mut h = Harness::new();
-    h.game_text("ab");
-    h.at(10);
-    h.button(0, true).unwrap();
-    h.at(90);
-    h.button(0, false).unwrap();
-    h.run();
-    assert_eq!(
-        mouse_timeline(&h),
-        line(&[(100, "b1"), (180, "b0")]),
-        "held 80 ms, as it was"
-    );
-
-    // Released 2 ms after the press: replayed 2 ms apart, then held to the minimum.
-    let mut h = Harness::new();
-    h.game_text("ab");
-    h.at(10);
-    h.button(0, true).unwrap();
-    h.at(12);
-    h.button(0, false).unwrap();
-    h.run();
-    assert_eq!(mouse_timeline(&h), line(&[(100, "b1"), (130, "b0")]));
+fn a_tap_queued_behind_a_line_is_held_the_minimum() {
+    for released in [90, 12] {
+        let mut h = Harness::new();
+        h.game_text("ab");
+        h.at(10);
+        h.button(0, true).unwrap();
+        h.at(released);
+        h.button(0, false).unwrap();
+        h.run();
+        assert_eq!(mouse_timeline(&h), line(&[(100, "b1"), (130, "b0")]));
+    }
 }
 
 #[test]
-fn a_key_held_while_a_line_was_typed_is_replayed_held_as_long_capped() {
+fn a_key_held_while_a_line_was_typed_is_a_tap_after_it() {
     // 25 characters: the line takes 1250 ms. W held 900 ms meanwhile.
     let mut h = Harness::new();
     h.game_text("abcdefghijabcdefghijabcde");
@@ -1262,27 +1354,11 @@ fn a_key_held_while_a_line_was_typed_is_replayed_held_as_long_capped() {
     h.at(910);
     h.key("KeyW", false).unwrap();
     h.run();
-    let w = h.world();
-    let with_w: Vec<_> = w
-        .keyboard_reports()
-        .into_iter()
-        .filter(|(_, _, keys)| keys.contains(&W))
-        .collect();
-    assert_eq!(with_w, [(1250, 0, vec![W])]);
-    assert_eq!(w.keyboard_reports().last(), Some(&(2150, 0, vec![])));
-    drop(w);
-
-    // Q held 1.8 s while a 2-second line was typed: replayed held MAX_REPLAY_GAP.
-    let mut h = Harness::new();
-    h.game_text(&"abcdefghij".repeat(4));
-    h.at(10);
-    h.key("KeyQ", true).unwrap();
-    h.at(1810);
-    h.key("KeyQ", false).unwrap();
-    h.run();
     let reports = h.world().keyboard_reports();
-    assert!(reports.contains(&(2000, 0, vec![Q])));
-    assert_eq!(reports.last(), Some(&(3000, 0, vec![])));
+    assert_eq!(
+        reports[reports.len() - 2..],
+        [(1250, 0, vec![W]), (1280, 0, vec![])]
+    );
 }
 
 #[test]
@@ -1296,7 +1372,7 @@ fn a_quick_click_is_held_for_the_minimum_and_a_move_waits_behind_it() {
     h.run();
     assert_eq!(
         mouse_timeline(&h),
-        line(&[(0, "b1"), (30, "b0"), (37, "r")])
+        line(&[(0, "b1"), (30, "b0"), (30, "r")])
     );
     assert_eq!(h.rt.tap_deferrals, 1);
     // A click held longer is released at once.
@@ -1306,6 +1382,745 @@ fn a_quick_click_is_held_for_the_minimum_and_a_move_waits_behind_it() {
     h.button(0, false).unwrap();
     assert_eq!(mouse_timeline(&h).last(), Some(&(150, "b0".to_owned())));
     assert_eq!(h.rt.tap_deferrals, 1);
+}
+
+// What waited goes in order as soon as its turn comes; only the minimum hold and a chord's pause space it.
+
+#[test]
+fn keys_and_moves_behind_a_short_tap_go_in_order_with_no_gap() {
+    let mut h = Harness::new();
+    h.key("ShiftLeft", true).unwrap();
+    h.at(1);
+    h.inject(rel()).unwrap();
+    h.at(2);
+    h.key("KeyQ", true).unwrap();
+    h.at(3);
+    h.inject(rel()).unwrap();
+    h.at(4);
+    h.key("KeyQ", false).unwrap();
+    h.at(10);
+    h.inject(rel()).unwrap();
+    h.at(12);
+    h.key("ShiftLeft", false).unwrap();
+    h.at(20);
+    h.inject(rel()).unwrap();
+    h.run();
+    let q = format!("k02[{Q}]");
+    assert_eq!(
+        h.world().device_timeline(),
+        line(&[
+            (0, "k02[]"),
+            (1, "r"),
+            (2, &q),
+            (3, "r"),
+            (32, "k02[]"),
+            (32, "r"),
+            (32, "k00[]"),
+            (32, "r"),
+        ])
+    );
+}
+
+#[test]
+fn a_click_behind_a_short_tap_lands_after_the_move_before_it() {
+    let mut h = Harness::new();
+    h.key("KeyW", true).unwrap();
+    h.at(2);
+    h.key("KeyW", false).unwrap();
+    h.at(5);
+    h.inject(rel()).unwrap();
+    h.at(8);
+    h.button(0, true).unwrap();
+    h.at(10);
+    h.button(0, false).unwrap();
+    h.at(12);
+    h.inject(rel()).unwrap();
+    h.run();
+    assert_eq!(
+        mouse_timeline(&h),
+        line(&[(30, "r"), (30, "b1"), (60, "b0"), (60, "r")])
+    );
+}
+
+/// The second press goes right after the release before it, in a report of its own.
+#[test]
+fn the_same_key_twice_is_two_presses_each_held_the_minimum() {
+    let mut h = Harness::new();
+    for (ms, down) in [(0, true), (5, false), (10, true), (15, false)] {
+        h.at(ms);
+        h.key("KeyW", down).unwrap();
+    }
+    h.run();
+    assert_eq!(
+        h.world().keyboard_reports(),
+        [
+            (0, 0, vec![W]),
+            (30, 0, vec![]),
+            (30, 0, vec![W]),
+            (60, 0, vec![]),
+        ]
+    );
+}
+
+#[test]
+fn a_key_behind_a_queued_language_chord_waits_for_the_layout() {
+    let mut h = Harness::new();
+    h.key("KeyQ", true).unwrap();
+    h.key("KeyQ", false).unwrap();
+    h.at(1);
+    h.key("AltLeft", true).unwrap();
+    h.key("ShiftLeft", true).unwrap();
+    h.key("ShiftLeft", false).unwrap();
+    h.key("AltLeft", false).unwrap();
+    h.key("KeyW", true).unwrap();
+    h.run();
+    // Q comes up at 30, the chord's keys at 60.
+    assert_eq!(h.world().key_downs().last(), Some(&(90, 0, W)));
+}
+
+/// Behind a typed line, what may bring another window to the front holds the next key back, and the
+/// moves behind it; in a fight, with no text, nothing does.
+#[test]
+fn a_key_behind_a_line_waits_for_the_window_that_comes_to_the_front() {
+    for (typed, code, button, waits) in [
+        (true, "AltLeft", None, 150),
+        (true, "MetaRight", None, 150),
+        (true, "ControlLeft", None, 0),
+        (true, "", Some(0), 150),
+        // From its press: it moves the focus.
+        (true, "Tab", None, 120),
+        (false, "Tab", None, 0),
+        (false, "AltLeft", None, 0),
+        (false, "", Some(0), 0),
+    ] {
+        let mut h = Harness::new();
+        if typed {
+            h.game_text("ab");
+        } else {
+            h.key("KeyQ", true).unwrap();
+            h.key("KeyQ", false).unwrap();
+        }
+        for down in [true, false] {
+            match button {
+                Some(b) => h.button(b, down).unwrap(),
+                None => h.key(code, down).unwrap(),
+            }
+        }
+        h.key("KeyW", true).unwrap();
+        h.inject(rel()).unwrap();
+        h.run();
+        // The line ends at 100, the tap at 30; the switch is let go 30 ms later.
+        let goes = if typed { 130 } else { 60 } + waits;
+        let what = format!("typed {typed}, {code} {button:?}");
+        assert_eq!(h.world().key_downs().last(), Some(&(goes, 0, W)), "{what}");
+        assert_eq!(
+            mouse_timeline(&h).last(),
+            Some(&(goes, "r".to_owned())),
+            "{what}"
+        );
+    }
+}
+
+/// So does a phone's text: it is for the new window too.
+#[test]
+fn a_text_waits_for_the_window_that_comes_to_the_front() {
+    let mut h = Harness::new();
+    h.game_text("ab");
+    h.button(0, true).unwrap();
+    h.button(0, false).unwrap();
+    h.inject(InputMessage::Text {
+        text: "hi".into(),
+        game: None,
+    })
+    .unwrap();
+    h.run();
+    let text = |out: &Out| matches!(out, Out::SendInput(InputMessage::Text { .. }));
+    assert_eq!(h.world().last_at(text), Some(280));
+}
+
+/// So does the next line, and without a click it goes as ever.
+#[test]
+fn a_line_waits_for_the_window_that_comes_to_the_front() {
+    for (click, goes) in [(true, 280), (false, 100)] {
+        let mut h = Harness::new();
+        h.game_text("ab");
+        if click {
+            h.button(0, true).unwrap();
+            h.button(0, false).unwrap();
+        }
+        h.game_text("wq");
+        h.run();
+        assert_eq!(
+            h.world().key_downs()[2..],
+            [(goes, 0, W), (goes + 50, 0, Q)],
+            "click {click}"
+        );
+    }
+}
+
+/// The click or Tab was the last thing queued: what comes right after it waits all the same, until the end
+/// of that pause, and what comes later goes at once. With nothing queued before the click nothing waits.
+#[test]
+fn the_wait_for_a_window_outlives_the_queue() {
+    let text = || InputMessage::Text {
+        text: "w".into(),
+        game: None,
+    };
+    let lands = |h: &Harness| {
+        let w = h.world();
+        let by_unicode = w.last_at(is_unicode);
+        by_unicode.or(w.key_downs().last().map(|&(at, ..)| at))
+    };
+    // The line ends at 100; the click is let go at 130, Tab pressed at 100.
+    for (line, tab, comes, goes) in [
+        (true, false, 140, 280),
+        (true, false, 279, 280),
+        (true, false, 280, 280),
+        (true, true, 140, 250),
+        (false, false, 140, 140),
+        (false, true, 140, 140),
+    ] {
+        for what in ["key", "text", "line"] {
+            let mut h = Harness::new();
+            if line {
+                h.game_text("ab");
+            } else {
+                h.at(100);
+            }
+            for down in [true, false] {
+                if tab {
+                    h.key("Tab", down).unwrap();
+                } else {
+                    h.button(0, down).unwrap();
+                }
+            }
+            h.at(comes);
+            assert!(!h.rt.typist.has_work());
+            match what {
+                "key" => h.key("KeyW", true).unwrap(),
+                "text" => h.inject(text()).unwrap(),
+                _ => h.game_text("w"),
+            }
+            h.run();
+            let case = format!("line {line}, tab {tab}, {what} at {comes}");
+            assert_eq!(lands(&h), Some(goes), "{case}");
+            let lag = h.rt.typist.lag_max_ms.load(Relaxed);
+            assert!(lag <= 30, "{case}: only a tap's own hold counts, {lag}");
+        }
+    }
+}
+
+/// What waits in that pause goes on with the typing before it: a click behind it brings a pause of its
+/// own. A key held since before is no new press, and a release of everything ends the wait.
+#[test]
+fn what_waits_after_the_queue_goes_on_with_its_typing() {
+    let clicked = || {
+        let mut h = Harness::new();
+        h.game_text("ab");
+        h.button(0, true).unwrap();
+        h.button(0, false).unwrap();
+        h.at(140);
+        h
+    };
+    let mut h = clicked();
+    h.key("KeyW", true).unwrap();
+    h.key("KeyW", false).unwrap();
+    h.button(0, true).unwrap();
+    h.button(0, false).unwrap();
+    h.key("KeyQ", true).unwrap();
+    h.run();
+    // W is let go at 310, the button at 340.
+    assert_eq!(h.world().key_downs()[2..], [(280, 0, W), (490, 0, Q)]);
+
+    let mut h = clicked();
+    h.release_all();
+    h.key("KeyW", true).unwrap();
+    assert_eq!(h.world().key_downs().last(), Some(&(140, 0, W)));
+
+    let mut h = Harness::new();
+    h.key("KeyW", true).unwrap();
+    h.game_text("ab");
+    h.button(0, true).unwrap();
+    h.button(0, false).unwrap();
+    h.at(140);
+    h.key("KeyW", true).unwrap();
+    assert!(!h.rt.typist.has_work(), "a repeat");
+    h.key("KeyW", false).unwrap();
+    assert!(h.rt.state.held.keys.is_empty());
+}
+
+/// A queue sent at once waits for nothing: the line typed behind a Tab or a click is dropped, not sent to
+/// the field before it, and so is everything once the game's window lost the front. Without either all of
+/// it goes, as ever.
+#[test]
+fn a_full_queue_sends_no_line_where_it_was_not_typed() {
+    use super::super::QueueGate;
+    const GAME: usize = 0x40666;
+    for (leads, front, sent) in [
+        (Some("Tab"), true, "hello"),
+        (Some(""), true, "hello"),
+        (None, true, "hellosecret"),
+        (None, false, ""),
+    ] {
+        let mut h = Harness::new();
+        h.world().foreground = GAME;
+        h.rt.confine_to(QueueGate::Game(GAME));
+        h.game_text("hello");
+        h.key("KeyQ", true).unwrap();
+        match leads {
+            Some("") => {
+                h.button(0, true).unwrap();
+                h.button(0, false).unwrap();
+            }
+            Some(code) => {
+                h.key(code, true).unwrap();
+                h.key(code, false).unwrap();
+            }
+            None => {}
+        }
+        h.game_text("secret");
+        while h.rt.typist.queue.len() < MAX_QUEUED_JOBS {
+            h.inject(rel()).unwrap();
+        }
+        if !front {
+            h.world().foreground = 0x20;
+        }
+        let log = logged(|| h.inject(rel()).unwrap());
+        assert_eq!(h.world().unicode(), sent, "{leads:?}, front {front}");
+        let dropped = log.contains("the input queued behind it dropped");
+        assert_eq!(dropped, sent != "hellosecret", "{log}");
+        assert_eq!(log.contains("texts=1 chars=6"), leads.is_some(), "{log}");
+        assert!(!h.rt.typist.has_work() && h.rt.defer_taps);
+        let held = !h.rt.state.held.keys.is_empty();
+        assert_eq!(held, !dropped, "everything is let go with it");
+        assert_eq!(h.rt.state.mouse.buttons(), 0);
+    }
+}
+
+/// More than half a second after the line, with the queue still behind it, the key after a click goes as long
+/// after it as the person had it, 150 ms at most. Only the first: the next click may be one of a fight.
+#[test]
+fn a_click_long_after_typing_has_the_persons_gap_once() {
+    // When the first click arrives, how long after each click a key does, and after its click it goes.
+    for (click, gap, goes) in [
+        (10, 40, [40, 0]),
+        (10, 0, [0, 0]),
+        (10, 400, [150, 0]),
+        // Nothing is queued any more when the key comes, 50 ms after the click went.
+        (680, 100, [100, 0]),
+    ] {
+        let mut h = Harness::new();
+        h.game_text("ab");
+        for i in 0..20 {
+            let code = format!("Digit{}", i % 10);
+            h.key(&code, true).unwrap();
+            h.key(&code, false).unwrap();
+        }
+        for at in [click, click + gap + 10] {
+            h.at(at);
+            h.button(0, true).unwrap();
+            h.button(0, false).unwrap();
+            h.at(at + gap);
+            h.key("KeyW", true).unwrap();
+            h.key("KeyW", false).unwrap();
+        }
+        h.run();
+        let w = h.world();
+        let ups = w.device_timeline().into_iter().filter(|(_, e)| e == "b0");
+        let keys = w.key_downs().into_iter().filter(|(_, _, key)| *key == W);
+        let went: Vec<_> = ups.zip(keys).map(|((up, _), (key, ..))| key - up).collect();
+        assert_eq!(went, goes, "a click at {click}, a key {gap} behind it");
+    }
+}
+
+/// A line of two and twenty digits, queued at once and 730 ms long: a click behind them comes more than half a
+/// second after the line.
+fn behind_a_line() -> Harness {
+    let mut h = Harness::new();
+    h.game_text("ab");
+    for i in 0..20 {
+        let code = format!("Digit{}", i % 10);
+        h.key(&code, true).unwrap();
+        h.key(&code, false).unwrap();
+    }
+    h.at(10);
+    h.button(0, true).unwrap();
+    h.button(0, false).unwrap();
+    h
+}
+
+/// How long after the last button went up `usage` went down.
+fn after_the_click(h: &Harness, usage: u8) -> u64 {
+    let w = h.world();
+    let up = w.device_timeline().into_iter().rfind(|(_, e)| e == "b0");
+    let key = w.key_downs().into_iter().rfind(|(_, _, key)| *key == usage);
+    key.unwrap().0 - up.unwrap().0
+}
+
+/// A line behind such a click has the person's gap as a key does.
+#[test]
+fn a_line_behind_a_click_long_after_typing_has_the_persons_gap() {
+    let mut h = behind_a_line();
+    h.at(70);
+    h.game_text("c");
+    h.run();
+    assert_eq!(after_the_click(&h, 0x06), 60);
+}
+
+/// A new line begins its own half second: the key that goes behind an older click does not end it.
+#[test]
+fn a_new_line_gives_the_next_click_its_whole_pause() {
+    let mut h = behind_a_line();
+    h.game_text("c");
+    h.key("KeyE", true).unwrap();
+    h.key("KeyE", false).unwrap();
+    h.button(0, true).unwrap();
+    h.button(0, false).unwrap();
+    h.key("KeyW", true).unwrap();
+    h.run();
+    assert_eq!(after_the_click(&h, W), 150);
+}
+
+/// Everything let go forgets the click: what the next session types waits for nothing.
+#[test]
+fn a_click_long_after_typing_is_forgotten_with_the_queue() {
+    let mut h = behind_a_line();
+    h.at(200);
+    h.key("KeyW", true).unwrap();
+    // The click went at 730, and the key would at 880.
+    h.at(740);
+    h.release_all();
+    h.at(760);
+    h.game_text("c");
+    h.run();
+    let w = h.world();
+    let clicks = w.device_timeline().into_iter().filter(|(_, e)| e == "b0");
+    assert_eq!(clicks.map(|(at, _)| at).collect::<Vec<_>>(), [730]);
+    assert_eq!(w.key_downs().last(), Some(&(760, 0, 0x06)));
+}
+
+/// A full queue drops what was typed behind a Tab, not the Tab's pause: the next key waits for the field too.
+#[test]
+fn a_full_queue_dropped_behind_a_tab_leaves_its_pause() {
+    let mut h = Harness::new();
+    h.game_text("ab");
+    h.key("Tab", true).unwrap();
+    h.key("Tab", false).unwrap();
+    h.game_text("secret");
+    while h.rt.typist.queue.len() < MAX_QUEUED_JOBS {
+        h.inject(rel()).unwrap();
+    }
+    h.inject(rel()).unwrap();
+    assert!(!h.rt.typist.has_work());
+    h.at(20);
+    h.key("KeyW", true).unwrap();
+    h.run();
+    // Tab went at 0, with the whole queue.
+    assert_eq!(h.world().key_downs().last(), Some(&(150, 0, W)));
+}
+
+/// A held Tab, which the viewer sends again and again, moves on by the one pause of its press.
+#[test]
+fn a_held_tab_makes_one_pause() {
+    let mut h = Harness::new();
+    h.game_text("ab");
+    h.key("Tab", true).unwrap();
+    for n in 1..=20 {
+        h.at(n * 33);
+        h.key("Tab", true).unwrap();
+    }
+    h.key("Tab", false).unwrap();
+    h.key("KeyW", true).unwrap();
+    h.run();
+    // The line ends at 100, Tab's pause at 250.
+    assert_eq!(h.world().key_downs().last(), Some(&(660, 0, W)));
+}
+
+/// The window comes once the click is there: a slow write takes nothing off the wait for it.
+#[test]
+fn the_wait_for_a_window_counts_from_the_end_of_a_slow_write() {
+    let mut h = Harness::new();
+    h.game_text("ab");
+    h.button(0, true).unwrap();
+    h.button(0, false).unwrap();
+    h.key("KeyW", true).unwrap();
+    h.at(125);
+    h.world().write_takes = Duration::from_millis(100);
+    h.run();
+    assert_eq!(mouse_timeline(&h).last(), Some(&(230, "b0".to_owned())));
+    // 150 ms, and its own write.
+    assert_eq!(h.world().key_downs().last(), Some(&(480, 0, W)));
+}
+
+/// How many keys of its keyboard the viewer typed behind a line may be a password's length.
+#[test]
+fn the_log_does_not_count_the_keys_behind_a_line() {
+    let lines = |keys: usize| {
+        let log = logged(|| {
+            let mut h = Harness::new();
+            h.game_text("ab");
+            for _ in 0..keys {
+                h.key("KeyW", true).unwrap();
+                h.key("KeyW", false).unwrap();
+            }
+            h.run();
+            assert_eq!(h.world().key_downs().len(), 2 + keys);
+            let short = lock(&h.rt.typist.follow).totals().short_taps;
+            assert_eq!(short, 0, "their holds are the queue's");
+        });
+        let said = log.lines().filter(|l| l.contains("game text typed"));
+        let said: Vec<_> = said.map(str::to_owned).collect();
+        assert_eq!(said.len(), 1, "{log}");
+        said
+    };
+    assert_eq!(lines(3), lines(8));
+}
+
+/// A slow press and a fast release: the hold counts from the press's write done.
+#[test]
+fn a_hold_counts_from_the_end_of_a_slow_write() {
+    let mut h = Harness::new();
+    let takes = |h: &Harness, ms| h.world().write_takes = Duration::from_millis(ms);
+    takes(&h, 10);
+    h.key("KeyW", true).unwrap();
+    takes(&h, 1);
+    h.key("KeyW", false).unwrap();
+    h.run();
+    takes(&h, 10);
+    h.button(0, true).unwrap();
+    takes(&h, 1);
+    h.button(0, false).unwrap();
+    h.run();
+    assert_eq!(
+        h.world().keyboard_reports(),
+        [(10, 0, vec![W]), (41, 0, vec![])]
+    );
+    assert_eq!(mouse_timeline(&h), line(&[(51, "b1"), (82, "b0")]));
+}
+
+#[test]
+fn a_click_after_a_slow_absolute_move_waits_for_the_cursor() {
+    let mut h = Harness::new();
+    h.plan_moves(144);
+    h.world().write_takes = Duration::from_millis(9);
+    h.inject(InputMessage::Move { x: 0.2, y: 0.8 }).unwrap();
+    h.world().write_takes = Duration::from_micros(1);
+    h.button(0, true).unwrap();
+    h.run();
+    let shown = h.world().cursor.as_ref().unwrap().sim.delay;
+    assert_eq!(
+        mouse_timeline(&h),
+        line(&[(9, "a"), (9 + fake::ms(shown), "b1")])
+    );
+}
+
+/// The worker's own loop on the real clock: a long burst lets others in, and a release of everything
+/// ends it.
+#[test]
+fn a_release_of_everything_gets_in_during_a_long_burst() {
+    let mut h = Harness::new();
+    {
+        let mut w = h.world();
+        w.real = true;
+        w.write_takes = Duration::from_millis(1);
+    }
+    h.key("KeyW", true).unwrap();
+    h.key("KeyW", false).unwrap();
+    for _ in 0..300 {
+        h.inject(rel()).unwrap();
+    }
+    let rt = Mutex::new(std::mem::replace(&mut h.rt, Harness::new().rt));
+    let wake = std::sync::Condvar::new();
+    let (waited, sent) = std::thread::scope(|s| {
+        s.spawn(|| super::super::work_queue(&rt, &wake));
+        while h.world().mouse_reports().len() < 20 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let asked = Instant::now();
+        let mut rt = lock(&rt);
+        let waited = asked.elapsed();
+        rt.release_all();
+        let sent = h.world().log.len();
+        (waited, sent)
+    });
+    // About 10 ms; the whole burst takes over 300.
+    assert!(waited < Duration::from_millis(100), "{waited:?}");
+    assert_eq!(h.world().log.len(), sent, "nothing plays after it");
+    assert!(sent < 200, "{sent}");
+    assert!(!lock(&rt).typist.has_work());
+}
+
+/// Every write takes a millisecond: what is held and awaited late in a burst counts from then.
+#[test]
+fn a_tap_late_in_a_burst_is_held_the_minimum_by_the_devices_clock() {
+    let mut h = Harness::new();
+    h.world().write_takes = Duration::from_millis(1);
+    h.key("KeyW", true).unwrap();
+    h.key("KeyW", false).unwrap();
+    for _ in 0..40 {
+        h.inject(rel()).unwrap();
+    }
+    h.key("KeyQ", true).unwrap();
+    h.key("KeyQ", false).unwrap();
+    h.run();
+    let reports = h.world().keyboard_reports();
+    let [.., (down, _, held), (up, ..)] = &reports[..] else {
+        panic!("{reports:?}");
+    };
+    assert_eq!(held, &[Q]);
+    assert!(*down > 70, "after the moves: {reports:?}");
+    assert!(up - down >= 30, "{reports:?}");
+}
+
+#[test]
+fn a_click_late_in_a_burst_waits_for_the_cursor() {
+    let mut h = Harness::new();
+    h.plan_moves(144);
+    h.world().write_takes = Duration::from_millis(1);
+    h.key("KeyW", true).unwrap();
+    h.key("KeyW", false).unwrap();
+    for _ in 0..40 {
+        h.inject(rel()).unwrap();
+    }
+    h.inject(InputMessage::Move { x: 0.2, y: 0.8 }).unwrap();
+    h.button(0, true).unwrap();
+    h.button(0, false).unwrap();
+    h.run();
+    let shown = h.world().cursor.as_ref().unwrap().sim.delay;
+    let timeline = mouse_timeline(&h);
+    let at = |what: &str| timeline.iter().find(|e| e.1 == what).unwrap().0;
+    assert!(!shown.is_zero());
+    assert!(at("b1") - at("a") >= fake::ms(shown), "{timeline:?}");
+    assert!(h.world().order_waits.iter().all(|w| !w.1), "none timed out");
+}
+
+/// Q is held, W's release and ten moves are due, and each write takes a millisecond: the first step
+/// ends after five of them.
+fn a_burst_due() -> Harness {
+    let mut h = Harness::new();
+    h.world().write_takes = Duration::from_millis(1);
+    h.key("KeyQ", true).unwrap();
+    h.key("KeyW", true).unwrap();
+    h.key("KeyW", false).unwrap();
+    for _ in 0..10 {
+        h.inject(rel()).unwrap();
+    }
+    let due = h.world().t0 + Duration::from_millis(32);
+    h.now = due;
+    h.world().now = h.now;
+    h
+}
+
+/// The write that fails is the slice's last: everything is up before the lock is let go.
+#[test]
+fn a_write_that_fails_at_a_slices_end_is_cleaned_up_in_it() {
+    let mut h = a_burst_due();
+    h.world()
+        .failures
+        .extend([false, false, false, false, true]);
+    let next = h.rt.step(h.now);
+    let w = h.world();
+    assert_eq!(w.mouse_reports().iter().filter(|r| r.2 != 0).count(), 3);
+    assert!(w.keyboard_reports().last().unwrap().2.is_empty());
+    assert_eq!(next, None, "nothing is left to send");
+    drop(w);
+    assert!(!h.rt.typist.has_work());
+}
+
+#[test]
+fn what_comes_between_two_slices_goes_behind_what_is_queued() {
+    let mut h = a_burst_due();
+    let next = h.rt.step(h.now);
+    assert_eq!(next, Some(h.world().now), "more is due now");
+    assert_eq!(h.world().mouse_reports().len(), 4);
+    h.key("KeyE", true).unwrap();
+    h.button(0, true).unwrap();
+    assert_eq!(
+        h.world().mouse_reports().len(),
+        4,
+        "neither goes past the queue"
+    );
+    h.run();
+    let timeline = h.world().device_timeline();
+    let order: Vec<_> = timeline.iter().map(|e| e.1.as_str()).skip(3).collect();
+    let (moves, rest) = order.split_at(10);
+    assert!(moves.iter().all(|what| *what == "r"), "{order:?}");
+    let e = format!("k00{:?}", [E, Q]);
+    assert_eq!(rest, [e.as_str(), "b1"], "{order:?}");
+}
+
+/// The rest of a burst does not go into the window that took the front in its middle.
+#[test]
+fn a_burst_stops_where_another_window_takes_the_front() {
+    use super::super::QueueGate;
+    const GAME: usize = 0x40666;
+    let mut h = Harness::new();
+    h.world().foreground = GAME;
+    h.rt.confine_to(QueueGate::Game(GAME));
+    h.game_text("ab");
+    for (n, code) in ["KeyQ", "KeyE", "KeyR"].into_iter().enumerate() {
+        h.at(10 + 20 * n as u64);
+        h.key(code, true).unwrap();
+    }
+    h.at(70);
+    h.button(0, true).unwrap();
+    // Right after Q's press: the line has one report to come.
+    h.world().then = Some((2, Box::new(|w| w.foreground = 0x20)));
+    h.run();
+    let reports = h.world().keyboard_reports();
+    assert_eq!(
+        reports[4..],
+        [(100, 0, vec![Q]), (100, 0, vec![])],
+        "{reports:?}"
+    );
+    assert!(h.world().mouse_reports().iter().all(|r| r.1 == 0));
+    assert!(!h.rt.typist.has_work());
+}
+
+#[test]
+fn a_release_of_everything_between_two_taps_of_a_burst_ends_it() {
+    let mut h = Harness::new();
+    for (n, code) in ["KeyW", "KeyQ", "KeyA"].into_iter().enumerate() {
+        let n = n as u64;
+        h.at(n * 9);
+        h.key(code, true).unwrap();
+        h.at(n * 9 + 2);
+        h.key(code, false).unwrap();
+        h.at(n * 9 + 5);
+        h.inject(rel()).unwrap();
+    }
+    h.at(45);
+    assert_eq!(h.world().keyboard_reports().last(), Some(&(30, 0, vec![Q])));
+    h.release_all();
+    let sent = h.world().log.len();
+    assert_eq!(h.world().keyboard_reports().last(), Some(&(45, 0, vec![])));
+    h.run();
+    assert_eq!(h.world().log.len(), sent);
+}
+
+#[test]
+fn nothing_of_a_full_queue_plays_after_a_release_of_everything() {
+    let mut h = Harness::new();
+    h.game_text(&"ab".repeat(110));
+    // The line takes 11 s; what comes behind it, 10 ms apart, fills the queue in 10.2.
+    for n in 1..MAX_QUEUED_JOBS as u64 {
+        h.at(n * 10);
+        match n % 4 {
+            1 => h.key("KeyQ", true).unwrap(),
+            _ => h.inject(rel()).unwrap(),
+        }
+    }
+    assert_eq!(h.rt.typist.queue.len(), MAX_QUEUED_JOBS);
+    h.world().write_takes = Duration::from_millis(1);
+    h.at(11_300);
+    assert!(h.rt.typist.has_work());
+    let moves = h.world().mouse_reports().len();
+    assert!(moves > 100, "in the middle of the burst: {moves}");
+    h.release_all();
+    assert!(h.world().keyboard_reports().last().unwrap().2.is_empty());
+    let sent = h.world().log.len();
+    h.run();
+    assert_eq!(h.world().log.len(), sent);
 }
 
 // Caps Lock (review finding 4).

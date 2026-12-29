@@ -84,8 +84,9 @@ export const DIAGNOSTICS_LIMITS = {
    *  not stored. */
   agentAutoPerWindow: 3,
   agentAutoWindowMs: 24 * 60 * 60_000,
-  /** Automatic reports from all PCs together in an hour: past it the server refuses the rest, so a
-   *  bad release that crashes everywhere cannot fill the disk or the admins' chat. */
+  /** Automatic `offline` reports from all PCs together in an hour: past it the server refuses the rest, so
+   *  every PC coming back at once cannot fill the disk or the admins' chat. The other triggers have an
+   *  hourly limit of their own on the server. */
   agentAutoServicePerHour: 60,
   /** How long the agent's link to the server must have been down before coming back counts as
    *  `offline` (see `AGENT_AUTO_REPORT_TRIGGERS`). */

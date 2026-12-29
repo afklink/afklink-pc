@@ -80,6 +80,9 @@
         "rel_exact": {
           "type": "boolean"
         },
+        "cursor_hold": {
+          "type": "boolean"
+        },
         "game": {
           "type": "object",
           "properties": {

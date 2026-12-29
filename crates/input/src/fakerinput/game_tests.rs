@@ -352,6 +352,43 @@ fn a_press_behind_a_move_out_of_the_game_does_not_land_off_it() {
     assert!(off.is_empty(), "landed off the game: {off:#?}");
 }
 
+/// The same of a left that goes in report 4, after typing keys on Windows 10: behind a move off the game
+/// it is dropped; and one pressed inside, the move off right behind it, lands inside.
+#[test]
+fn a_left_after_typing_keys_does_not_land_off_the_game() {
+    let typing = || {
+        let mut p = Player::guest();
+        p.h.windows_10();
+        p.h.world().moves_overtake = true;
+        p.send(key("Digit1", 1));
+        p.h.at(50);
+        p
+    };
+    for trick in [Trick::Hidden, Trick::Tap] {
+        for way in [Way::Direct, Way::TypedText] {
+            for wide in [false, true] {
+                let when = format!("{trick:?}, {way:?}, wide {wide}");
+                let mut p = typing();
+                if wide {
+                    p.wide();
+                }
+                p.play(trick, way, &[DOWN, UP]);
+                let gone: &[usize] = if wide { &[GAME] } else { &[] };
+                assert_eq!(p.landed("press"), gone, "{when}");
+                p.send(key("Digit1", 0));
+                p.h.run();
+                p.all_up(&when);
+            }
+        }
+    }
+    let mut p = typing();
+    p.hide_cursor();
+    p.send_all([DOWN, rel(HAND, None), UP, key("Digit1", 0)]);
+    p.h.run();
+    assert_eq!(p.landed("press"), [GAME], "pressed inside");
+    p.all_up("pressed inside");
+}
+
 /// The button watch presses again what the game missed the release of: a window has come over the
 /// game meanwhile.
 #[test]

@@ -2297,6 +2297,7 @@ async fn spawn_peer_task(
         input_channel: None,
         cursor_channel: None,
         cursor_lane: CursorLane::new(Instant::now()),
+        dtls_undrained: false,
         reliable_out: std::collections::VecDeque::new(),
         reliable_out_bytes: 0,
         connected: false,
@@ -2422,6 +2423,10 @@ struct PeerLoop {
     /// be out of reach: held, newest only, and one kick when it is back. See `crate::cursor_lane`,
     /// [`Self::step_cursor_lane`] and [`Self::gate_cursor_lane`].
     cursor_lane: CursorLane,
+    /// A DTLS datagram that may be the viewer's ([`PathBook::may_be_viewer`]) went into str0m and no
+    /// drain has come since: str0m decrypts it — and takes the acknowledgement in it — only as it is
+    /// drained.
+    dtls_undrained: bool,
     /// Messages for the viewer on `input` not written yet ([`PeerControl::SendReliable`],
     /// [`PeerControl::SendRevocable`]), and their bytes. Written at the top of every turn while the
     /// channel's buffer has room and the `cursor` lane is not stalled.
@@ -3482,7 +3487,7 @@ impl PeerLoop {
             if let Some(cause) = close.pending() {
                 return Ok(self.close_now(cause.as_str()).await);
             }
-            // A stalled `cursor` lane is looked at every turn: the first acknowledgement releases
+            // A stalled `cursor` lane is looked at every turn: the viewer's acknowledgement releases
             // what it holds, and a kick armed by the viewer's coming back goes out at once.
             if self.cursor_lane.stalled() {
                 self.step_cursor_lane(None);
@@ -3494,6 +3499,10 @@ impl PeerLoop {
             // Drain the engine after any mutation (str0m single-mutation invariant).
             let sent_before = self.egress.packets;
             let timeout = self.drain().await?;
+            // Told only now: a look between the datagram and this drain would find nothing freed yet.
+            if std::mem::take(&mut self.dtls_undrained) {
+                self.cursor_lane.heard_viewer();
+            }
             if !self.rtc.is_alive() {
                 let end = if self.viewer_goodbye {
                     PeerEnd::ViewerClosed
@@ -3868,6 +3877,11 @@ impl PeerLoop {
             let known = self.paths.path(source);
             self.ways.direct_dtls |= destination == self.local_addr
                 && known.is_some_and(|p| p.evidence().first_heard.is_some());
+            // Nor pass for the viewer's acknowledgement on a stalled `cursor` lane. That keeps out a
+            // stray packet, not somebody who tries: a bare STUN header from an address is evidence
+            // enough, and so is a book filled from 32 ports. Accepted: a hold ends early, and what it
+            // held goes to the lawful viewer only.
+            self.dtls_undrained |= self.paths.may_be_viewer(source);
             self.note_dtls_datagram(Dir::In, source, datagram.len(), noted, received);
         }
         match str0m::net::DatagramRecv::try_from(datagram) {
@@ -4555,7 +4569,7 @@ impl PeerLoop {
                 stall_after_ms = STALL_AFTER.as_millis() as u64,
                 path_lost = gate.path_lost,
                 page_hidden = gate.page_hidden,
-                "cursor channel: the viewer's SCTP has freed none of the unacked bytes for \
+                "cursor channel: the viewer's SCTP has acknowledged none of the unacked bytes for \
                  silent_ms, but the viewer is not known to be out of reach (ICE has its path, the \
                  page is visible) — a slow path, not a sleeping viewer: nothing is held, heartbeats \
                  and cursor reports are written straight through"
@@ -4572,7 +4586,7 @@ impl PeerLoop {
                 if u.into_stall {
                     " — the viewer is out of reach now, and the lane stalls"
                 } else {
-                    ": the viewer's SCTP acknowledges again"
+                    ": the viewer's SCTP acknowledges again, or nothing is outstanding"
                 }
             );
         }
@@ -4584,12 +4598,12 @@ impl PeerLoop {
                 stall_after_ms = STALL_AFTER.as_millis() as u64,
                 stalls = s.stalls,
                 reliable_waiting = self.reliable_out.len(),
-                "cursor channel stalled: the viewer's SCTP has freed none of the unacked bytes for \
+                "cursor channel stalled: the viewer's SCTP has acknowledged none of the unacked bytes for \
                  silent_ms and the viewer is out of reach (why). Heartbeats and cursor reports are \
                  held here, the newest of each, and reliable messages wait in our queue, so the \
                  association's window keeps room for one message the moment the viewer is back \
                  (sctp-proto otherwise sends nothing new until its backed-off retransmission timer \
-                 fires, up to 60 s on)"
+                 fires, up to 6 s on)"
             );
         }
         if let Some(e) = step.ended {
@@ -4606,11 +4620,16 @@ impl PeerLoop {
                 reliable_waiting = self.reliable_out.len(),
                 "cursor channel stall over: {}; the newest held heartbeat and cursor report are \
                  written now, and the reliable messages that waited follow",
-                if e.how == "viewer_reachable" {
-                    "the viewer is no longer known to be out of reach, though its SCTP has not \
-                     acknowledged yet — written straight through from here"
-                } else {
-                    "the viewer's SCTP acknowledges again"
+                match e.how {
+                    "acknowledged" => "the viewer's SCTP acknowledges again",
+                    "nothing_outstanding" => {
+                        "the viewer is no longer known to be out of reach, and sctp-proto has given \
+                         up on all this channel had in flight"
+                    }
+                    _ => {
+                        "the viewer is no longer known to be out of reach, though its SCTP has not \
+                         acknowledged yet — written straight through from here"
+                    }
                 }
             );
         }
@@ -4625,7 +4644,7 @@ impl PeerLoop {
                 next_gap_ms = k.next_gap.as_millis() as u64,
                 "cursor channel kicked: the viewer is back while the lane is stalled — one held \
                  message is written at once, to fit the window sctp-proto left and draw the SACK \
-                 that makes it forward past what the viewer missed"
+                 that resets its retransmission timer"
             );
         }
         if step.held {
@@ -4702,7 +4721,8 @@ impl PeerLoop {
         self.step_cursor_lane(None);
     }
 
-    /// The viewer shows it is back (`why`): its data arrived, or ICE restored the path. A stalled
+    /// The viewer shows it is back (`why`): its data arrived, or ICE restored the path (the lane sees
+    /// for itself a viewer whose SCTP answers with nothing outstanding). A stalled
     /// `cursor` lane kicks at the top of the next turn. See `crate::cursor_lane`.
     fn note_viewer_back(&mut self, why: &'static str) {
         if self.cursor_lane.viewer_back(why) {
@@ -4801,9 +4821,10 @@ impl PeerLoop {
     /// stays first in line; one it refuses with an error is dropped and said.
     ///
     /// Nothing is written while the `cursor` lane is stalled: the viewer acknowledges nothing, and
-    /// a reliable chunk in flight would be retransmitted on sctp-proto's backed-off timer and stand
-    /// in the way of the FORWARD-TSN the lane's kick is for. They wait here, in order; the stall's
-    /// start and end lines say how many (`crate::cursor_lane`).
+    /// a reliable chunk in flight is retransmitted on sctp-proto's backed-off timer, never given up
+    /// on, and takes the room the lane's kick needs; and a revocable message already written cannot
+    /// be taken back. They wait here, in order; the stall's start and end lines say how many
+    /// (`crate::cursor_lane`).
     fn write_reliable(&mut self) {
         if self.cursor_lane.stalled() {
             return;
@@ -8984,6 +9005,8 @@ mod tests {
         heard: Vec<(Instant, String)>,
         /// Video frames str0m handed the viewer whole (`Event::MediaData`).
         frames: u32,
+        /// Datagrams of the data channels (DTLS) that came from the agent.
+        dtls_in: u32,
     }
 
     type Lost = Box<dyn FnMut(SocketAddr, crate::paths::Kind) -> bool>;
@@ -9100,6 +9123,7 @@ mod tests {
                 cursor,
                 heard: Vec::new(),
                 frames: 0,
+                dtls_in: 0,
             };
             (viewer, offer, pending)
         }
@@ -9241,6 +9265,7 @@ mod tests {
                             continue;
                         }
                         let kind = crate::paths::Kind::of(&self.buf[..n]);
+                        self.dtls_in += u32::from(kind == crate::paths::Kind::Dtls);
                         if self.lost.as_mut().is_some_and(|l| l(source, kind)) {
                             continue;
                         }
@@ -12460,6 +12485,60 @@ mod tests {
         format!(r#"{{"t":"cp","seq":{seq},"pad":"{}"}}"#, "c".repeat(60))
     }
 
+    /// A cursor report on a clean path costs the agent one datagram, however many are under way when
+    /// an acknowledgement comes. An SCTP that gives up on a never-retransmitted message as it sends it
+    /// answers every such acknowledgement with a FORWARD-TSN, which the viewer acknowledges in turn;
+    /// with a browser's acknowledgements that grows to hundreds a second, and the viewer's input
+    /// waits behind them.
+    ///
+    /// Datagrams against messages, not against time: a slow machine changes neither.
+    #[tokio::test]
+    async fn a_cursor_report_on_a_clean_path_costs_the_agent_one_datagram() {
+        const ROUNDS: u32 = 10;
+        const UNDER_WAY: u32 = 20;
+        const REPORTS: u32 = ROUNDS * UNDER_WAY;
+        let (mut viewer, offer, pending) = TestViewer::with_cursor(false).await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind agent");
+        let mut peer = spawn_peer_on(socket, &offer, vec![], loopback(ICE_GRACE, false))
+            .await
+            .expect("a peer");
+        viewer.accept(pending, &peer.answer_sdp);
+        pump_until(&mut viewer, &mut peer.events, S(10), |e| {
+            matches!(e, PeerEvent::InputChannelOpen)
+        })
+        .await;
+        until_the_cursor_channel_carries(&mut viewer, &mut peer, &mut 0).await;
+        viewer.heard.clear();
+
+        let before = viewer.dtls_in;
+        for round in 0..ROUNDS {
+            // The viewer reads nothing meanwhile, so all of these are under way when it does.
+            for i in 0..UNDER_WAY {
+                let text = sized_cursor_report(round * UNDER_WAY + i);
+                peer.control_tx
+                    .send(PeerControl::SendCursor(text))
+                    .await
+                    .expect("control");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            pump_for(&mut viewer, &mut peer.events, Duration::from_millis(60)).await;
+        }
+        pump_for(&mut viewer, &mut peer.events, Duration::from_millis(300)).await;
+        let datagrams = viewer.dtls_in - before;
+        peer.closer.close();
+
+        eprintln!("{datagrams} datagrams for {REPORTS} reports");
+        let reports = viewer
+            .heard
+            .iter()
+            .filter(|(_, t)| t.contains(r#""t":"cp""#));
+        assert_eq!(reports.count(), REPORTS as usize, "every report arrived");
+        assert!(
+            datagrams <= REPORTS + REPORTS / 10,
+            "{datagrams} datagrams for {REPORTS} reports"
+        );
+    }
+
     /// What tells the agent a sleeping viewer is out of reach, in [`sleep_and_wake`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum OutOfReach {
@@ -12488,15 +12567,52 @@ mod tests {
         *tick += 1;
     }
 
-    /// An iPhone viewer asleep, on loopback: the viewer sleeps 8 s while the agent writes a
+    /// Heartbeats until one arrives: the `cursor` channel is open on both ends and carries. And until
+    /// they are acknowledged, which the viewer puts off by 200 ms: left for later, the acknowledgement
+    /// would count as the viewer's in the middle of what the test does next.
+    async fn until_the_cursor_channel_carries(
+        viewer: &mut TestViewer,
+        peer: &mut super::Peer,
+        seq: &mut u32,
+    ) {
+        let carried_by = Instant::now() + S(5);
+        while viewer.heard.is_empty() {
+            assert!(
+                Instant::now() < carried_by,
+                "the cursor channel never carried"
+            );
+            peer.control_tx
+                .send(PeerControl::SendHeartbeat(sized_heartbeat(*seq)))
+                .await
+                .expect("control");
+            *seq += 1;
+            pump_for(viewer, &mut peer.events, Duration::from_millis(200)).await;
+        }
+        pump_for(viewer, &mut peer.events, Duration::from_millis(300)).await;
+    }
+
+    /// Read on until the log has `line`, two seconds at most: the assertion after says what is missing.
+    async fn until_logged(
+        viewer: &mut TestViewer,
+        peer: &mut super::Peer,
+        log: &CapturedLog,
+        line: &str,
+    ) {
+        let by = Instant::now() + S(2);
+        while !log.text().contains(line) && Instant::now() < by {
+            pump_for(viewer, &mut peer.events, Duration::from_millis(20)).await;
+        }
+    }
+
+    /// An iPhone viewer asleep, on loopback: the viewer sleeps 5 s while the agent writes a
     /// heartbeat a second and a cursor report twice a second at their real sizes, then wakes having
-    /// lost everything sent meanwhile. How long after waking the first message the agent wrote after
-    /// it took to arrive, and the `cursor channel` lines the agent logged.
+    /// lost everything sent meanwhile. How long after waking the first cursor report the agent wrote
+    /// after it took to arrive, and the `cursor channel` lines the agent logged.
     ///
-    /// Without the lane it is the retransmission timer's next expiry: 1, 3 and 7 s into the sleep,
-    /// and next at 15 — seven seconds after waking (measured: 7.2 s).
+    /// Without the lane it is the retransmission timer's next expiry: 4 s into the sleep, and next
+    /// at 10 — five seconds after waking.
     async fn sleep_and_wake(how: OutOfReach) -> (Duration, Vec<String>) {
-        const SLEEP: Duration = Duration::from_secs(8);
+        const SLEEP: Duration = Duration::from_secs(5);
         const TICK: Duration = Duration::from_millis(500);
         let log = CapturedLog::default();
         let _log = log.install();
@@ -12514,24 +12630,10 @@ mod tests {
 
         // Awake: the channel carries.
         let mut seq = 0u32;
-        let carried_by = Instant::now() + S(5);
-        while viewer.heard.is_empty() {
-            assert!(
-                Instant::now() < carried_by,
-                "the cursor channel never carried"
-            );
-            peer.control_tx
-                .send(PeerControl::SendHeartbeat(sized_heartbeat(seq)))
-                .await
-                .expect("control");
-            seq += 1;
-            pump_for(&mut viewer, &mut peer.events, Duration::from_millis(200)).await;
-        }
+        until_the_cursor_channel_carries(&mut viewer, &mut peer, &mut seq).await;
 
         // Asleep: the viewer neither reads nor answers. A page that says `vis hidden` says it as
-        // it goes. (Said instead 2.4 s in — when the background hold's "asleep" would have it —
-        // 1326 bytes are unacknowledged by then, the kick does not fit, and the
-        // wait after waking is the timer's again: 7.2 s, measured.)
+        // it goes.
         if how == OutOfReach::PageHidden {
             peer.control_tx
                 .send(PeerControl::ViewerHidden(true))
@@ -12600,18 +12702,18 @@ mod tests {
             let heard = viewer
                 .heard
                 .iter()
+                .filter(|(_, text)| text.contains(r#""t":"cp""#))
                 .find(|(_, text)| seq_of(text).is_some_and(|s| s >= first_after_waking));
             if let Some((at, _)) = heard {
                 break *at;
             }
             assert!(
                 woke.elapsed() < S(12),
-                "nothing written after waking reached the viewer within 12 s"
+                "no report written after waking reached the viewer within 12 s"
             );
         };
         let waited = heard_at.saturating_duration_since(woke);
-        // A little more, so the stall's end is in the log.
-        pump_for(&mut viewer, &mut peer.events, Duration::from_millis(300)).await;
+        until_logged(&mut viewer, &mut peer, &log, "cursor channel stall over:").await;
         peer.closer.close();
         let lines: Vec<String> = log
             .text()
@@ -12630,43 +12732,412 @@ mod tests {
         lines.iter().any(|l| l.contains(what))
     }
 
+    /// The lane stalled once, for the whole sleep: the timer's expiry during it (4 s in), which
+    /// frees what was in flight, is not the viewer's acknowledgement.
+    fn stalled_once(lines: &[String]) {
+        for what in ["cursor channel stalled:", "cursor channel stall over:"] {
+            let times = lines.iter().filter(|l| l.contains(what)).count();
+            assert_eq!(times, 1, "{what:?}: {lines:#?}");
+        }
+    }
+
     /// The page said `vis hidden` and slept; it wakes and says `vis` at once. The stall began on
-    /// the hidden page's silence, the `vis` kicked it, and the first message written after waking
-    /// arrives in tens of milliseconds, not at the retransmission timer's next expiry.
+    /// the hidden page's silence and lasted to the waking, and the first report written after it
+    /// arrives in tens of milliseconds, not at the retransmission timer's next expiry. (Whether the
+    /// `vis` kicks or the gate closes first is a race; the kick alone is
+    /// [`a_clipboard_text_held_through_a_sleep_can_still_be_taken_back`]. That the visible page closes
+    /// the gate is asserted by its log line.)
     #[tokio::test]
     async fn a_hidden_page_that_slept_hears_the_cursor_channel_again_as_soon_as_it_talks() {
         let (waited, lines) = sleep_and_wake(OutOfReach::PageHidden).await;
         assert!(
             waited < Duration::from_millis(500),
-            "the first message written after waking took {waited:?} to arrive"
+            "the first report written after waking took {waited:?} to arrive"
         );
-        for what in [
-            "cursor channel gate changed",
-            "cursor channel stalled:",
-            "why=\"page_hidden\"",
-            "cursor channel kicked:",
-            "cursor channel stall over:",
-        ] {
+        // `now="reachable"`: the page being visible again was handled, not only the kick.
+        for what in ["why=\"page_hidden\"", "now=\"reachable\""] {
             assert!(said(&lines, what), "no {what:?} line: {lines:#?}");
         }
+        stalled_once(&lines);
     }
 
     /// Nothing said `vis`; ICE lost the path while the viewer slept, and the viewer restarted ICE
     /// on waking. The stall began when ICE lost the path, the restored path ended it, and the first
-    /// message written after waking arrives as soon as the restart is through.
+    /// report written after waking arrives as soon as the restart is through.
     #[tokio::test]
     async fn a_viewer_that_slept_through_a_lost_path_hears_the_cursor_channel_once_it_is_back() {
         let (waited, lines) = sleep_and_wake(OutOfReach::PathLost).await;
         assert!(
             waited < S(2),
-            "the first message written after waking took {waited:?} to arrive, restart included"
+            "the first report written after waking took {waited:?} to arrive, restart included"
         );
-        for what in [
-            "cursor channel stalled:",
-            "why=\"path_lost\"",
-            "how=\"viewer_reachable\"",
-        ] {
-            assert!(said(&lines, what), "no {what:?} line: {lines:#?}");
+        assert!(said(&lines, "why=\"path_lost\""), "{lines:#?}");
+        stalled_once(&lines);
+    }
+
+    /// The PC's clipboard text offered while the phone sleeps stays in the agent's own queue past the
+    /// retransmission timer's expiries, so `RevokeQueued` still takes it back; a message that is not
+    /// revocable waits there too. The page stays hidden as the viewer comes back and talks, so only
+    /// the kick can end the stall, and it does within a round trip or two.
+    #[tokio::test]
+    async fn a_clipboard_text_held_through_a_sleep_can_still_be_taken_back() {
+        clipboard_text_through_a_sleep(false).await;
+    }
+
+    /// The same while somebody else floods the agent's port with packets that look like DTLS, across the
+    /// timer's expiry: no check has come from there, so what the expiry frees is not taken for the
+    /// viewer's acknowledgement, and the text is still held.
+    #[tokio::test]
+    async fn a_strangers_packets_that_look_like_dtls_do_not_end_a_hold() {
+        clipboard_text_through_a_sleep(true).await;
+    }
+
+    async fn clipboard_text_through_a_sleep(stranger: bool) {
+        let log = CapturedLog::default();
+        let _log = log.install();
+        let (mut viewer, offer, pending) = TestViewer::with_cursor(false).await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind agent");
+        let agent = socket.local_addr().expect("agent addr");
+        let mut peer = spawn_peer_on(socket, &offer, vec![], loopback(ICE_GRACE, false))
+            .await
+            .expect("a peer");
+        viewer.accept(pending, &peer.answer_sdp);
+        pump_until(&mut viewer, &mut peer.events, S(10), |e| {
+            matches!(e, PeerEvent::InputChannelOpen)
+        })
+        .await;
+        let (mut seq, mut tick) = (0u32, 0u32);
+        until_the_cursor_channel_carries(&mut viewer, &mut peer, &mut seq).await;
+
+        // Asleep. The text comes once the lane stalls, a second or so in; the timer expires at 4 s.
+        peer.control_tx
+            .send(PeerControl::ViewerHidden(true))
+            .await
+            .expect("control");
+        // The expiry must find a stranger's packet in its own turn of the loop, so they come without a
+        // pause around it: a sleep between them would be 15 ms on Windows.
+        let flood = stranger.then(|| {
+            std::thread::spawn(move || {
+                let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind the stranger");
+                // An application-data record of the encrypted epoch, its contents nonsense.
+                let mut junk = vec![23, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 9, 0, 32];
+                junk.extend([0xa5; 32]);
+                std::thread::sleep(Duration::from_millis(3850));
+                let until = Instant::now() + Duration::from_millis(400);
+                let mut sent = 0u32;
+                while Instant::now() < until {
+                    sent += u32::from(socket.send_to(&junk, agent).is_ok());
+                }
+                sent
+            })
+        });
+        let mut offered = false;
+        for _ in 0..10 {
+            if !offered && log.text().contains("cursor channel stalled:") {
+                offered = true;
+                for control in [
+                    PeerControl::SendRevocable(vec![format!("secret {}", "s".repeat(600))]),
+                    PeerControl::SendReliable(vec!["kept".into()]),
+                ] {
+                    peer.control_tx.send(control).await.expect("control");
+                }
+            }
+            write_tick(&mut peer, &mut seq, &mut tick).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(offered, "the lane never stalled: {}", log.text());
+        peer.control_tx
+            .send(PeerControl::RevokeQueued)
+            .await
+            .expect("control");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(flood) = flood {
+            let sent = flood.join().expect("the stranger");
+            assert!(sent > 100, "{sent} packets of the stranger's");
+        }
+        viewer.forget_inbox();
+        viewer.heard.clear();
+
+        viewer.say("back");
+        let woke = Instant::now();
+        while !viewer.heard.iter().any(|(_, t)| t == "kept") {
+            assert!(
+                woke.elapsed() < S(1),
+                "the kick did not bring it back: {}",
+                log.text()
+            );
+            pump_for(&mut viewer, &mut peer.events, Duration::from_millis(20)).await;
+        }
+        until_logged(&mut viewer, &mut peer, &log, "cursor channel stall over:").await;
+        // And for the text, if it was coming.
+        pump_for(&mut viewer, &mut peer.events, Duration::from_millis(500)).await;
+        peer.closer.close();
+        assert!(
+            viewer.heard.iter().any(|(_, t)| t.contains(r#""t":"hb""#)),
+            "the held heartbeat arrived"
+        );
+        assert!(
+            !viewer.heard.iter().any(|(_, t)| t.starts_with("secret")),
+            "a text taken back reached the viewer"
+        );
+        let text = log.text();
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        assert!(said(&lines, "taken back unsent"), "{text}");
+        assert!(said(&lines, "cursor channel kicked:"), "{text}");
+        assert!(said(&lines, "how=\"acknowledged\""), "{text}");
+        stalled_once(&lines);
+    }
+
+    /// A hidden page that reads again and says nothing: the retransmission timer has given up on all
+    /// that was in flight, so what the page's SCTP acknowledges frees nothing. It is heard all the same,
+    /// the lane kicks, and the kick's acknowledgement ends the stall, the page hidden throughout.
+    #[tokio::test]
+    async fn a_hidden_page_that_reads_but_says_nothing_hears_the_cursor_channel_again() {
+        let log = CapturedLog::default();
+        let _log = log.install();
+        let (mut viewer, offer, pending) = TestViewer::with_cursor(false).await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind agent");
+        let mut peer = spawn_peer_on(socket, &offer, vec![], loopback(ICE_GRACE, false))
+            .await
+            .expect("a peer");
+        viewer.accept(pending, &peer.answer_sdp);
+        let (mut seq, mut tick) = (0u32, 0u32);
+        until_the_cursor_channel_carries(&mut viewer, &mut peer, &mut seq).await;
+        peer.control_tx
+            .send(PeerControl::ViewerHidden(true))
+            .await
+            .expect("control");
+        // Not reading for 5 s, the timer's expiry at 4 s among them.
+        for _ in 0..10 {
+            write_tick(&mut peer, &mut seq, &mut tick).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        viewer.heard.clear();
+        until_logged(&mut viewer, &mut peer, &log, "cursor channel stall over:").await;
+        peer.closer.close();
+        let text = log.text();
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        assert!(said(&lines, "why=\"viewer_acknowledges\""), "{text}");
+        assert!(said(&lines, "how=\"acknowledged\""), "{text}");
+        assert!(!said(&lines, "now=\"reachable\""), "{text}");
+        stalled_once(&lines);
+    }
+
+    /// The agent's `Rtc` (0) and a viewer's (1), in a time of their own.
+    struct Simulated {
+        now: Instant,
+        rtc: [Rtc; 2],
+        addr: [SocketAddr; 2],
+        /// Whether the path carries anything.
+        up: bool,
+        /// How long a datagram takes, either way.
+        one_way: Duration,
+        /// Datagrams under way: when each arrives, and which end sent it.
+        wire: std::collections::VecDeque<(Instant, usize, Vec<u8>)>,
+        /// The agent's side of the `cursor` channel, once open.
+        cursor: Option<str0m::channel::ChannelId>,
+        /// What the viewer heard on it, when.
+        heard: Vec<(Instant, String)>,
+    }
+
+    impl Simulated {
+        fn new() -> Self {
+            let now = Instant::now();
+            let viewer = Rtc::builder()
+                .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+                .build(now);
+            let mut rtc = [super::peer_rtc_config(None).build(now), viewer];
+            let addr = [1, 2].map(|host| SocketAddr::from(([10, 0, 0, host], 5000)));
+            for (rtc, addr) in rtc.iter_mut().zip(addr) {
+                rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));
+            }
+            let mut api = rtc[1].sdp_api();
+            api.add_channel_with_config(str0m::channel::ChannelConfig {
+                label: afklink_protocol::CHANNEL_CURSOR.to_string(),
+                ordered: false,
+                reliability: str0m::channel::Reliability::MaxRetransmits { retransmits: 0 },
+                ..Default::default()
+            });
+            let (offer, pending) = api.apply().expect("an offer");
+            let answer = rtc[0].sdp_api().accept_offer(offer).expect("an answer");
+            rtc[1]
+                .sdp_api()
+                .accept_answer(pending, answer)
+                .expect("the viewer takes the answer");
+            Self {
+                now,
+                rtc,
+                addr,
+                up: true,
+                one_way: Duration::ZERO,
+                wire: std::collections::VecDeque::new(),
+                cursor: None,
+                heard: Vec::new(),
+            }
+        }
+
+        fn run(&mut self, dur: Duration) {
+            let until = self.now + dur;
+            loop {
+                let mut next = until;
+                for end in 0..2 {
+                    loop {
+                        match self.rtc[end].poll_output().expect("output") {
+                            Output::Timeout(t) => {
+                                next = next.min(t);
+                                break;
+                            }
+                            Output::Transmit(t) if self.up => {
+                                self.wire.push_back((
+                                    self.now + self.one_way,
+                                    end,
+                                    t.contents.to_vec(),
+                                ));
+                            }
+                            Output::Event(str0m::Event::ChannelOpen(id, _)) if end == 0 => {
+                                self.cursor = Some(id);
+                            }
+                            Output::Event(str0m::Event::ChannelData(d)) if end == 1 => {
+                                let text = String::from_utf8_lossy(&d.data).into_owned();
+                                self.heard.push((self.now, text));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if self.wire.front().is_some_and(|(at, ..)| *at <= self.now) {
+                    let (_, from, bytes) = self.wire.pop_front().expect("a datagram");
+                    let recv = Receive {
+                        proto: Protocol::Udp,
+                        source: self.addr[from],
+                        destination: self.addr[1 - from],
+                        contents: DatagramRecv::try_from(&bytes[..]).expect("a datagram"),
+                    };
+                    self.rtc[1 - from]
+                        .handle_input(Input::Receive(self.now, recv))
+                        .expect("received");
+                    continue;
+                }
+                if self.now >= until {
+                    return;
+                }
+                let arrives = self.wire.front().map_or(until, |(at, ..)| *at);
+                self.now = next.min(arrives).max(self.now + Duration::from_millis(1));
+                for rtc in &mut self.rtc {
+                    rtc.handle_input(Input::Timeout(self.now)).expect("a turn");
+                }
+            }
+        }
+
+        fn write(&mut self, text: &str) {
+            let id = self.cursor.expect("the cursor channel is open");
+            let mut channel = self.rtc[0].channel(id).expect("writable");
+            assert!(channel.write(false, text.as_bytes()).expect("written"));
+        }
+    }
+
+    /// A path silent for 16.5 s and nothing to say so — a lift, a tunnel, the page still open, ICE
+    /// still patient: nothing is held, what is written fills SCTP's window, and only its
+    /// retransmission timer clears it. That timer waits 6 s at the longest (`RTO_MAX_MS` in
+    /// `vendor/str0m/src/sctp/mod.rs`), so a report written once the path is back is there within
+    /// that; doubling on to a minute, as sctp-proto has it by itself, it would take 14 s more.
+    ///
+    /// In simulated time, on the agent's own `Rtc` configuration.
+    #[test]
+    fn a_silence_nobody_noticed_is_over_within_the_longest_retransmission_timeout() {
+        const RTO_MAX: Duration = Duration::from_secs(6);
+        const TICK: Duration = Duration::from_millis(500);
+        let mut path = Simulated::new();
+        path.run(S(2));
+        path.write(&sized_heartbeat(0));
+        path.run(S(1));
+        assert_eq!(path.heard.len(), 1, "the channel carries");
+
+        path.up = false;
+        let mut seq = 1;
+        for tick in 0..33 {
+            path.write(&sized_cursor_report(seq));
+            seq += 1;
+            if tick % 2 == 0 {
+                path.write(&sized_heartbeat(seq));
+                seq += 1;
+            }
+            path.run(TICK);
+        }
+        assert_eq!(path.heard.len(), 1, "nothing came through the silence");
+
+        path.up = true;
+        let (back, fresh) = (path.now, seq);
+        while path.now < back + S(20) {
+            path.write(&sized_cursor_report(seq));
+            seq += 1;
+            path.run(Duration::from_millis(100));
+            let first = path
+                .heard
+                .iter()
+                .find(|(_, text)| seq_of(text).is_some_and(|s| s >= fresh));
+            if let Some((at, _)) = first {
+                let waited = at.duration_since(back);
+                assert!(
+                    waited <= RTO_MAX + TICK,
+                    "the first fresh report took {waited:?}"
+                );
+                return;
+            }
+        }
+        panic!("no fresh report within 20 s of the path being back");
+    }
+
+    /// The round trip jumps from 40 ms to 2.7, 3.5 or 4.5 s — a queue on a mobile link — and stays
+    /// there: every report written from the jump on reaches the viewer. Up to 3.5 s within two of
+    /// those round trips, which is the window growing to the new path and no queue; at 4.5 s one early
+    /// expiry may cost a queue, which drains: 30 s there is a measured bound (27.4 s at the worst, and
+    /// 40 s and more, growing, where the timer never outgrows the path). A retransmission timer that
+    /// fires before every acknowledgement of the slower path (1 s in sctp-proto by itself;
+    /// `RTO_MIN_MS` in `vendor/str0m/src/sctp/mod.rs`) gives up on what is in flight, learns no round
+    /// trip from it and so does it again and again, with one MTU in flight.
+    ///
+    /// In simulated time, on the agent's own `Rtc` configuration.
+    #[test]
+    fn a_path_that_suddenly_becomes_slow_goes_on_carrying_cursor_reports() {
+        const TICK: Duration = Duration::from_millis(33);
+        for (round_trip, bound) in [(2700, 5400), (3500, 7000), (4500, 30_000)]
+            .map(|(rtt, bound)| (Duration::from_millis(rtt), Duration::from_millis(bound)))
+        {
+            // The jump at different moments between two heartbeats.
+            for jump in [90, 95, 100, 105, 110, 115] {
+                let mut path = Simulated::new();
+                path.run(S(2));
+                path.one_way = Duration::from_millis(20);
+                let mut written = Vec::new();
+                for tick in 0..900u32 {
+                    if tick == jump {
+                        path.one_way = round_trip / 2;
+                    }
+                    if tick % 30 == 0 {
+                        path.write(&sized_heartbeat(1000 + tick));
+                    }
+                    path.write(&sized_cursor_report(tick));
+                    written.push(path.now);
+                    path.run(TICK);
+                }
+                path.run(S(40));
+
+                let heard: std::collections::HashMap<u32, Instant> = path
+                    .heard
+                    .iter()
+                    .filter_map(|(at, text)| Some((seq_of(text)?, *at)))
+                    .collect();
+                for seq in jump..900 {
+                    let late = heard
+                        .get(&seq)
+                        .map(|at| at.duration_since(written[seq as usize]));
+                    assert!(
+                        late.is_some_and(|late| late <= bound),
+                        "{round_trip:?} from report {jump} on: report {seq} took {late:?}"
+                    );
+                }
+            }
         }
     }
 

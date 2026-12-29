@@ -48,8 +48,8 @@ pub(crate) struct JournalEntryDto {
     pub(crate) ending: Option<&'static str>,
     pub(crate) game_only: bool,
     pub(crate) weak: bool,
-    /// Sessions: its log is still kept (younger than `SESSION_MAX_AGE_DAYS`), so «Отправить логи»
-    /// can carry it first.
+    /// Sessions: its log may still be kept (younger than `SESSION_MAX_AGE_DAYS`), so «Отправить логи»
+    /// can carry it first; one gone for the room it took is left out, the newest go instead.
     pub(crate) logs: bool,
     /// `"device_untrusted"`, `"paused_entry"`: the device it is about — `kind` (`None` for one this build does not
     /// know), `platform` (raw) and `source` as the trusted devices' window names it. Absent
@@ -206,14 +206,14 @@ mod tests {
         assert_eq!(done.ending, Some("lost"));
         assert!(done.game_only);
         assert!(done.logs, "a session of today keeps its log");
-        let week_later = entry_dto(
+        let much_later = entry_dto(
             &j.last().expect("done"),
             Locale::En,
             T0 + SESSION_MAX_AGE_DAYS * DAY_MS + 1,
         );
-        assert!(!week_later.logs, "past the session logs' week");
+        assert!(!much_later.logs, "past the session logs' days");
         assert_eq!(
-            plain(week_later.duration.as_deref()).as_deref(),
+            plain(much_later.duration.as_deref()).as_deref(),
             Some("1 hr 12 min")
         );
     }

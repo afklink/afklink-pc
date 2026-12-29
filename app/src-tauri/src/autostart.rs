@@ -413,40 +413,38 @@ fn reconcile(control: &AgentControl, want: bool) {
                 cfg.autostart = false;
                 cfg.save()
             };
-            match saved {
-                Ok(()) => {
-                    tracing::info!(
-                        old = old.as_deref().unwrap_or("-"),
-                        "autostart was switched off in Task Manager: config.json follows \
+            // The owner's change, made in Task Manager, in force whatever the file took:
+            // `pc_setting_changed` (`afklink_core::agent_events`).
+            afklink_core::agent_events::setting_changed(
+                afklink_protocol::metrics::PcSettingKey::Autostart,
+                afklink_protocol::metrics::PcSettingValue::Flag(false),
+            );
+            if saved.durable() {
+                tracing::info!(
+                    old = old.as_deref().unwrap_or("-"),
+                    "autostart was switched off in Task Manager: config.json follows \
                          (autostart=false, the checkbox clears); the entry and its record are \
                          removed and not switched back on"
-                    );
-                    // The owner's change, made in Task Manager: `pc_setting_changed`
-                    // (`afklink_core::agent_events`).
-                    afklink_core::agent_events::setting_changed(
-                        afklink_protocol::metrics::PcSettingKey::Autostart,
-                        afklink_protocol::metrics::PcSettingValue::Flag(false),
-                    );
-                    match registry::remove_entry() {
-                        Ok(Some(removed)) => {
-                            tracing::debug!(old = %removed, "autostart entry removed");
-                        }
-                        Ok(None) => tracing::debug!("autostart entry already gone"),
-                        Err(e) => {
-                            tracing::warn!("autostart entry not removed ({e}); it stays disabled");
-                        }
+                );
+                match registry::remove_entry() {
+                    Ok(Some(removed)) => {
+                        tracing::debug!(old = %removed, "autostart entry removed");
                     }
-                    clear_record("switched off in Task Manager");
+                    Ok(None) => tracing::debug!("autostart entry already gone"),
+                    Err(e) => {
+                        tracing::warn!("autostart entry not removed ({e}); it stays disabled");
+                    }
                 }
-                // The entry stays as it is — disabled, so sign-in skips it — and the next start
-                // finds the same record and tries again. Removing it now, with config.json still
-                // saying on, would let that start write it back.
-                Err(e) => tracing::warn!(
+                clear_record("switched off in Task Manager");
+            } else {
+                // The entry stays as it is — disabled, so sign-in skips it. Removing it now, with
+                // config.json perhaps still saying on at the next start, would let that start write
+                // it back; as it is, that start settles it by what the file says then.
+                tracing::warn!(
                     old = old.as_deref().unwrap_or("-"),
-                    "autostart was switched off in Task Manager, but config.json was not saved \
-                     ({e:#}); off for this run, the entry is left disabled and the next start \
-                     tries again"
-                ),
+                    "autostart was switched off in Task Manager, but config.json does not \
+                     have it yet (the write is retried); the entry is left disabled"
+                );
             }
         }
     }

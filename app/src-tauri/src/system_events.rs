@@ -6,7 +6,8 @@
 //! | `WM_QUERYENDSESSION` (log off, shut down, restart;   | goodbye `shutdown`, at once; the live    |
 //! | the Restart Manager closing apps)                   | sessions carry on                        |
 //! | `WM_ENDSESSION`, the session ends                   | live sessions ended, then goodbye        |
-//! |                                                     | `shutdown` if not said yet               |
+//! |                                                     | `shutdown` if not said yet, and the      |
+//! |                                                     | viewer's language taken away             |
 //! | `WM_ENDSESSION`, the end was cancelled              | welcome back: reconnect                  |
 //! | `WM_POWERBROADCAST` `PBT_APMSUSPEND`                 | goodbye `sleep`, at once                 |
 //! | `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`   | welcome back: reconnect                  |
@@ -44,6 +45,7 @@ use afklink_core::display_power::DisplayPower;
 use afklink_core::GoodbyeReason;
 #[cfg(windows)]
 use afklink_core::{AgentControl, GOODBYE_BUDGET};
+use afklink_input::InputBackendHandle;
 
 /// The window messages and their parameters, as `windows` defines them (held to it by a test).
 const WM_QUERYENDSESSION: u32 = 0x0011;
@@ -178,12 +180,18 @@ static CONTROL: OnceLock<AgentControl> = OnceLock::new();
 /// Told of the display's state, sleep and resume (`afklink_core::display_power`), never waited for.
 #[cfg(windows)]
 static DISPLAY: OnceLock<Arc<DisplayPower>> = OnceLock::new();
+/// Puts the viewer's language on the PC for a connection; taken away before the session ends.
+#[cfg(windows)]
+static INPUT: OnceLock<InputBackendHandle> = OnceLock::new();
+/// How long a way out waits for that. With the sessions' end and the goodbye (0.8 s at worst) well
+/// inside the five seconds Windows gives; past it the next start does it.
+pub(crate) const LANGUAGES_LEAVE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Hear Windows from now on, on a thread of its own; `control` says the goodbyes and welcomes back.
 /// Failing to (which only a broken system does) is logged and costs only the goodbyes.
 #[cfg(windows)]
-pub(crate) fn start(control: AgentControl, display: Arc<DisplayPower>) {
-    if CONTROL.set(control).is_err() || DISPLAY.set(display).is_err() {
+pub(crate) fn start(control: AgentControl, display: Arc<DisplayPower>, input: InputBackendHandle) {
+    if CONTROL.set(control).is_err() || DISPLAY.set(display).is_err() || INPUT.set(input).is_err() {
         tracing::warn!("system events: started twice; the first listener stays");
         return;
     }
@@ -199,7 +207,11 @@ pub(crate) fn start(control: AgentControl, display: Arc<DisplayPower>) {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn start(_control: afklink_core::AgentControl, _display: Arc<DisplayPower>) {
+pub(crate) fn start(
+    _control: afklink_core::AgentControl,
+    _display: Arc<DisplayPower>,
+    _input: InputBackendHandle,
+) {
     tracing::debug!("system events: not on Windows; nothing to listen to");
 }
 
@@ -281,6 +293,10 @@ fn handle(event: SystemEvent) {
         }
         Response::Leave(reason) => {
             let outcome = control.leave_blocking(reason, GOODBYE_BUDGET);
+            // Nothing after this message is sure to run.
+            if let Some(input) = INPUT.get() {
+                input.leave_languages(LANGUAGES_LEAVE);
+            }
             tracing::debug!(
                 reason = reason.as_str(),
                 outcome = outcome.kind(),

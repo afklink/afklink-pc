@@ -50,7 +50,7 @@ type KeyOutcome =
   | { kind: "clear" }
   | { kind: "send"; combo: KeyComboDto };
 
-function keyOutcome(e: KeyboardEvent): KeyOutcome {
+export function keyOutcome(e: KeyboardEvent): KeyOutcome {
   if (e.repeat || isModifierOnly(e)) return { kind: "wait" };
   if (e.key === "Escape") return { kind: "cancel" };
   // Plain Backspace clears; with Ctrl, Alt or Win it is a combination like any other.
@@ -62,10 +62,11 @@ function keyOutcome(e: KeyboardEvent): KeyOutcome {
 }
 
 /**
- * «Горячие клавиши» in Settings: the two system-wide combinations — «Прервать сеанс» (Ctrl+F3) and
- * «Приостановить доступ» (Ctrl+Shift+F3) — that work in any program and while the window is in the
- * tray (`hotkeys.rs` registers them on its own thread). Under the heading, the line that says so;
- * then a `setting` row per action: its label left, the current combination right on a button.
+ * «Горячие клавиши» in Settings: the two system-wide combinations — «Прервать сеанс»
+ * (Ctrl+Alt+Backspace) and «Приостановить доступ» (Ctrl+Alt+P) — that work in any program and while
+ * the window is in the tray (`hotkeys.rs` registers them on its own thread). Under the heading, the
+ * line that says so; then a `setting` row per action: its label left, the current combination right
+ * on a button.
  *
  * Recording a new one: press the button — it says «Нажми сочетание», and under the row «Esc —
  * отмена, Backspace — убрать»; the app lifts its registrations meanwhile (`hotkey_capture`), so
@@ -90,7 +91,7 @@ function keyOutcome(e: KeyboardEvent): KeyOutcome {
  *
  * Keyboard: the key button is one control; focus stays on it through a capture and after it, and on
  * it again after «По умолчанию» goes. Its accessible name is the row's label and what it shows
- * («Прервать сеанс Ctrl+F3»), described by the line under it. The window has no live-region
+ * («Прервать сеанс Ctrl+Alt+Backspace»), described by the line under it. The window has no live-region
  * primitive yet (design-guard: no hand-made `aria-live`), so a refusal is heard as the button's
  * description, not announced the moment it appears.
  */

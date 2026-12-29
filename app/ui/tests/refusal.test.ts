@@ -12,8 +12,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   ConnectionNotice,
   noticeHint,
+  noticeOf,
   REFUSAL_TEXT,
   refusalAction,
+  UnsavedNotice,
   WAY_HINT_TEXT,
 } from "../src/components/ConnectionNotice";
 import { I18nProvider } from "../src/i18n";
@@ -23,7 +25,13 @@ const en = translator("en");
 
 function notice(
   refusal: Refusal | null,
-  over: { offline?: boolean; inZone?: boolean; wayHint?: WayHint } = {},
+  over: {
+    offline?: boolean;
+    inZone?: boolean;
+    unsaved?: boolean;
+    fullDrive?: string;
+    wayHint?: WayHint;
+  } = {},
 ) {
   return renderToStaticMarkup(
     createElement(
@@ -32,6 +40,8 @@ function notice(
       createElement(ConnectionNotice, {
         offline: over.offline ?? refusal !== null,
         refusal,
+        unsaved: over.unsaved ?? false,
+        fullDrive: over.fullDrive ?? null,
         wayHint: over.wayHint ?? null,
         refusalInZone: over.inZone ?? false,
         onRetried() {},
@@ -118,5 +128,57 @@ describe("why nobody can reach this PC", () => {
       }
     }
     expect(noticeHint({ refusal: null, offline: false }, false)).toBeUndefined();
+  });
+});
+
+describe("settings that are not on the disk yet", () => {
+  const title = en("app.statusUnsaved");
+  const about = en("app.statusUnsavedAbout");
+
+  test("a refusal comes first, no link and what keeps people out come after", () => {
+    const all = { offline: true, settings_unsaved: true, way_hint: "vpn" } as const;
+    expect(noticeOf({ ...all, refusal: "fatal" }, false)).toEqual({
+      says: "refusal",
+      refusal: "fatal",
+    });
+    expect(noticeOf({ ...all, refusal: "fatal" }, true)).toBeNull();
+    expect(noticeOf({ ...all, refusal: null }, false)).toEqual({ says: "unsaved" });
+    const saved = { ...all, refusal: null, settings_unsaved: false };
+    expect(noticeOf(saved, false)).toEqual({ says: "offline" });
+    expect(noticeOf({ ...saved, offline: false }, false)).toEqual({ says: "way", hint: "vpn" });
+    expect(noticeOf({ refusal: null, offline: false }, false)).toBeNull();
+  });
+
+  test("the main view says it with the line under it and no press, and the hero is told", () => {
+    const html = notice(null, { unsaved: true, wayHint: "vpn" });
+    expect(html).toContain(title);
+    expect(html).toContain(about);
+    expect(html).not.toContain(en(WAY_HINT_TEXT.vpn.text));
+    expect(html).not.toContain("<button");
+    const status = { refusal: null, offline: false, settings_unsaved: true };
+    expect(noticeHint(status, false)).toBe("app.statusUnsavedAbout");
+    expect(noticeHint({ ...status, offline: true }, false)).toBe("app.statusUnsavedAbout");
+    expect(notice(null, { offline: true, unsaved: true })).toContain(title);
+    expect(notice("fatal", { unsaved: true })).not.toContain(title);
+  });
+
+  test("a full drive: the line under it says what to do, and names the drive", () => {
+    const html = notice(null, { unsaved: true, fullDrive: "D:" });
+    expect(html).toContain(title);
+    expect(html).toContain("Free up space on drive D:");
+    expect(html).not.toContain(about);
+    expect(notice(null, { fullDrive: "D:" })).not.toContain("D:");
+  });
+
+  test("a screen behind it shows the same toast, and only the empty live region without one", () => {
+    const screen = (unsaved: boolean, fullDrive: string | null = null) =>
+      renderToStaticMarkup(
+        createElement(I18nProvider, null, createElement(UnsavedNotice, { unsaved, fullDrive })),
+      );
+    const toast = (html: string) => html.slice(html.indexOf(">") + 1);
+    expect(toast(screen(true))).toBe(toast(notice(null, { unsaved: true })));
+    expect(toast(screen(true, "D:"))).toBe(toast(notice(null, { unsaved: true, fullDrive: "D:" })));
+    expect(toast(screen(false))).toBe("</div>");
+    expect(screen(false)).toContain('role="status"');
   });
 });

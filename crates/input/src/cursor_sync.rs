@@ -1712,12 +1712,8 @@ impl CursorSync {
             self.queued.pop_front();
         }
         self.queued.push_back((s, now));
+        // The router says it, unless its line would tell what the move waits behind.
         self.stats.queued_moves = self.stats.queued_moves.saturating_add(1);
-        tracing::trace!(
-            s,
-            waiting = self.queued.len(),
-            "cursor sync: a numbered move waits in the router's queue"
-        );
     }
 
     /// The lowest move number (`r.s`) the cursor at `at` does not show yet, for the cursor report's

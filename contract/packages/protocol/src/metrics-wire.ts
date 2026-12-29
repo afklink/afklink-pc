@@ -53,6 +53,7 @@ import {
   type RatingAnswer,
   SEND_FILE_RESULTS,
   SESSION_EPISODE_KINDS,
+  SETTINGS_SAVE_REASONS,
   SHORT_ID_PATTERN,
   SIGNALING_STATUSES,
   SIGNALING_WAYS,
@@ -184,11 +185,22 @@ export const inputCountsSchema = z.object({
 export type InputCounts = z.infer<typeof inputCountsSchema>;
 
 /**
- * The PC's keyboard layout following what the viewer types as keys, for the session: switches the
- * window took when asked (`by_request`) and by the person's language hotkey (`by_hotkey`); keys whose
- * character no installed layout has on that key (`no_layout`), keys that went on another layout because
- * a switch was not possible or did not take (`not_switched`), presses dropped while they waited for one
- * (`dropped`). Counts only: never a key, a character, a language, a window or a time.
+ * The PC's keyboard layout following what the viewer types as keys, for the session. Each is a number of
+ * windows, a window once each time it had the front, and not of keys, which would tell the length of a
+ * password: where the window took a layout when asked (`by_request`) or by the person's language hotkey
+ * (`by_hotkey`); where a character was on no installed layout (`no_layout`); where a key went on another
+ * layout because a switch was not possible or did not take (`not_switched`); where presses were dropped
+ * while they waited for one (`dropped`). Of an agent that sets them, absent from an older one: where Caps
+ * Lock (`caps_set`) or Num Lock (`num_set`) was pressed for a key. Agent 0.15.0 counted switches and keys
+ * instead. Never a key, a character, a language, a window or a time.
+ *
+ * Of an agent that puts the viewer's language on the PC for the connection, absent from an older one.
+ * Languages, not windows: put (`lang_put`, two at most), of those by a guest's key (`lang_put_guest`) and
+ * where Windows is set to carry the person's languages to their other PCs (`lang_put_synced`); and, of the connections before this one, not
+ * taken away (`lang_left`) and left because the person had made it theirs (`lang_persons`). Windows:
+ * where a character was of a language the PC lacks and none was put (`lang_not_put`), and of those,
+ * where every layout that has it moves the letters' keys (`letters_move`); where a key went before its
+ * language was there (`lang_late`); where the one put did not have the character (`lang_wrong`).
  */
 export const layoutFollowCountsSchema = z.object({
   by_request: count,
@@ -196,6 +208,17 @@ export const layoutFollowCountsSchema = z.object({
   no_layout: count,
   not_switched: count,
   dropped: count,
+  caps_set: count.optional(),
+  num_set: count.optional(),
+  lang_put: count.optional(),
+  lang_put_guest: count.optional(),
+  lang_put_synced: count.optional(),
+  lang_not_put: count.optional(),
+  lang_late: count.optional(),
+  lang_left: count.optional(),
+  lang_persons: count.optional(),
+  lang_wrong: count.optional(),
+  letters_move: count.optional(),
 });
 export type LayoutFollowCounts = z.infer<typeof layoutFollowCountsSchema>;
 
@@ -253,6 +276,12 @@ export const agentSessionSummarySchema = z.object({
   input_blocked_n: count.optional(),
   /** The PC's layout following the viewer's keys (`layoutFollowCountsSchema`); absent when none were typed. */
   layout_follow: layoutFollowCountsSchema.optional(),
+  /**
+   * The longest an event of the viewer's waited in the PC's own input queue for its turn, ms; not behind
+   * typed text or a layout switch, which take their time. As of the last heartbeat; what a full queue
+   * sent at once is not in it. Absent when none waited, or from an older agent.
+   */
+  input_queue_max_ms: sessionMs.optional(),
   /** What the PC captured (`CAPTURE_MODES`). */
   capture_mode: z.enum(CAPTURE_MODES).optional(),
   /** The input driver on the PC (`DRIVER_STATES`). */
@@ -386,6 +415,23 @@ export const agentStartedPropsSchema = z.object({
    * long before, or the PC slept and lost power asleep. A verdict only, never the boot time itself.
    */
   pc_restarted: z.boolean().optional(),
+  /**
+   * What the previous process's record says of settings that did not reach the disk. Absent when each
+   * was written in time, when there is no record, and from agents before it. Counts only: never which
+   * setting, a path or the error.
+   */
+  settings_save: z
+    .object({
+      /** How many times a change was still not written after a second, or at the exit. */
+      failed: z.number().int().min(1).max(1000),
+      /** How many of those were written later in that run. */
+      recovered: z.number().int().nonnegative().max(1000),
+      /** At the end of that run a change was in memory only, so it was lost with the process. */
+      left: z.boolean(),
+      /** What the disk refused the last of them for (`SETTINGS_SAVE_REASONS`). */
+      why: z.enum(SETTINGS_SAVE_REASONS),
+    })
+    .optional(),
 });
 
 /** `agent_crashed`: the previous process panicked; its summary, sent by the next start. */

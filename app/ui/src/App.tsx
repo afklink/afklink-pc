@@ -18,6 +18,7 @@ import {
   REFUSAL_HINT,
   REFUSAL_TEXT,
   refusalAction,
+  UnsavedNotice,
 } from "./components/ConnectionNotice";
 import { EndSessionButton } from "./components/EndSessionButton";
 import { GamePage } from "./components/GamePage";
@@ -203,6 +204,7 @@ export function App() {
   useEffect(() => closeResetQuestion("the page loaded"), []);
 
   useAccessWaitLog(status);
+  useUnsavedLog(status);
   useReportPixelRatio();
 
   // Every move of the owner's: a page still being read for an earlier press does not open over it.
@@ -321,6 +323,12 @@ export function App() {
           onBack={back}
           backDisabled={view === "game" && pageBusy}
           backRef={backRef}
+          notice={
+            <UnsavedNotice
+              unsaved={status.settings_unsaved ?? false}
+              fullDrive={status.settings_full_drive ?? null}
+            />
+          }
         >
           {view === "game" ? (
             page === null ? null : (
@@ -450,20 +458,22 @@ function ScreenBody({
 const SCROLLER = "relative flex flex-1 flex-col overflow-y-auto";
 
 /**
- * A screen behind the main view: the way back and the title in a top row of their own, the content
- * scrolling below.
+ * A screen behind the main view: the way back and the title in a top row of their own, under it the
+ * notice while there is one, the content scrolling below.
  */
 export function Screen({
   title,
   onBack,
   backDisabled = false,
   backRef,
+  notice,
   children,
 }: {
   title: ReactNode;
   onBack: () => void;
   backDisabled?: boolean;
   backRef: RefObject<HTMLButtonElement | null>;
+  notice?: ReactNode;
   children: ReactNode;
 }) {
   const t = useT();
@@ -483,6 +493,7 @@ export function Screen({
         </Button>
         <h1 className="truncate text-heading font-semibold text-ink">{title}</h1>
       </header>
+      {notice}
       <main className={cn(SCROLLER, "px-5 pt-1 pb-5")}>{children}</main>
     </>
   );
@@ -537,6 +548,8 @@ function MainView({
             <ConnectionNotice
               offline={status.offline}
               refusal={status.refusal}
+              unsaved={status.settings_unsaved ?? false}
+              fullDrive={status.settings_full_drive ?? null}
               wayHint={status.way_hint ?? null}
               refusalInZone={status.home.zone === "refused"}
               onRetried={onChanged}
@@ -886,6 +899,18 @@ function useReportPixelRatio() {
     watch();
     return () => media?.removeEventListener("change", onChange);
   }, []);
+}
+
+/** Settings that are only in memory: one line when the window learns of it, one when it is over. */
+function useUnsavedLog(status: StatusDto | null) {
+  const unsaved = status?.settings_unsaved ?? false;
+  const last = useRef(false);
+  useEffect(() => {
+    if (last.current === unsaved) return;
+    last.current = unsaved;
+    // biome-ignore lint/suspicious/noConsole: once per notice shown or gone
+    console.info(`[settings] a changed setting is ${unsaved ? "only in memory" : "saved"}`);
+  }, [unsaved]);
 }
 
 /**

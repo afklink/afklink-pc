@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -12,12 +13,14 @@ use crate::owner_hotkeys::HotkeysConfig;
 use crate::paths::afklink_dir;
 
 mod games;
+pub(crate) mod keeper;
 
 use games::GameField;
 pub use games::{
     change_game_line, GameEdit, GameEntry, GameMark, GameMarkKind, GameRule, GameWindowSlot,
     GamesLoaded, GamesRead, LauncherBinding, Refused, RuleBefore, GAMES_MAX, GAME_WINDOWS_MAX,
 };
+pub use keeper::{InMemory, Keeper, Saved, UNSAVED_SHOWN_AFTER};
 
 /// Default signaling endpoint.
 ///
@@ -372,8 +375,8 @@ pub struct Config {
     pub pause_pass: PausePass,
 
     /// The owner's hotkeys on this PC (Settings → «Горячие клавиши», `crate::owner_hotkeys`): per
-    /// action, absent = its default (Ctrl+F3 «Прервать сеанс»,
-    /// Ctrl+Shift+F3 «Приостановить доступ»), `null` = off, else the combination as text
+    /// action, absent = its default (Ctrl+Alt+Backspace «Прервать сеанс»,
+    /// Ctrl+Alt+P «Приостановить доступ»), `null` = off, else the combination as text
     /// (`"Ctrl+Alt+KeyQ"`). Set only by the desktop app on this PC; nothing from the network
     /// reaches it. Not written while both are the defaults.
     #[serde(default, skip_serializing_if = "HotkeysConfig::is_default")]
@@ -392,8 +395,9 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_awake: bool,
 
+    /// Writes the file, one for every clone of this config.
     #[serde(skip)]
-    path: Option<PathBuf>,
+    keeper: Arc<Keeper>,
 
     /// This load wrote the file: there was no config.json, so `device_id` was generated now. See
     /// [`Config::created`].
@@ -435,25 +439,32 @@ impl Config {
 
     pub fn load_or_create_at(path: PathBuf) -> Result<Self> {
         // What a save that crashed halfway left beside the file (`write_whole`).
+        Self::load_or_create_on(path, Arc::new(keeper::ThisPc))
+    }
+
+    /// [`Self::load_or_create_at`] with the disk the keeper writes to. A copy beside the file is
+    /// read, never changed ([`Self::claim_saves`]).
+    pub(crate) fn load_or_create_on(path: PathBuf, disk: Arc<dyn keeper::Disk>) -> Result<Self> {
         remove_leftovers(&path);
         if path.exists() {
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("read {}", path.display()))?;
-            let mut cfg: Config = serde_json::from_str(&text).context("parse config.json")?;
+            let (mut cfg, keeper) = keeper::load(&path, disk)?;
+            cfg.keeper = Arc::new(keeper);
             // Usually read before any log exists (the level is in here), so the binaries log what
             // was loaded once they have one; this line is for a later reload.
             tracing::debug!(path = %path.display(), "config loaded");
-            cfg.path = Some(path);
             cfg.adopt_build_default_server();
             cfg.settle_log_level();
             cfg.repair_name();
             cfg.settle_games();
             cfg.note_game_only();
+            cfg.keeper.loaded(cfg.text());
             Ok(cfg)
         } else {
             let mut cfg = Config::defaults();
-            cfg.path = Some(path.clone());
-            cfg.save()?;
+            let text = cfg.text();
+            write_whole(&path, &text)?;
+            cfg.keeper = Arc::new(Keeper::of_new(&path, &text));
+            cfg.keeper.loaded(text);
             cfg.created = true;
             tracing::info!(
                 device_id = %cfg.device_id,
@@ -493,7 +504,7 @@ impl Config {
             closed_to_tray_told: false,
             dark_screen: false,
             keep_awake: false,
-            path: None,
+            keeper: Arc::default(),
             created: false,
             server_moved_from: None,
             log_level_moved: None,
@@ -608,17 +619,9 @@ impl Config {
         // Usually before any log exists: the binaries repeat it from `log_level_moved`.
         tracing::info!(%from, %to, "config: log level rewritten in the three-level form");
         self.log_level = Some(to.as_str().to_string());
-        // In effect for this run either way ([`Self::log_level`] settles it too); not saved only
-        // means the rewrite repeats at the next start.
-        let not_saved = self.save().err().map(|e| format!("{e:#}"));
-        if let Some(e) = &not_saved {
-            tracing::warn!("rewritten log level not saved: {e}");
-        }
-        self.log_level_moved = Some(LevelMoved {
-            from,
-            to,
-            not_saved,
-        });
+        // In effect for this run either way ([`Self::log_level`] settles it too).
+        self.save();
+        self.log_level_moved = Some(LevelMoved { from, to });
     }
 
     /// Where the one-off autostart card stands (the `autostart_offer` field).
@@ -686,15 +689,70 @@ impl Config {
     /// Worth logging: under MSIX virtualization `%APPDATA%` is not where it looks, and "which
     /// config did this run read" is otherwise a guess.
     pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+        self.keeper.path()
     }
 
-    /// Persist current values back to disk (if a path is known).
-    pub fn save(&self) -> Result<()> {
-        if let Some(path) = &self.path {
-            self.save_to(path)?;
+    /// The file's text.
+    fn text(&self) -> Vec<u8> {
+        serde_json::to_vec_pretty(self).expect("plain data with string keys serializes")
+    }
+
+    /// Hand the settings to their one writer ([`keeper`]), which tries to write them once, here,
+    /// and goes on by itself when the file refuses. The settings are in force either way, so a
+    /// caller has nothing to do about the answer unless it must know that they outlive the process.
+    pub fn save(&self) -> Saved {
+        let saved = self.keeper.save(self.text());
+        // Nothing in here is a secret (the identity key lives in identity.json), so the values
+        // that change behaviour are on the line.
+        tracing::debug!(
+            ?saved,
+            name = %self.name,
+            lang = %self.lang,
+            autostart = self.autostart,
+            autostart_offer = %self.autostart_offer.as_deref().unwrap_or("-"),
+            log_level = %self.log_level.as_deref().unwrap_or("- (none chosen: the channel's)"),
+            auto_update = self.auto_update,
+            game_only = self.game_only,
+            game_only_for_guests = self.game_only_for_guests,
+            whole_screen_guests = self.whole_screen_guests.len(),
+            game_helper = self.game_helper(),
+            game_launch_exe = %self.game_launch_exe().unwrap_or("- (default)"),
+            game_launch_learned = %self.game_launch_learned().unwrap_or("-"),
+            game = %self.game().map_or("-", GameBinding::shown_name),
+            games = %match self.games() {
+                GamesRead::List(games) => games.len().to_string(),
+                GamesRead::Unreadable => "unreadable".to_string(),
+            },
+            input_not_reaching = self.input_not_reaching,
+            paused = self.paused,
+            pause_pass = self.pause_pass.len(),
+            hotkeys_default = self.hotkeys.is_default(),
+            closed_to_tray_told = self.closed_to_tray_told,
+            dark_screen = self.dark_screen,
+            keep_awake = self.keep_awake,
+            "config handed over to be written"
+        );
+        saved
+    }
+
+    /// [`Self::save`] when something changed since the last one: an exit must not rewrite a file
+    /// that only its owner has touched.
+    pub(crate) fn save_if_changed(&self) {
+        if self.keeper.differs(&self.text()) {
+            tracing::debug!("config: changed since it was last handed over");
+            self.save();
         }
-        Ok(())
+    }
+
+    /// This process is the one instance (past the single-instance lock): what the last run left
+    /// beside config.json is this one's to put in order, and refused writes are retried.
+    pub fn claim_saves(&self) {
+        self.keeper.claim();
+    }
+
+    /// The writer, for who waits on it without the config's lock.
+    pub fn keeper(&self) -> Arc<Keeper> {
+        Arc::clone(&self.keeper)
     }
 
     /// The stored address moved where it has to (see [`server_moves_to`]), and saved.
@@ -706,10 +764,7 @@ impl Config {
         tracing::info!(from = %self.server_url, to, "config: {why}");
         let from = std::mem::replace(&mut self.server_url, to.to_string());
         self.server_moved_from = Some(from);
-        // In effect for this run either way; not saved only means the migration repeats.
-        if let Err(e) = self.save() {
-            tracing::warn!("migrated server address not saved: {e:#}");
-        }
+        self.save();
     }
 
     /// Bring a stored name inside the device-name rule (`afklink_protocol::device_name`).
@@ -744,96 +799,12 @@ impl Config {
             }
         };
         self.name = repaired;
-        // In effect for this run either way; not saved only means the repair repeats.
-        if let Err(e) = self.save() {
-            tracing::warn!("repaired device name not saved: {e:#}");
-        }
-    }
-
-    /// Write this config to `path` whole ([`write_whole`]): a crash, a full disk or a power cut
-    /// halfway leaves the file as it was, never half a new one that the next start cannot parse.
-    pub fn save_to(&self, path: &Path) -> Result<()> {
-        let text = serde_json::to_string_pretty(self)?;
-        write_whole(path, text.as_bytes())?;
-        // Nothing in here is a secret (the identity key lives in identity.json), so the values
-        // that change behaviour are on the line.
-        tracing::debug!(
-            path = %path.display(),
-            name = %self.name,
-            lang = %self.lang,
-            autostart = self.autostart,
-            autostart_offer = %self.autostart_offer.as_deref().unwrap_or("-"),
-            log_level = %self.log_level.as_deref().unwrap_or("- (none chosen: the channel's)"),
-            auto_update = self.auto_update,
-            game_only = self.game_only,
-            game_only_for_guests = self.game_only_for_guests,
-            whole_screen_guests = self.whole_screen_guests.len(),
-            game_helper = self.game_helper(),
-            game_launch_exe = %self.game_launch_exe().unwrap_or("- (default)"),
-            game_launch_learned = %self.game_launch_learned().unwrap_or("-"),
-            game = %self.game().map_or("-", GameBinding::shown_name),
-            games = %match self.games() {
-                GamesRead::List(games) => games.len().to_string(),
-                GamesRead::Unreadable => "unreadable".to_string(),
-            },
-            input_not_reaching = self.input_not_reaching,
-            paused = self.paused,
-            pause_pass = self.pause_pass.len(),
-            hotkeys_default = self.hotkeys.is_default(),
-            closed_to_tray_told = self.closed_to_tray_told,
-            dark_screen = self.dark_screen,
-            keep_awake = self.keep_awake,
-            "config written"
-        );
-        Ok(())
+        self.save();
     }
 }
 
-impl Config {
-    /// [`Self::save`], and when the file cannot be replaced whole — another program holds it past
-    /// [`REPLACE_FOR`] — written over in place instead: for what must reach the disk even at that
-    /// risk, the kill switch's pause (`Agent::save_pause`). How it went is the answer
-    /// ([`Saved`]) and is logged here: the fallback at `warn`, with why the replace failed. `Err`
-    /// only when both failed. A config with no file is [`Saved::NoFile`]: nothing written.
-    pub fn save_even_in_place(&self) -> Result<Saved> {
-        let Some(path) = &self.path else {
-            return Ok(Saved::NoFile);
-        };
-        let replaced = match self.save_to(path) {
-            Ok(()) => return Ok(Saved::Whole),
-            Err(e) => e,
-        };
-        let text = serde_json::to_string_pretty(self)?;
-        match std::fs::write(path, text.as_bytes()) {
-            Ok(()) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    paused = self.paused,
-                    "config: written over in place, not whole — the replace failed: {replaced:#} \
-                     (a crash in this moment could leave it half written)"
-                );
-                Ok(Saved::InPlace)
-            }
-            Err(in_place) => Err(anyhow::anyhow!(
-                "replace: {replaced:#}; in place: {in_place}"
-            ))
-            .with_context(|| format!("write {}", path.display())),
-        }
-    }
-}
-
-/// How [`Config::save_even_in_place`] wrote the file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Saved {
-    /// Replaced whole, as every save.
-    Whole,
-    /// Written over in place: the replace failed (said at `warn`).
-    InPlace,
-    /// This config has no file (one parsed from text): nothing was written.
-    NoFile,
-}
-
-/// How long [`write_whole`] keeps trying to put the new file in place: another program holding the
+/// How long a new file is tried to be put in place, by [`write_whole`] and, before its fallback, by
+/// the [`keeper`]: another program holding the
 /// old one open without delete sharing (an antivirus scan, a backup tool, a cloud-sync client) makes
 /// Windows refuse the rename for a moment — usually milliseconds, rarely most of a second.
 const REPLACE_FOR: std::time::Duration = std::time::Duration::from_secs(1);
@@ -911,17 +882,22 @@ fn remove_leftovers(path: &Path) {
 
 #[cfg(test)]
 thread_local! {
-    /// [`write_whole`] calls on this thread, for the tests that pin how often a load writes.
+    /// [`write_temporary`] calls on this thread, for the tests that pin how often a load writes.
     pub(crate) static WHOLE_WRITES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// Write `bytes` to `path` whole: into a temporary file of its own beside it (a fresh name, so two
-/// writers never share one), flushed to the disk, then renamed over `path` — which Windows does in
-/// one step — trying again for up to [`REPLACE_FOR`] while another program holds the old file.
-/// Whatever fails leaves `path` as it was and removes the temporary file; every failure is in the
-/// error, a replace that took more than one try is logged, and so is a temporary file that cannot be
-/// removed. Leftovers of a crashed save are removed first ([`remove_leftovers`]).
-pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+fn remove_temporary(tmp: &Path, why: &str) {
+    if let Err(e) = std::fs::remove_file(tmp) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(tmp = %tmp.display(), why, "config: temporary file not removed: {e}");
+        }
+    }
+}
+
+/// `bytes` in a temporary file of its own beside `path` (a fresh name, so two writers never share
+/// one), complete and flushed to the disk. Leftovers of a crashed save are removed first
+/// ([`remove_leftovers`]); a file not written whole is removed.
+fn write_temporary(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
     use std::io::Write as _;
     #[cfg(test)]
     WHOLE_WRITES.with(|n| n.set(n.get() + 1));
@@ -930,21 +906,27 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
         .file_name()
         .map_or_else(|| "config.json".into(), |n| n.to_string_lossy());
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    let remove_tmp = |why: &str| {
-        if let Err(e) = std::fs::remove_file(&tmp) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(tmp = %tmp.display(), why, "config: temporary file not removed: {e}");
-            }
-        }
-    };
     let written = std::fs::File::create(&tmp).and_then(|mut file| {
         file.write_all(bytes)?;
         file.sync_all()
     });
     if let Err(e) = written {
-        remove_tmp("not written");
+        remove_temporary(&tmp, "not written");
         return Err(e).with_context(|| format!("write {}", tmp.display()));
     }
+    Ok(tmp)
+}
+
+/// Write `bytes` to `path` whole: a temporary file ([`write_temporary`]) renamed over `path` —
+/// which Windows does in one step — trying again for up to [`REPLACE_FOR`] while another program
+/// holds the old file. Whatever fails leaves `path` as it was and removes the temporary file; every
+/// failure is in the error, a replace that took more than one try is logged, and so is a temporary
+/// file that cannot be removed.
+///
+/// Sleeps between the tries. The settings do not go this way but for their first file
+/// ([`keeper`]).
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = write_temporary(path, bytes)?;
     let started = std::time::Instant::now();
     let mut pause = REPLACE_PAUSE_FIRST;
     let mut tries = 0u32;
@@ -972,7 +954,7 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
                 pause = (pause * 2).min(REPLACE_PAUSE_MAX);
             }
             Err(e) => {
-                remove_tmp("not put in place");
+                remove_temporary(&tmp, "not put in place");
                 return Err(e).with_context(|| {
                     format!(
                         "replace {} (after {tries} tries in {} ms)",
@@ -1067,7 +1049,7 @@ mod tests {
         assert!(cfg.autostart);
         assert_eq!(cfg.path(), Some(tmp.0.as_path()));
         // Saving for any other reason does not write a level nobody chose.
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("log_level"), "{on_disk}");
     }
@@ -1086,7 +1068,7 @@ mod tests {
         let tmp = TempConfig::with(Some(&with_log_level(r#""debug""#)));
         let cfg = Config::load_or_create_at(tmp.0.clone()).expect("config loads");
         assert_eq!(cfg.log_level(), Ok(Some(LogLevel::Debug)));
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(on_disk.contains(r#""log_level": "debug""#), "{on_disk}");
     }
@@ -1098,7 +1080,7 @@ mod tests {
         assert_eq!(cfg.log_level(), Err(UnknownLogLevel("chatty".to_string())));
         // Kept verbatim: a newer build may have written it, and this one must not erase it.
         assert_eq!(cfg.log_level.as_deref(), Some("chatty"));
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(on_disk.contains(r#""log_level": "chatty""#), "{on_disk}");
     }
@@ -1108,7 +1090,7 @@ mod tests {
         let tmp = TempConfig::with(Some(LEGACY));
         let mut cfg = Config::load_or_create_at(tmp.0.clone()).expect("config loads");
         cfg.log_level = Some(LogLevel::Off.as_str().to_string());
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let mut again = Config::load_or_create_at(tmp.0.clone()).expect("config reloads");
         assert_eq!(again.log_level(), Ok(Some(LogLevel::Off)));
         assert_eq!(again.log_level_moved(), None);
@@ -1116,7 +1098,7 @@ mod tests {
         // No field (Settings never removes it; a hand edit can):
         // the channel decides again.
         again.log_level = None;
-        again.save().expect("save");
+        assert_eq!(again.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("log_level"), "{on_disk}");
         let last = Config::load_or_create_at(tmp.0.clone()).expect("config reloads");
@@ -1152,7 +1134,6 @@ mod tests {
                 Some(m) if moved => {
                     assert_eq!(m.from, stored);
                     assert_eq!(m.to, to);
-                    assert_eq!(m.not_saved, None);
                 }
                 None if !moved => {}
                 other => panic!("{stored}: {other:?}"),
@@ -1237,7 +1218,7 @@ mod tests {
         let mut cfg = Config::load_or_create_at(tmp.0.clone()).expect("legacy config loads");
         assert!(cfg.auto_update);
         cfg.auto_update = false;
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(on_disk.contains(r#""auto_update": false"#), "{on_disk}");
         let again = Config::load_or_create_at(tmp.0.clone()).expect("config reloads");
@@ -1266,7 +1247,7 @@ mod tests {
             crate::game::CaptureMode::from_config(&cfg),
             crate::game::CaptureMode::Monitor
         );
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("game"), "{on_disk}");
         // A fresh config: off too.
@@ -1292,12 +1273,12 @@ mod tests {
             !cfg.game_only_for_guests,
             "an old config: game-only for everyone"
         );
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("game_only_for_guests"), "{on_disk}");
 
         cfg.game_only_for_guests = true;
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(
             on_disk.contains(r#""game_only_for_guests": true"#),
@@ -1308,7 +1289,7 @@ mod tests {
         assert!(again.game_only, "the mode itself untouched");
 
         again.game_only_for_guests = false;
-        again.save().expect("save");
+        assert_eq!(again.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("game_only_for_guests"), "{on_disk}");
         let last = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
@@ -1333,11 +1314,11 @@ mod tests {
         let tmp = TempConfig::with(Some(LEGACY));
         let mut cfg = Config::load_or_create_at(tmp.0.clone()).expect("loads");
         assert!(cfg.whole_screen_guests.is_empty());
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("whole_screen_guests"), "{on_disk}");
         cfg.whole_screen_guests.extend([5_000_000_002, 7]);
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let again = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
         assert_eq!(again.whole_screen_guests, cfg.whole_screen_guests);
 
@@ -1379,7 +1360,7 @@ mod tests {
         cfg.set_game_helper(true);
         cfg.set_game_launch_exe(Some(r"D:\Games\Scryde\Scryde\ScrydeGame.exe".into()));
         cfg.set_game_launch_learned(Some(r"D:\Games\Scryde\Launcher.exe".into()));
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let mut again = Config::load_or_create_at(tmp.0.clone()).expect("reload");
         assert!(again.game_helper());
         assert_eq!(
@@ -1400,7 +1381,7 @@ mod tests {
         again.set_game_launch_exe(None);
         again.set_game_launch_learned(None);
         again.set_game(None);
-        again.save().expect("save");
+        assert_eq!(again.save(), Saved::Written);
         let text = std::fs::read_to_string(&tmp.0).expect("read");
         assert!(
             !text.contains("game_helper")
@@ -1421,7 +1402,7 @@ mod tests {
         );
         cfg.game_only = true;
         assert!(cfg.set_game(Some(game.clone())));
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(on_disk.contains(r#""game_only": true"#), "{on_disk}");
         assert!(
@@ -1446,7 +1427,7 @@ mod tests {
         );
 
         again.game_only = false;
-        again.save().expect("save");
+        assert_eq!(again.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("game_only"), "{on_disk}");
         let last = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
@@ -1494,7 +1475,7 @@ mod tests {
         let mut cfg = Config::load_or_create_at(tmp.0.clone()).expect("loads");
         assert_eq!(cfg.autostart_offer(), AutostartOffer::NotYet);
         // A save before any offer writes no field.
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("autostart_offer"), "{on_disk}");
 
@@ -1502,7 +1483,7 @@ mod tests {
         assert_eq!(cfg.autostart_offer(), AutostartOffer::Pending);
         // A second first pairing (everyone unbound, then paired again) does not re-offer.
         assert!(!cfg.offer_autostart_after_first_pairing());
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let mut again = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
         assert_eq!(
             again.autostart_offer(),
@@ -1513,7 +1494,7 @@ mod tests {
         assert!(again.settle_autostart_offer("«Не надо»"));
         assert_eq!(again.autostart_offer(), AutostartOffer::Answered);
         assert!(!again.settle_autostart_offer("«Не надо»"), "once is enough");
-        again.save().expect("save");
+        assert_eq!(again.save(), Saved::Written);
         let mut last = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
         assert_eq!(last.autostart_offer(), AutostartOffer::Answered);
         assert!(
@@ -1545,12 +1526,12 @@ mod tests {
         let tmp = TempConfig::with(Some(LEGACY));
         let mut cfg = Config::load_or_create_at(tmp.0.clone()).expect("legacy config loads");
         assert!(!cfg.input_not_reaching);
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("input_not_reaching"), "{on_disk}");
 
         cfg.input_not_reaching = true;
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(
             on_disk.contains(r#""input_not_reaching": true"#),
@@ -1560,7 +1541,7 @@ mod tests {
         assert!(again.input_not_reaching, "survives a restart");
 
         again.input_not_reaching = false;
-        again.save().expect("save");
+        assert_eq!(again.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("input_not_reaching"), "{on_disk}");
     }
@@ -1572,12 +1553,12 @@ mod tests {
         let tmp = TempConfig::with(Some(LEGACY));
         let mut cfg = Config::load_or_create_at(tmp.0.clone()).expect("legacy config loads");
         assert!(!cfg.closed_to_tray_told);
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("closed_to_tray_told"), "{on_disk}");
 
         cfg.closed_to_tray_told = true;
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let again = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
         assert!(again.closed_to_tray_told, "survives a restart");
         assert_eq!(again.name, "PC", "the rest as it was");
@@ -1592,7 +1573,7 @@ mod tests {
         assert!(!cfg.dark_screen && !cfg.keep_awake);
         cfg.dark_screen = true;
         cfg.keep_awake = true;
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let again = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
         assert!(again.dark_screen && again.keep_awake);
     }
@@ -1604,12 +1585,12 @@ mod tests {
         let tmp = TempConfig::with(Some(LEGACY));
         let mut cfg = Config::load_or_create_at(tmp.0.clone()).expect("legacy config loads");
         assert!(!cfg.paused, "a config from before the field: not paused");
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("paused"), "{on_disk}");
 
         cfg.paused = true;
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(on_disk.contains(r#""paused": true"#), "{on_disk}");
         let mut again = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
@@ -1618,7 +1599,7 @@ mod tests {
         assert_eq!(again.name, "PC", "the rest as it was");
 
         again.paused = false;
-        again.save().expect("save");
+        assert_eq!(again.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("paused"), "{on_disk}");
         assert!(
@@ -1658,14 +1639,14 @@ mod tests {
             cfg.hotkeys.binding(HotkeyAction::EndSession),
             Some(HotkeyAction::EndSession.default_combo())
         );
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("hotkeys"), "{on_disk}");
 
         let alt_q = Combo::parse("Ctrl+Alt+KeyQ").expect("a combination");
         cfg.hotkeys.set(HotkeyAction::EndSession, Some(&alt_q));
         cfg.hotkeys.set(HotkeyAction::Pause, None);
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(
             on_disk.contains(r#""end_session": "Ctrl+Alt+KeyQ""#),
@@ -1682,7 +1663,7 @@ mod tests {
 
         again.hotkeys.reset(HotkeyAction::EndSession);
         again.hotkeys.reset(HotkeyAction::Pause);
-        again.save().expect("save");
+        assert_eq!(again.save(), Saved::Written);
         let on_disk = std::fs::read_to_string(&tmp.0).expect("written");
         assert!(!on_disk.contains("hotkeys"), "{on_disk}");
     }
@@ -1692,13 +1673,10 @@ mod tests {
     #[test]
     fn a_save_that_cannot_replace_the_file_leaves_it_and_no_temporary() {
         let tmp = TempConfig::with(Some(LEGACY));
-        let cfg = Config::load_or_create_at(tmp.0.clone()).expect("loads");
         let dir = tmp.0.parent().expect("a directory").to_path_buf();
         let blocked = dir.join("blocked.json");
         std::fs::create_dir_all(blocked.join("inside")).expect("a directory in the way");
-        let err = cfg
-            .save_to(&blocked)
-            .expect_err("a directory cannot be replaced");
+        let err = write_whole(&blocked, b"{}").expect_err("a directory cannot be replaced");
         assert!(format!("{err:#}").contains("blocked.json"), "{err:#}");
         let leftovers: Vec<String> = std::fs::read_dir(&dir)
             .expect("listed")
@@ -1745,55 +1723,12 @@ mod tests {
             .open(&fresh)
             .and_then(|f| f.set_modified(an_hour_ago))
             .expect("dated");
-        cfg.save().expect("save");
+        assert_eq!(cfg.save(), Saved::Written);
         assert!(!fresh.exists());
         assert!(is_temporary_of(".config.json.x.tmp", "config.json"));
         assert!(!is_temporary_of(".config.json.tmp", "config.json"));
         assert!(!is_temporary_of("config.json.x.tmp", "config.json"));
         assert!(!is_temporary_of(".config.jsonx.tmp", "config.json"));
-    }
-
-    /// The pause's save (`save_even_in_place`): whole when it can be; written over in place when
-    /// another program holds the file so that it cannot be replaced (here: open without delete
-    /// sharing); nothing for a config with no file.
-    #[cfg(windows)]
-    #[test]
-    fn the_pause_is_written_in_place_when_the_file_cannot_be_replaced() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let tmp = TempConfig::with(Some(LEGACY));
-        let mut cfg = Config::load_or_create_at(tmp.0.clone()).expect("loads");
-        cfg.paused = true;
-        assert_eq!(cfg.save_even_in_place().expect("saved"), Saved::Whole);
-        cfg.paused = false;
-        // FILE_SHARE_READ | FILE_SHARE_WRITE, not FILE_SHARE_DELETE: no rename over it.
-        let holder = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0x1 | 0x2)
-            .open(&tmp.0)
-            .expect("held");
-        let started = std::time::Instant::now();
-        assert!(cfg.save().is_err(), "a whole save cannot replace it");
-        assert!(
-            started.elapsed() >= std::time::Duration::from_millis(700),
-            "it kept trying for most of a second: {:?}",
-            started.elapsed()
-        );
-        assert_eq!(cfg.save_even_in_place().expect("saved"), Saved::InPlace);
-        drop(holder);
-        let again = Config::load_or_create_at(tmp.0.clone()).expect("reloads");
-        assert!(!again.paused, "the in-place write is the file");
-        let leftovers = std::fs::read_dir(tmp.0.parent().expect("dir"))
-            .expect("listed")
-            .filter(|e| {
-                e.as_ref()
-                    .is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-            })
-            .count();
-        assert_eq!(leftovers, 0, "no temporary file left behind");
-        let parsed: Config =
-            serde_json::from_str(r#"{"device_id":"d","server_url":"ws://x","name":"n"}"#)
-                .expect("parses");
-        assert_eq!(parsed.save_even_in_place().expect("nothing"), Saved::NoFile);
     }
 
     /// A config.json written by this load is a new device (its id was generated now); one read from
@@ -1983,7 +1918,7 @@ mod tests {
         let kid = crate::viewer_keys::KeyId::parse("YVhNhIO0oNUQ7QGNmdFedcd_rhVoZvM1gcz8RJ9fEcI")
             .expect("a key id");
         cfg.set_pause(true, [kid.clone()].into_iter().collect());
-        cfg.save().expect("saved");
+        assert_eq!(cfg.save(), Saved::Written);
         let text = std::fs::read_to_string(&path).expect("written");
         assert!(text.contains("pause_pass"), "{text}");
         let again = Config::load_or_create_at(path.clone()).expect("reloads");
@@ -1996,7 +1931,7 @@ mod tests {
             assert!(read.paused && read.pause_pass.is_empty(), "{bad}");
         }
         cfg.set_pause(false, [kid].into_iter().collect());
-        cfg.save().expect("saved");
+        assert_eq!(cfg.save(), Saved::Written);
         let text = std::fs::read_to_string(&path).expect("written");
         assert!(!text.contains("pause"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);

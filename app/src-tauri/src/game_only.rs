@@ -361,9 +361,7 @@ pub fn set_game_only(
 ) -> GameOnlyDto {
     let origin = origin(from.as_deref());
     tracing::info!(target: SYSTEM_TARGET, enabled, origin, "game-only switched");
-    if let Err(e) = control.set_game_only(enabled) {
-        tracing::warn!(target: SYSTEM_TARGET, enabled, "game-only switch not saved: {e:#}");
-    }
+    control.set_game_only(enabled);
     helper.evaluate("game-only switched");
     dto(&control, &helper)
 }
@@ -390,13 +388,7 @@ pub fn set_game_only_for_guests(
             " (game-only is off: in force once it is on)"
         }
     );
-    if let Err(e) = control.set_game_only_for_guests(enabled) {
-        tracing::warn!(
-            target: SYSTEM_TARGET,
-            enabled,
-            "«Только для гостей» switch not saved: {e:#}"
-        );
-    }
+    control.set_game_only_for_guests(enabled);
     helper.evaluate("«Только для гостей» switched");
     dto(&control, &helper)
 }
@@ -647,13 +639,9 @@ pub fn set_game_window(
             ""
         }
     );
-    if let Err(e) = control.set_game_binding(Some(binding)) {
-        tracing::warn!(target: SYSTEM_TARGET, "chosen game not saved: {e:#}");
-    }
+    control.set_game_binding(Some(binding));
     if enable {
-        if let Err(e) = control.set_game_only(true) {
-            tracing::warn!(target: SYSTEM_TARGET, "game-only switch not saved: {e:#}");
-        }
+        control.set_game_only(true);
     }
     // Another game is not what the helper was installed for: its signal goes off now.
     helper.evaluate("a game was chosen");

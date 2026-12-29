@@ -163,7 +163,9 @@ impl Repeater {
                 // A modifier already down, pressed again: nothing new was pressed.
                 tracing::trace!("a held modifier pressed again: auto-repeat state unchanged");
             } else {
-                self.stop("modifier or lock key pressed", now);
+                // Said as any other key is: a Caps Lock of ours goes right before the letter that needs
+                // it, and a word of its own would mark that letter's place.
+                self.stop("another key pressed", now);
             }
             return;
         }

@@ -16,5 +16,11 @@
   },
   "autostart": true,
   "previous_record": "found",
-  "pc_restarted": false
+  "pc_restarted": false,
+  "settings_save": {
+    "failed": 2,
+    "recovered": 1,
+    "left": true,
+    "why": "no_space"
+  }
 }

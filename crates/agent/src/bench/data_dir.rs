@@ -152,8 +152,12 @@ fn seed_config(path: &Path, owner: &Path, bench: bool, notes: &mut Vec<String>) 
     if bench {
         cfg.name = format!("{} (bench)", cfg.name);
     }
-    cfg.save()
-        .with_context(|| format!("write {}", path.display()))?;
+    let saved = cfg.save();
+    anyhow::ensure!(
+        saved == afklink_core::config::Saved::Written,
+        "write {}: {saved:?}",
+        path.display()
+    );
     notes.push(format!("device name {:?}", cfg.name));
     Ok(())
 }

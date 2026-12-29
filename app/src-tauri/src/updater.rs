@@ -958,8 +958,8 @@ pub(crate) fn set_auto_update(
     handle: State<'_, UpdaterHandle>,
     control: State<'_, AgentControl>,
     enabled: bool,
-) -> Result<(), String> {
-    let (saved, changed) = {
+) {
+    let changed = {
         let mut cfg = afklink_core::lock(&control.config);
         tracing::info!(
             from = cfg.auto_update,
@@ -968,7 +968,8 @@ pub(crate) fn set_auto_update(
         );
         let changed = cfg.auto_update != enabled;
         cfg.auto_update = enabled;
-        (cfg.save(), changed)
+        cfg.save();
+        changed
     };
     // `pc_setting_changed` (`afklink_core::agent_events`): in force whether or not the disk took it.
     if changed {
@@ -982,13 +983,6 @@ pub(crate) fn set_auto_update(
             tracing::warn!("automatic updates: the loop not told: {e}");
         }
     }
-    saved.map_err(|e| {
-        tracing::warn!(
-            enabled,
-            "automatic updates choice not saved to config.json: {e:#}"
-        );
-        e.to_string()
-    })
 }
 
 #[cfg(test)]

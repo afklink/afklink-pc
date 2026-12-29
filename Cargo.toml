@@ -38,7 +38,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.15.0"
+version = "0.15.1"
 edition = "2021"
 license = "AGPL-3.0-only"
 authors = ["AFKLink"]
@@ -89,9 +89,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 qrcode = "0.14"
 
-# str0m 0.24.1 from crates.io, byte for byte, plus one patch to its delay-based overuse detector: a
-# short Wi-Fi stall (the delay jumps by ~100 ms and collapses back, no loss) is not called overuse,
-# a queue that keeps growing still is. What, why, the proof that nothing else differs and how to
+# str0m 0.24.1 from crates.io, byte for byte, plus two patches. Its delay-based overuse detector:
+# a short Wi-Fi stall (the delay jumps by ~100 ms and collapses back, no loss) is not called overuse,
+# a queue that keeps growing still is. SCTP's retransmission timer: it waits 4 to 6 s, not
+# 1 to 60. What, why, the proof that nothing else differs and how to
 # re-vendor: vendor/VENDORED.md. Only 0.24.x requirements resolve to it: the simulator's viewer,
 # `str0m_023` (`=0.23.1`), stays the registry's unpatched crate.
 [patch.crates-io]

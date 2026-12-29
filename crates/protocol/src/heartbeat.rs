@@ -208,6 +208,10 @@ pub struct Heartbeat {
     /// viewer knows which one it is steering.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rel_exact: bool,
+    /// This agent's SCTP acknowledgements stay within a packet however many moves are lost, so the
+    /// viewer may hold moves back while its `cursor` channel has unsent bytes. Absent means no.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cursor_hold: bool,
     /// The game window, only in the «only the game window» mode (`afklink_core::game`); absent
     /// otherwise, so a heartbeat outside the mode reads exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,6 +335,7 @@ mod tests {
             restarts: 0,
             net_stall: false,
             rel_exact: false,
+            cursor_hold: false,
             game: None,
             no_driver: false,
             input_blocked: false,

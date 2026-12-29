@@ -22,17 +22,19 @@
 //! `inject` only queues, so the session's event task never sleeps. Keys, clicks and further text
 //! wait behind queued text so an Enter cannot overtake its line; moves and the wheel go at once
 //! until a click or key waits, and then everything keeps its order (a wheel waits for held
-//! modifiers, [`Typist::held_wheels`]). Queued input keeps its gaps up to [`MAX_REPLAY_GAP`].
+//! modifiers, [`Typist::held_wheels`]). What waited goes as soon as its turn comes, without the gaps it
+//! came with: under a stream of moves the queue would never drain, and every wait would add up.
 //!
 //! Before every report the worker reads the desktop afresh: on the secure desktop, another session
 //! or an unconfirmed desktop, the queue is dropped and everything held released, so a queued Enter
 //! never confirms a prompt. Each report carries the panel's held keys and restores them after; with
-//! Ctrl, Alt or Win held (or Shift held through `SendInput`) the message goes by Unicode.
+//! Ctrl, Alt or Win held (or Shift held through `SendInput`) the message goes by Unicode. So does a
+//! character whose key would press one of the owner's hotkeys (`afklink_core::owner_hotkeys`): one on
+//! AltGr, or any while Ctrl+Alt is held at the PC.
 //!
 //! The PC's layout following the viewer's keys ([`super::follow`]) presses the hotkey here too: a
 //! [`TextJob`] with no text ([`TextJob::switch`]) ahead of the key that needs the layout. While keys
-//! wait for it ([`Typist::following`]) moves pass, nothing is said per switch or per key, and what
-//! waited is replayed without its gaps.
+//! wait for it ([`Typist::following`]) moves pass, and nothing is said per switch or per key.
 //!
 //! Newlines are dropped and iOS typography becomes ASCII; emoji and control characters go by
 //! Unicode. A failed write stops typing and, like `ra`, the session's end or a desktop HID may not
@@ -43,14 +45,17 @@
 //! layout switches at `debug`.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use afklink_core::owner_hotkeys::HotkeyGuard;
 use afklink_core::sync::lock;
 use afklink_protocol::InputMessage;
 
-use super::follow::{Follow, LayoutSwitch, NotTaken};
-use super::{check_keyboard, key, Driver, Host, State, Target};
+use super::follow::{Follow, LayoutSwitch, NotTaken, Place};
+use super::locks::LockKey;
+use super::{check_keyboard, key, waiting, Driver, Host, State, Target};
 use crate::key_log::{self, Names};
 use crate::landing::{a_text, may_land, Own};
 
@@ -62,6 +67,9 @@ pub(crate) const KEY_HOLD: Duration = Duration::from_millis(30);
 pub(crate) const KEY_GAP: Duration = Duration::from_millis(20);
 /// How long a layout switch is waited for, per method and per press of the language hotkey.
 pub(crate) const SWITCH_CONFIRM: Duration = Duration::from_millis(300);
+/// From one press of the language hotkey to the next while a window learns of a layout just put. As
+/// measured: it does 0.3 to 1.0 s after, by one to four presses.
+pub(crate) const LEARN_GAP: Duration = Duration::from_millis(120);
 /// How often the focused window's layout is looked at while a switch is being confirmed.
 pub(crate) const SWITCH_POLL: Duration = Duration::from_millis(10);
 /// A key or mouse button the viewer releases through the driver sooner than this after pressing it
@@ -95,9 +103,6 @@ pub(crate) const MAX_QUEUED_CHARS: usize = 256;
 /// Entries (texts and the input waiting behind them) the queue holds at most; past it, everything
 /// queued is sent at once, in order, text by Unicode.
 pub(crate) const MAX_QUEUED_JOBS: usize = 1024;
-/// The longest gap kept between two queued events when they are replayed: a key held longer than
-/// this while a line was typed is replayed held this long.
-pub(crate) const MAX_REPLAY_GAP: Duration = Duration::from_secs(1);
 /// How long a Caps Lock press sent through the driver is trusted over a read that does not show it
 /// yet (the focused window has not read its key message).
 pub(crate) const CAPS_SETTLE: Duration = Duration::from_millis(500);
@@ -105,9 +110,17 @@ pub(crate) const CAPS_SETTLE: Duration = Duration::from_millis(500);
 const MAX_HELD_WHEELS: usize = 64;
 /// Layout switches tried for one character before it goes by Unicode (the focus may move under us).
 const MAX_SWITCHES_PER_CHAR: u8 = 2;
-/// After the viewer's own Alt+Shift or Ctrl+Shift is replayed, how long the next key waits for the
-/// window's layout to show it (15 ms measured): what waited has lost the gaps it came with.
+/// After the viewer's own Alt+Shift or Ctrl+Shift goes from the queue, how long the next key waits
+/// for the window's layout to show it (15 ms measured): what waited has lost the gaps it came with.
 const CHORD_SETTLE: Duration = Duration::from_millis(30);
+/// How long a key behind a typed line waits after the viewer's own Alt or Win goes up, or a click:
+/// Windows brings the other window to the front meanwhile.
+const FRONT_SETTLE: Duration = Duration::from_millis(150);
+/// How long after the last typed thing went out a click or Tab still has that pause. Later it may be one
+/// of a fight: only the first has a pause then, at most the person's own ([`Typist::lands_from`]).
+const TYPED_LATELY: Duration = Duration::from_millis(500);
+/// Alt and Win, either side.
+const WINDOW_MODIFIERS: u8 = 0xCC;
 
 /// HID keyboard modifier bits.
 pub(crate) const LCTRL: u8 = 0x01;
@@ -213,6 +226,9 @@ pub(crate) trait Keyboard {
     fn produces(&mut self, vk: u8, scan: u16, state: KeyState, hkl: Hkl) -> Produced;
     /// Whether Caps Lock is on, as the focused window's thread sees it.
     fn caps_lock(&mut self) -> bool;
+    /// Whether the lock is on, by a plain query that touches no other thread; `None`: not known. May
+    /// lag behind a press ([`super::locks`]).
+    fn lock_on(&mut self, lock: LockKey) -> Option<bool>;
     /// Ask the focused window (else the foreground one) to switch to `hkl`
     /// (`WM_INPUTLANGCHANGEREQUEST`). An error says why nothing was posted.
     fn request_layout(&mut self, hkl: Hkl) -> Result<(), String>;
@@ -296,6 +312,21 @@ pub(crate) fn scan_to_usage(scan: u16) -> Option<u8> {
         _ => return None,
     };
     Some(usage as u8)
+}
+
+/// The scan codes of the keypad's digits and decimal point, whose virtual keys Num Lock chooses: in
+/// the order of their usages, 1 to 9, 0 and the point.
+pub(crate) const KEYPAD: [u16; 11] = [
+    0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49, 0x52, 0x53,
+];
+
+/// [`scan_to_usage`] backwards, and [`KEYPAD`]'s.
+pub(super) fn usage_to_scan(usage: u8) -> Option<u16> {
+    let keypad = usage.checked_sub(0x59);
+    if let Some(&scan) = keypad.and_then(|i| KEYPAD.get(usize::from(i))) {
+        return Some(scan);
+    }
+    (0x02..=0x56).find(|&scan| scan_to_usage(scan) == Some(usage))
 }
 
 /// How to type `ch` on `hkl` with Caps Lock `caps`, or why it cannot be typed there.
@@ -496,17 +527,36 @@ pub(crate) struct Memory {
     /// Caps Lock presses sent through the driver since, and when the last one went.
     caps_presses: u32,
     caps_pressed_at: Option<Instant>,
+    /// The layouts put for the connection ([`super::language`]): the viewer's languages, never named.
+    pub(super) connections: Vec<Hkl>,
 }
 
 impl Memory {
-    /// A Caps Lock press went out through the driver (a panel key, queued or not).
+    /// For the log: a layout's language.
+    fn named(&self, hkl: Hkl) -> Named {
+        let ours = self.connections.contains(&hkl);
+        if ours {
+            Named::Connections
+        } else {
+            Named::Lang(hkl.lang())
+        }
+    }
+
+    /// The same of the layout itself.
+    fn named_whole(&self, hkl: Hkl) -> Named {
+        let ours = self.connections.contains(&hkl);
+        if ours {
+            Named::Connections
+        } else {
+            Named::Whole(hkl.0 as u32)
+        }
+    }
+
+    /// A Caps Lock press went out through the driver: a panel key, queued or not, or the one before a
+    /// key that needs it (`super::locks`). Not logged: that one would mark a place in what is typed.
     pub(crate) fn caps_pressed(&mut self, now: Instant) {
         self.caps_presses += 1;
         self.caps_pressed_at = Some(now);
-        tracing::trace!(
-            presses = self.caps_presses,
-            "Caps Lock pressed through the driver: the next message expects it toggled"
-        );
     }
 
     /// The Caps Lock state to type with: `read` (the focused window's own), unless a Caps Lock press
@@ -571,7 +621,8 @@ enum Why {
     Rollover,
     /// The report would be a sequence Windows reserves.
     System,
-    /// No installed layout types it.
+    /// No installed layout types it, or its key would press the owner's hotkey: counted together,
+    /// since a count of the latter alone would name the key.
     Unproducible,
     /// The layout that types it could not be switched to.
     SwitchFailed,
@@ -658,6 +709,8 @@ pub(super) struct Cx<'a, D, H> {
     pub(super) host: &'a mut H,
     pub(super) memory: &'a mut Memory,
     pub(super) gate: Gate,
+    /// The owner's hotkeys, which no typed key may press.
+    pub(super) hotkeys: Option<&'a HotkeyGuard>,
     /// A wheel waits for the typing's modifiers: let them up at the next character boundary.
     pub(super) yield_modifiers: bool,
 }
@@ -753,6 +806,8 @@ struct Switch {
     from: Hkl,
     to: Hkl,
     began: Instant,
+    /// The time to a layout just put is up: on the way back to `from`, after this many presses.
+    back_after: Option<usize>,
     stage: Stage,
 }
 
@@ -801,17 +856,21 @@ pub(super) fn hotkey_reports(hotkey: LanguageHotkey) -> &'static [(u8, Duration)
     }
 }
 
-/// For the log: a layout's language id, `0419`.
-pub(super) struct Lang(u16);
-
-impl std::fmt::Display for Lang {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:04x}", self.0)
-    }
+/// For the log: a layout's language id, `0419`, or the whole of it.
+enum Named {
+    Connections,
+    Lang(u16),
+    Whole(u32),
 }
 
-pub(super) fn lang(hkl: Hkl) -> Lang {
-    Lang(hkl.lang())
+impl std::fmt::Display for Named {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connections => f.write_str("the connection's"),
+            Self::Lang(lang) => write!(f, "{lang:04x}"),
+            Self::Whole(whole) => write!(f, "{whole:08x}"),
+        }
+    }
 }
 
 impl TextJob {
@@ -864,6 +923,16 @@ impl TextJob {
     /// The switch it was made for and whether it took; `None` for text, or when it was not tried.
     pub(super) fn switch_outcome(&self) -> Option<(LayoutSwitch, Result<(), NotTaken>)> {
         self.switch.zip(self.taken)
+    }
+
+    /// How often that switch pressed the hotkey, and the milliseconds it took.
+    pub(super) fn pressed(&self) -> (u32, u64) {
+        (self.tally.hotkey_presses, self.tally.switch_ms)
+    }
+
+    /// Until when a window may learn of the layout, if it was put just now.
+    fn learns_by(&self) -> Option<Instant> {
+        self.switch.filter(|switch| switch.new)?.by
     }
 
     /// Characters not typed yet (a key down counts as typed).
@@ -957,6 +1026,7 @@ impl TextJob {
                 from,
                 to,
                 began: now,
+                back_after: None,
                 stage: Stage::Driver,
             });
             return;
@@ -1004,7 +1074,7 @@ impl TextJob {
             chars = self.chars.len(),
             waited_ms = millis(now.saturating_duration_since(self.queued_at)),
             layouts = self.installed.len(),
-            lang = %lang(current.unwrap_or(Hkl(0))),
+            lang = %cx.memory.named(current.unwrap_or(Hkl(0))),
             held_keys = self.base_keys.len(),
             "game text: typing through the driver"
         );
@@ -1119,10 +1189,31 @@ impl TextJob {
         cx: &mut Cx<'_, D, H>,
         stroke: Stroke,
     ) -> Result<(), Stop> {
+        if self.presses_hotkey(cx, stroke) {
+            return self.by_unicode(now, cx, Why::Unproducible);
+        }
         self.report(cx, self.mods, Some(stroke.usage))?;
         self.due = now + KEY_HOLD;
         self.phase = Phase::Up;
         Ok(())
+    }
+
+    /// Whether the key about to go down would press one of the owner's hotkeys, with the text's own
+    /// modifiers and those held at the PC: asked right before it. A key whose layout cannot be read
+    /// might. Not logged: it would name the key.
+    fn presses_hotkey<D: Driver, H: Host>(&self, cx: &mut Cx<'_, D, H>, stroke: Stroke) -> bool {
+        let Some(hotkeys) = cx.hotkeys else {
+            return false;
+        };
+        let kb = cx.host.keyboard();
+        let vk = kb
+            .focused_layout()
+            .zip(usage_to_scan(stroke.usage))
+            .map_or(0, |(layout, scan)| kb.vk_for_scan(scan, layout));
+        vk == 0
+            || hotkeys
+                .action_for_vk(u16::from(vk), crate::hotkey_mods(self.mods))
+                .is_some()
     }
 
     fn up<D: Driver, H: Host>(&mut self, now: Instant, cx: &mut Cx<'_, D, H>) -> Result<(), Stop> {
@@ -1240,6 +1331,7 @@ impl TextJob {
             from,
             to,
             began: now,
+            back_after: None,
             stage: Stage::Post,
         });
         Ok(())
@@ -1251,6 +1343,13 @@ impl TextJob {
         cx: &mut Cx<'_, D, H>,
         mut sw: Switch,
     ) -> Result<(), Stop> {
+        // A layout just put has its own end of the time ([`Self::learn`]): no press is cut short.
+        let by = self.switch.filter(|switch| !switch.new);
+        let by = by.and_then(|switch| switch.by);
+        if by.is_some_and(|by| now >= by) && cx.host.keyboard().focused_layout() != Some(sw.to) {
+            // What is down of the hotkey comes up with the held state.
+            return self.switch_failed(now, cx, sw, NotTaken::Late, "the time is up", false);
+        }
         match sw.stage {
             Stage::Driver => self.go_hotkey(now, cx, sw),
             Stage::Post => {
@@ -1272,8 +1371,8 @@ impl TextJob {
                 }
                 if focus.is_some() && focus == cx.memory.message_ignored_by {
                     tracing::debug!(
-                        from = %lang(sw.from),
-                        to = %lang(sw.to),
+                        from = %cx.memory.named(sw.from),
+                        to = %cx.memory.named(sw.to),
                         "keyboard layout switch: this window ignored the request before; the \
                          language hotkey instead"
                     );
@@ -1282,8 +1381,8 @@ impl TextJob {
                 match kb.request_layout(sw.to) {
                     Ok(()) => {
                         tracing::trace!(
-                            from = %lang(sw.from),
-                            to = %lang(sw.to),
+                            from = %cx.memory.named(sw.from),
+                            to = %cx.memory.named(sw.to),
                             "keyboard layout switch requested (WM_INPUTLANGCHANGEREQUEST)"
                         );
                         sw.stage = Stage::Message {
@@ -1296,8 +1395,8 @@ impl TextJob {
                     Err(why) => {
                         tracing::debug!(
                             %why,
-                            from = %lang(sw.from),
-                            to = %lang(sw.to),
+                            from = %cx.memory.named(sw.from),
+                            to = %cx.memory.named(sw.to),
                             "keyboard layout switch: the request was not posted; the language \
                              hotkey instead"
                         );
@@ -1315,8 +1414,8 @@ impl TextJob {
                     cx.memory.message_ignored_by = kb.focus();
                     tracing::debug!(
                         waited_ms = millis(now.saturating_duration_since(sw.began)),
-                        from = %lang(sw.from),
-                        to = %lang(sw.to),
+                        from = %cx.memory.named(sw.from),
+                        to = %cx.memory.named(sw.to),
                         "keyboard layout switch: the window did not take the request; the \
                          language hotkey instead"
                     );
@@ -1370,8 +1469,16 @@ impl TextJob {
                             "language hotkey pressed"
                         );
                     }
+                    let mut answers = SWITCH_CONFIRM;
+                    if self.learns_by().is_some() {
+                        self.tally.hotkey_presses += 1;
+                        self.tally.switch_ms = millis(now.saturating_duration_since(sw.began));
+                        if sw.back_after.is_none() {
+                            answers = LEARN_GAP;
+                        }
+                    }
                     sw.stage = Stage::HotkeyWait {
-                        until: now + SWITCH_CONFIRM,
+                        until: now + answers,
                         hotkey,
                         presses: presses + 1,
                         before,
@@ -1392,6 +1499,10 @@ impl TextJob {
                 if current == Some(sw.to) {
                     self.switched(now, cx, sw, "hotkey", presses);
                     return Ok(());
+                }
+                if let Some(by) = self.learns_by() {
+                    let wait = (until, hotkey, presses, before);
+                    return self.learn(now, cx, sw, by, wait, current);
                 }
                 // Unreadable is not known yet, until the time is up.
                 if current.is_some() && current != before {
@@ -1453,6 +1564,67 @@ impl TextJob {
         }
     }
 
+    /// The hotkey was pressed for a layout just put, and the window is on `current`: it is pressed on
+    /// while there is time, as the window does not know the layout at once; then until the window is back
+    /// on the one it had.
+    fn learn<D: Driver, H: Host>(
+        &mut self,
+        now: Instant,
+        cx: &mut Cx<'_, D, H>,
+        mut sw: Switch,
+        by: Instant,
+        (until, hotkey, presses, before): (Instant, LanguageHotkey, usize, Option<Hkl>),
+        current: Option<Hkl>,
+    ) -> Result<(), Stop> {
+        let home = current == Some(sw.from);
+        // Past the deadline too, a press that shows nothing yet has its time: the window may be slow.
+        let waits = if now < by {
+            now < until || current.is_none()
+        } else {
+            now < until && current == before
+        };
+        let press = match sw.back_after {
+            None if waits => None,
+            None if current.is_some() && self.has_time(now, by, hotkey) => Some(Duration::ZERO),
+            None => {
+                sw.back_after = Some(presses);
+                (current.is_some() && !home).then_some(Duration::ZERO)
+            }
+            Some(_) if home => None,
+            Some(after) if current.is_some() && current != before => {
+                (presses - after < self.installed.len()).then_some(KEY_GAP)
+            }
+            Some(_) => None,
+        };
+        if let Some(gap) = press {
+            sw.stage = Stage::Hotkey {
+                hotkey,
+                report: 0,
+                presses,
+                before: current,
+            };
+            self.due = now + gap;
+        } else {
+            let unchanged = current.is_none() || current == before;
+            if sw.back_after.is_some() && (home || !unchanged || now >= until) {
+                return self.switch_failed(now, cx, sw, NotTaken::NotLearnt, "not learnt", false);
+            }
+            self.due = now + SWITCH_POLL;
+        }
+        self.phase = Phase::Switch(sw);
+        Ok(())
+    }
+
+    /// Whether a press begun now is over, and a look taken at what came of it, by then.
+    fn has_time(&self, now: Instant, by: Instant, hotkey: LanguageHotkey) -> bool {
+        let reports = hotkey_reports(hotkey).iter().map(|(_, wait)| *wait);
+        let mut press = reports.sum::<Duration>() + SWITCH_POLL;
+        if self.mods & SHIFTS != 0 {
+            press += MODIFIER_LEAD;
+        }
+        now + press <= by
+    }
+
     /// Switch by the user's language hotkey, pressed through the driver — when it may be.
     fn go_hotkey<D: Driver, H: Host>(
         &mut self,
@@ -1493,9 +1665,15 @@ impl TextJob {
             let kind = match hotkey {
                 LanguageHotkey::Off | LanguageHotkey::Grave => NotTaken::NoHotkey,
                 _ if sw.to.lang() == sw.from.lang() => NotTaken::SameLanguage,
-                _ => NotTaken::Other,
+                _ => NotTaken::KeysHeld,
             };
             return self.switch_failed(now, cx, sw, kind, why, true);
+        }
+        if let Some(by) = self.learns_by() {
+            if !self.has_time(now, by, hotkey) {
+                let why = "no time for a press";
+                return self.switch_failed(now, cx, sw, NotTaken::Late, why, false);
+            }
         }
         // Unreadable now, it may be read later: the old layout is not «another» then.
         let before = kb.focused_layout().or(Some(sw.from));
@@ -1503,8 +1681,8 @@ impl TextJob {
             tracing::debug!(
                 target: crate::KEY_NAMES_TARGET,
                 hotkey = hotkey.name(),
-                from = %lang(sw.from),
-                to = %lang(sw.to),
+                from = %cx.memory.named(sw.from),
+                to = %cx.memory.named(sw.to),
                 "keyboard layout switch: pressing the language hotkey through the driver"
             );
         }
@@ -1528,6 +1706,7 @@ impl TextJob {
         presses: usize,
     ) {
         if self.switch.is_some() {
+            self.tally.switch_ms = millis(now.saturating_duration_since(sw.began));
             self.taken = Some(Ok(()));
             self.phase = Phase::Finish;
             self.due = now;
@@ -1542,9 +1721,9 @@ impl TextJob {
             method,
             ms,
             presses,
-            from = %lang(sw.from),
-            to = %lang(sw.to),
-            layout = format_args!("{:08x}", sw.to.0 as u32),
+            from = %cx.memory.named(sw.from),
+            to = %cx.memory.named(sw.to),
+            layout = %cx.memory.named_whole(sw.to),
             "keyboard layout switched for game text"
         );
         self.phase = Phase::Plan;
@@ -1562,6 +1741,7 @@ impl TextJob {
         loud: bool,
     ) -> Result<(), Stop> {
         if self.switch.is_some() {
+            self.tally.switch_ms = millis(now.saturating_duration_since(sw.began));
             self.taken = Some(Err(kind));
             self.phase = Phase::Finish;
             self.due = now;
@@ -1573,8 +1753,8 @@ impl TextJob {
             tracing::debug!(
                 why,
                 waited_ms,
-                from = %lang(sw.from),
-                to = %lang(sw.to),
+                from = %cx.memory.named(sw.from),
+                to = %cx.memory.named(sw.to),
                 "keyboard layout switch failed: characters that need that layout go by Unicode in \
                  this message"
             );
@@ -1582,8 +1762,8 @@ impl TextJob {
             tracing::trace!(
                 why,
                 waited_ms,
-                from = %lang(sw.from),
-                to = %lang(sw.to),
+                from = %cx.memory.named(sw.from),
+                to = %cx.memory.named(sw.to),
                 "keyboard layout switch not tried"
             );
         }
@@ -1674,7 +1854,7 @@ impl TextJob {
 pub(crate) enum Job {
     Text(Box<TextJob>),
     /// Input that waited behind text, or a release waiting out [`TAP_MIN_HOLD`]: routed as usual
-    /// when its turn comes — not before `not_before`, and with the gap it arrived with.
+    /// as soon as its turn comes, but not before `not_before`.
     Event {
         event: InputMessage,
         not_before: Option<Instant>,
@@ -1702,7 +1882,7 @@ impl Job {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Next {
     Empty,
-    /// An event waits until then (its minimum hold, or the gap it arrived with).
+    /// An event waits until then (its minimum hold, the cursor, or what the event before it set off).
     Wait(Instant),
     Event,
     Text,
@@ -1716,10 +1896,8 @@ struct Burst {
     tally: Tally,
     /// Short key and button taps held to the minimum.
     taps: u32,
-    /// Which of them were keys of the viewer's own (`k.src`), by name; the other keys are counted,
-    /// never named (`crate::key_log`).
+    /// Which of them were keys of the viewer's own (`k.src`), by name.
     tap_keys: Names,
-    tap_keys_other: u32,
     tap_buttons: u32,
     /// The shortest hold the viewer gave one of them, before it was held to the minimum.
     tap_shortest: Option<Duration>,
@@ -1731,8 +1909,7 @@ impl Burst {
     fn tap(&mut self, event: &InputMessage, held: Duration) {
         self.taps += 1;
         match event {
-            InputMessage::Key { code, src, .. } if key_log::ours(*src) => self.tap_keys.add(code),
-            InputMessage::Key { .. } => self.tap_keys_other += 1,
+            InputMessage::Key { code, .. } => self.tap_keys.add(code),
             _ => self.tap_buttons += 1,
         }
         self.tap_shortest = Some(self.tap_shortest.map_or(held, |s| s.min(held)));
@@ -1753,35 +1930,74 @@ pub(crate) struct Typist {
     pub(crate) memory: Memory,
     /// Game wheels waiting for the typing's modifiers to go up, so none carries a capital's Shift.
     pub(crate) held_wheels: VecDeque<(InputMessage, Own)>,
-    /// The last queued event replayed: when it arrived, and when it went.
-    replayed: Option<(Instant, Instant)>,
-    /// When the event being replayed now arrived (a release deferred on its turn keeps it).
+    /// When the queued event being routed now arrived; one that waits again takes it along.
     pub(crate) replaying: Option<Instant>,
     /// What keeps the session of the event being routed now, or replayed, from AFKLink's own
     /// windows: whatever of it waits takes it along.
     pub(super) own: Own,
-    /// When the event at the head first waited for the cursor to settle.
-    settling: Option<Instant>,
-    /// How long the event being routed waited to settle ([`Self::note_replayed`]).
-    waited: Duration,
-    /// How much later than its due time the last queued event went because of such waits.
-    owed: Duration,
+    /// The event at the head waits for the cursor to settle.
+    settling: bool,
+    /// The last wait nothing may tell of ([`Self::wait_unsaid`]).
+    unsaid_wait: Option<UnsaidWait>,
     burst: Burst,
+    /// The longest an event waited from its arrival to its turn, ms, shared with the backend: a time
+    /// only, and none of a burst with typed text or a layout switch, which take their time, nor of a
+    /// full queue sent at once.
+    pub(super) lag_max_ms: Arc<AtomicU64>,
     /// The PC's layout following the viewer's keys: shared with the path without the driver.
     pub(super) follow: Arc<Mutex<Follow>>,
+    /// The owner's hotkeys, which no key may press, typed or the viewer's own; `None`: none in this
+    /// process (the CLI).
+    pub(super) hotkeys: Option<Arc<HotkeyGuard>>,
     /// Keys wait, or are replayed, for a switch of this top-level window's layout; until the queue
     /// drains. What waits is for this window only.
     pub(super) following: Option<usize>,
-    /// When a language chord of the viewer's was last replayed among them.
-    pub(super) chord_at: Option<Instant>,
+    /// A key waits for a language ([`super::language`]), long enough for the field to change, and what
+    /// waits is for this one only: until that key goes. The viewer's own Tab behind it may lead to
+    /// another.
+    pub(super) for_language: Option<Place>,
+    /// The key at the head still waits for it.
+    pub(super) awaiting: bool,
+    /// The next key press waits until then ([`Self::settle_after`]).
+    keys_from: Option<Instant>,
+    /// The first click, Tab, or Alt or Win release past [`TYPED_LATELY`] in a burst with typing: when it went
+    /// and when it arrived ([`Self::lands_from`]). Until a key goes behind it.
+    led: Option<(Instant, Instant)>,
+    /// The queue drained behind a click or a Tab in a burst with typing: `keys_from` and `led` outlive it,
+    /// and what waits for them goes on with that burst.
+    carried: bool,
+    /// The key at the head waits, or waited, for its layout or language: typed, once it goes.
+    typed_next: bool,
+    /// When the last typed thing went out: a line, a text, or a key that had waited so. The keys and
+    /// clicks behind it do not count, or a fight would wait on and on. `None` again once a key went behind
+    /// [`Self::led`].
+    typed_at: Option<Instant>,
     /// Bumped on every change of the queue, so the glue knows when to wake its worker.
     pub(crate) changes: u64,
+}
+
+/// A wait at the head of the queue that would not be there but for a typing key: no line may tell of it,
+/// so what comes meanwhile is said, or not, as if nothing waited.
+struct UnsaidWait {
+    /// When it began, and when the last event behind it came.
+    arrivals: (Instant, Instant),
+    /// It is still at the head.
+    waits: bool,
 }
 
 /// A key of the viewer's keyboard, not one of the viewer's own: nothing is logged for it alone, since
 /// a line, or its absence beside others, would mark a place in what is typed.
 pub(super) fn bare_key(event: &InputMessage) -> bool {
     matches!(event, InputMessage::Key { src, .. } if !key_log::ours(*src))
+}
+
+/// A key press or text, which goes to whatever has the focus.
+fn lands(event: &InputMessage) -> bool {
+    match event {
+        InputMessage::Key { d: 1, code, .. } => !key_log::is_modifier(code),
+        InputMessage::Text { .. } => true,
+        _ => false,
+    }
 }
 
 /// For the log: which kind of input waits.
@@ -1821,6 +2037,101 @@ impl Typist {
             if (modifiers | bit) & SHIFTS != 0 && (modifiers | bit) & SHORTCUT_MODIFIERS != 0)
     }
 
+    /// `event` has gone from the queue at `now`, sent or kept back, with `modifiers` held before it.
+    /// `fresh`: a key press, and the key was not down.
+    pub(super) fn gone(&mut self, event: &InputMessage, fresh: bool, modifiers: u8, now: Instant) {
+        if lands(event) && self.led.take().is_some() {
+            self.typed_at = None;
+        }
+        // The key that waited for its language, not a release that went ahead of it.
+        if !self.awaiting && matches!(event, InputMessage::Key { d: 1, .. }) {
+            self.for_language = None;
+            if std::mem::take(&mut self.typed_next) {
+                self.typed_at = Some(now);
+            }
+        } else if matches!(event, InputMessage::Text { .. }) {
+            self.typed_at = Some(now);
+        }
+        self.settle_after(event, fresh, modifiers, now);
+    }
+
+    /// `event` went at `now`, with `modifiers` held before it: what lands in a window may have to wait for
+    /// the layout or, in a burst with typing, for the window or field it leads to. In a fight a key goes
+    /// right behind a click. A modifier's press sent again while it is held is nothing.
+    fn settle_after(&mut self, event: &InputMessage, fresh: bool, modifiers: u8, now: Instant) {
+        let modifier = match event {
+            InputMessage::Key { code, .. } => match key(code) {
+                Some(super::Key::Modifier(bit)) => bit,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        let leads = match event {
+            InputMessage::Key { d: 1, .. } if modifiers & modifier != 0 => return,
+            InputMessage::Down { .. } | InputMessage::Up { .. } => true,
+            InputMessage::Key { d: 0, .. } if modifier & WINDOW_MODIFIERS != 0 => true,
+            InputMessage::Key { code, .. } => fresh && code == "Tab",
+            _ => false,
+        };
+        let pause = if leads && self.typed_lately(now) {
+            FRONT_SETTLE
+        } else {
+            if leads && self.typing() && self.typed_at.is_some() {
+                // None while the queue is sent at once: nothing waits then.
+                self.led = self.replaying.map(|arrived| (now, arrived));
+            }
+            match event {
+                InputMessage::Key { code, .. } if Self::language_chord(code, modifiers) => {
+                    CHORD_SETTLE
+                }
+                _ => return,
+            }
+        };
+        self.keys_from = self.keys_from.max(Some(now + pause));
+    }
+
+    /// When a key or text that arrived at `arrived` may land. Behind [`Self::led`], as long after it as the
+    /// person had it, [`FRONT_SETTLE`] at most. Behind every click of a fight that would keep it late to its
+    /// end: a queue whose gaps are kept does not catch up.
+    fn lands_from(&self, arrived: Instant) -> Option<Instant> {
+        let led = self
+            .led
+            .map(|(went, came)| went + arrived.saturating_duration_since(came).min(FRONT_SETTLE));
+        self.keys_from.max(led)
+    }
+
+    /// Typed text, or keys that wait for a layout or a language, are in this burst, or in the one it
+    /// goes on with.
+    pub(super) fn typing(&self) -> bool {
+        self.burst.messages > 0 || self.following.is_some() || self.carried
+    }
+
+    /// The burst's last typed thing went out less than [`TYPED_LATELY`] ago, or is about to.
+    fn typed_lately(&self, now: Instant) -> bool {
+        let lately = |at| now.saturating_duration_since(at) < TYPED_LATELY;
+        self.typing() && (self.typed_next || self.typed_at.is_some_and(lately))
+    }
+
+    /// Nothing is queued, but `event` waits all the same: for the window or field that the click or Tab
+    /// before the queue drained leads to.
+    pub(super) fn still_settling(&mut self, event: &InputMessage, now: Instant) -> bool {
+        self.keys_from = self.keys_from.filter(|at| *at > now);
+        self.led = self.led.filter(|(went, _)| *went + FRONT_SETTLE > now);
+        self.carried &= self.keys_from.is_some() || self.led.is_some();
+        self.carried && lands(event) && self.lands_from(now).is_some_and(|at| at > now)
+    }
+
+    /// What is next was typed for the window or field that a click or Tab just sent leads to, and may not
+    /// go yet: asked while the queue is sent at once, when nothing waits.
+    pub(super) fn leads_elsewhere(&self, now: Instant) -> bool {
+        self.typing()
+            && self.keys_from.is_some_and(|at| at > now)
+            && self.queue.front().is_some_and(|job| match job {
+                Job::Text(job) => !job.started(),
+                Job::Event { event, .. } => lands(event),
+            })
+    }
+
     /// Only text waits (or nothing): moves and the wheel may go at once.
     pub(crate) fn only_text(&self) -> bool {
         self.queue.iter().all(Job::is_text)
@@ -1830,7 +2141,7 @@ impl Typist {
     /// or a key waits for the moves to show.
     pub(crate) fn moves_pass(&self) -> bool {
         self.following.is_some()
-            && self.settling.is_none()
+            && !self.settling
             && !self.queue.iter().any(|job| {
                 matches!(
                     job,
@@ -1851,23 +2162,79 @@ impl Typist {
         &mut self,
         event: InputMessage,
         switch: LayoutSwitch,
+        focus: Option<usize>,
         now: Instant,
     ) {
         self.queue.push_front(Job::Event {
             event,
             not_before: None,
-            arrived: self.replaying.unwrap_or(now),
+            arrived: self.replaying.take().unwrap_or(now),
             own: self.own.clone(),
         });
-        let switching = TextJob::switching(switch, now).kept_by(&self.own);
+        self.typed_next = true;
+        let window = switch.window;
+        // As long as the wait for a language, and for that field alone as well.
+        if switch.new {
+            self.for_language = Some(Place { window, focus });
+        }
+        self.switch_first(switch, now);
+    }
+
+    /// The hotkey for `switch` goes ahead of everything queued.
+    pub(super) fn switch_first(&mut self, switch: LayoutSwitch, now: Instant) {
+        let own = match self.queue.front() {
+            Some(Job::Event { own, .. }) => own.clone(),
+            _ => self.own.clone(),
+        };
+        let switching = TextJob::switching(switch, now).kept_by(&own);
         self.queue.push_front(Job::Text(Box::new(switching)));
         self.following = Some(switch.window);
+        self.changes += 1;
+    }
+
+    /// `event`, the key press being routed now, waits at the head for its language.
+    pub(super) fn wait_for_language(&mut self, event: InputMessage, place: Place, now: Instant) {
+        self.queue.push_front(Job::Event {
+            event,
+            not_before: None,
+            arrived: self.replaying.take().unwrap_or(now),
+            own: self.own.clone(),
+        });
+        self.following = Some(place.window);
+        self.for_language = Some(place);
+        self.awaiting = true;
+        self.typed_next = true;
         self.changes += 1;
     }
 
     /// The text at the head holds modifiers (or a key) of its own down right now.
     pub(crate) fn head_holds_modifiers(&self) -> bool {
         matches!(self.queue.front(), Some(Job::Text(job)) if !job.clean())
+    }
+
+    /// Whether a release goes ahead of the key that waits for its language, or has it and waits for the
+    /// window ([`waiting::lets_up`]): it is at the head then. One held to the minimum
+    /// ([`Self::defer_front`]) is there already. None ahead of a key that waits for the cursor, some
+    /// milliseconds, nor into the language hotkey, which begins only with nothing held.
+    pub(super) fn release_first(
+        &mut self,
+        holds_key: impl Fn(&str) -> bool,
+        holds_button: impl Fn(u8) -> bool,
+    ) -> bool {
+        if self.settling || matches!(self.queue.front(), Some(Job::Text(_))) {
+            return false;
+        }
+        let jobs = self.queue.iter().enumerate();
+        let waits = jobs.filter_map(|(i, job)| match job {
+            Job::Event { event, .. } => Some((i, event)),
+            Job::Text(_) => None,
+        });
+        let first = waiting::lets_up(waits, holds_key, holds_button);
+        let Some(job) = first.and_then(|at| self.queue.remove(at)) else {
+            return false;
+        };
+        self.queue.push_front(job);
+        true
     }
 
     /// Characters queued and not typed yet.
@@ -1885,43 +2252,23 @@ impl Typist {
             .sum()
     }
 
-    /// What the head asks for at `now`. A queued event waits for the gap it arrived with after the
-    /// one replayed before it (capped at [`MAX_REPLAY_GAP`]).
+    /// What the head asks for at `now`.
     pub(crate) fn next(&self, now: Instant) -> Next {
         match self.queue.front() {
             None => Next::Empty,
-            Some(Job::Text(_)) => Next::Text,
+            // A line not begun is for that window too; the language hotkey waits for nothing.
+            Some(Job::Text(job)) => match self.lands_from(job.queued_at) {
+                Some(at) if at > now && !job.started() && job.switch.is_none() => Next::Wait(at),
+                _ => Next::Text,
+            },
             Some(Job::Event {
-                not_before: Some(at),
+                event,
+                not_before,
+                arrived,
                 ..
-            }) => {
-                if *at > now {
-                    Next::Wait(*at)
-                } else {
-                    Next::Event
-                }
-            }
-            Some(Job::Event { event, .. }) if self.following.is_some() => {
-                let judged = matches!(event, InputMessage::Key { d: 1, code, .. }
-                    if !key_log::is_modifier(code));
-                match self.chord_at.map(|at| at + CHORD_SETTLE) {
-                    Some(at) if judged && at > now => Next::Wait(at),
-                    _ => Next::Event,
-                }
-            }
-            Some(Job::Event { arrived, .. }) => match self.replayed {
-                Some((prev_arrived, prev_went)) => {
-                    let gap = arrived
-                        .saturating_duration_since(prev_arrived)
-                        .min(MAX_REPLAY_GAP);
-                    let due = prev_went + gap;
-                    if due > now {
-                        Next::Wait(due)
-                    } else {
-                        Next::Event
-                    }
-                }
-                None => Next::Event,
+            }) => match not_before.or(self.lands_from(*arrived).filter(|_| lands(event))) {
+                Some(at) if at > now => Next::Wait(at),
+                _ => Next::Event,
             },
         }
     }
@@ -1941,9 +2288,14 @@ impl Typist {
         self.changes += 1;
     }
 
-    /// Input that must not overtake what is queued ahead of it.
-    pub(crate) fn push_event(&mut self, event: InputMessage, now: Instant) {
-        if self.following.is_none() && !bare_key(&event) {
+    /// Input that must not overtake what is queued ahead of it. Whether that may be said.
+    pub(crate) fn push_event(&mut self, event: InputMessage, now: Instant) -> bool {
+        let unsaid = self.unsaid_wait.as_mut().filter(|wait| wait.waits);
+        let said = unsaid.is_none();
+        if let Some(wait) = unsaid {
+            wait.arrivals.1 = now;
+        }
+        if said && self.following.is_none() && !bare_key(&event) {
             tracing::trace!(
                 kind = kind(&event),
                 queued = self.queue.len(),
@@ -1957,6 +2309,7 @@ impl Typist {
             own: self.own.clone(),
         });
         self.changes += 1;
+        said
     }
 
     /// A game wheel that waits for the typing's modifiers to go up.
@@ -1975,8 +2328,10 @@ impl Typist {
     }
 
     /// A release that waits until `at`, ahead of everything queued: it is the event being routed
-    /// now (the queue's head, or nothing was queued), so nothing may overtake it. `held`: how long
-    /// the viewer held the key or button, for the burst's line.
+    /// now (the queue's head, or nothing was queued), so nothing may overtake it. `held`: for how long
+    /// it was down, for the burst's line. That is the viewer's hold only of what did not wait in the
+    /// queue; what did is not counted, or behind a line the count would be the length of a password. Behind
+    /// a wait nobody is told of it is.
     pub(crate) fn defer_front(
         &mut self,
         event: InputMessage,
@@ -1984,10 +2339,16 @@ impl Typist {
         now: Instant,
         held: Duration,
     ) {
-        if bare_key(&event) && self.burst.messages == 0 {
-            lock(&self.follow).short_tap();
-        } else {
-            self.burst.tap(&event, held);
+        let as_if_at_once = self.replaying.is_none_or(|arrived| {
+            let wait = self.unsaid_wait.as_ref();
+            wait.is_some_and(|w| (w.arrivals.0..=w.arrivals.1).contains(&arrived))
+        });
+        if as_if_at_once {
+            if bare_key(&event) {
+                lock(&self.follow).short_tap();
+            } else {
+                self.burst.tap(&event, held);
+            }
         }
         self.wait_front(event, at, now);
     }
@@ -1999,52 +2360,60 @@ impl Typist {
         self.queue.push_front(Job::Event {
             event,
             not_before: Some(at),
-            arrived: self.replaying.unwrap_or(now),
+            arrived: self.replaying.take().unwrap_or(now),
             own: self.own.clone(),
         });
         self.changes += 1;
     }
 
-    /// An event that waits until `at` for the cursor to show the moves before it.
+    /// [`Self::wait_front`] for a wait that would tell that a typing key is down, or was: neither it nor
+    /// what comes behind it meanwhile is said.
+    pub(super) fn wait_unsaid(&mut self, event: InputMessage, at: Instant, now: Instant) {
+        self.wait_front(event, at, now);
+        self.unsaid_wait = Some(UnsaidWait {
+            arrivals: (now, now),
+            waits: true,
+        });
+    }
+
+    /// An event that waits until `at` for the cursor to show the moves before it, or Windows a
+    /// modifier let up.
     pub(super) fn wait_to_settle(&mut self, event: InputMessage, at: Instant, now: Instant) {
-        self.settling.get_or_insert(now);
+        self.settling = true;
         self.wait_front(event, at, now);
     }
 
-    /// The event being routed at `now` need not wait for the cursor (any more).
-    pub(super) fn settled(&mut self, now: Instant) {
-        if let Some(since) = self.settling.take() {
-            self.waited = now.saturating_duration_since(since);
-        }
+    /// The event being routed need not wait for the cursor (any more).
+    pub(super) fn settled(&mut self) {
+        self.settling = false;
     }
 
-    /// Take the head (a queued event is taken with its arrival time, for its replay).
+    /// Take the head.
     pub(crate) fn pop(&mut self) -> Option<Job> {
         let job = self.queue.pop_front();
+        if let Some(wait) = self.unsaid_wait.as_mut() {
+            wait.waits = false;
+        }
         if job.is_some() {
             self.changes += 1;
         }
         job
     }
 
-    /// A queued event went out at `now`: the next one keeps the gap it arrived with after it — less
-    /// what waits for the cursor to settle put this one behind (`owed`), or each would push everything
-    /// after it ever later. Lateness of any other kind stays.
-    pub(crate) fn note_replayed(&mut self, arrived: Instant, now: Instant) {
-        let waited = std::mem::take(&mut self.waited);
-        self.owed = match self.replayed {
-            Some((at, went)) if !self.owed.is_zero() => {
-                let gap = arrived.saturating_duration_since(at).min(MAX_REPLAY_GAP);
-                let late = now.saturating_duration_since(went + gap);
-                late.min(self.owed + waited)
-            }
-            _ => waited,
+    /// The queued event routed at `now` is done with, unless it waits again.
+    /// `typing`: [`Self::typing`] before it went.
+    pub(crate) fn note_lag(&mut self, now: Instant, typing: bool) {
+        let Some(arrived) = self.replaying.take() else {
+            return;
         };
-        self.replayed = Some((arrived, now - self.owed));
+        if !typing {
+            let waited = now.saturating_duration_since(arrived);
+            self.lag_max_ms.fetch_max(millis(waited), Relaxed);
+        }
     }
 
-    /// A message is typed (the job was popped).
-    pub(crate) fn finished(&mut self, job: &TextJob) {
+    /// A message is typed at `now` (the job was popped).
+    pub(crate) fn finished(&mut self, job: &TextJob, now: Instant) {
         tracing::trace!(
             chars = job.len(),
             hid = job.tally().hid,
@@ -2053,15 +2422,36 @@ impl Typist {
             "game text: message done"
         );
         self.burst.tally.add(job.tally());
-        // What follows a text goes by its own times.
-        self.owed = Duration::ZERO;
+        self.typed_at = Some(now);
+        self.led = None;
+    }
+
+    /// What a click or Tab set off, for [`Self::pause_goes_on`].
+    pub(super) fn pause(&self) -> (Option<Instant>, Option<Instant>) {
+        (self.keys_from, self.typed_at)
+    }
+
+    /// What was queued behind a click or Tab is dropped, as it leads elsewhere: what comes next waits for
+    /// that window or field all the same.
+    pub(super) fn pause_goes_on(&mut self, pause: (Option<Instant>, Option<Instant>)) {
+        (self.keys_from, self.typed_at) = pause;
+        self.carried = true;
     }
 
     /// Drop everything queued and every held wheel — the caller releases what is held on both
     /// paths — counting it.
     pub(crate) fn drop_all(&mut self, reason: &'static str) {
-        self.settling = None;
-        self.waited = Duration::ZERO;
+        self.settling = false;
+        self.unsaid_wait = None;
+        // The next key is for whatever has the front now.
+        self.keys_from = None;
+        self.led = None;
+        self.carried = false;
+        self.typed_next = false;
+        self.typed_at = None;
+        if self.for_language.is_some() || self.following.is_some() {
+            lock(&self.follow).not_awaited();
+        }
         if self.queue.is_empty() && self.held_wheels.is_empty() {
             return;
         }
@@ -2082,7 +2472,7 @@ impl Typist {
             match job {
                 Job::Text(job) if job.switch.is_some() => {
                     if let Some(switch) = job.switch.filter(|_| job.chord_sent) {
-                        lock(&self.follow).hotkey_dropped(switch, job.queued_at);
+                        lock(&self.follow).hotkey_dropped(switch, job.pressed(), job.queued_at);
                     }
                 }
                 Job::Text(job) => {
@@ -2096,24 +2486,31 @@ impl Typist {
         let wheels = self.held_wheels.len();
         self.held_wheels.clear();
         self.changes += 1;
-        tracing::debug!(
-            reason,
-            texts,
-            chars,
-            events,
-            wheels,
-            "game text: pending typing and the input queued behind it dropped"
-        );
+        // Behind a key that waited for its layout or language they are keys of one line: how many, and
+        // when, would be a password's length. The window's line says that some were dropped.
+        if self.following.is_none() {
+            tracing::debug!(
+                reason,
+                texts,
+                chars,
+                events,
+                wheels,
+                "game text: pending typing and the input queued behind it dropped"
+            );
+        }
         self.idle();
     }
 
     /// The queue drained: one line for the burst.
     pub(crate) fn idle(&mut self) {
-        self.replayed = None;
-        self.owed = Duration::ZERO;
-        self.settling = None;
-        self.waited = Duration::ZERO;
-        self.chord_at = None;
+        self.settling = false;
+        self.carried = self.typing() && (self.keys_from.is_some() || self.led.is_some());
+        if !self.carried {
+            self.keys_from = None;
+        }
+        self.for_language = None;
+        self.awaiting = false;
+        self.typed_next = false;
         let followed = self.following.take().is_some();
         let burst = std::mem::take(&mut self.burst);
         let t = burst.tally;
@@ -2138,7 +2535,6 @@ impl Typist {
                 hotkey_presses = t.hotkey_presses,
                 tap_deferrals = burst.taps,
                 tap_keys = %burst.tap_keys,
-                tap_keys_other = burst.tap_keys_other,
                 tap_buttons = burst.tap_buttons,
                 tap_shortest_ms = %burst.shortest_ms(),
                 wheels_dropped = burst.wheels_dropped,
